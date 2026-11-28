@@ -304,6 +304,7 @@ function initDashboard() {
 function initSettings() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
   loadSettings();
+  loadBackupStatus();  // v6.2.0
   setTimeout(() => prefetchTab('/dashboard'), 800);
 }
 function renderDownBanner(health) {
@@ -2469,6 +2470,101 @@ async function importServers() {
   } catch (e) {
     out.innerHTML = '<div class="error">Import failed: ' + esc(e.message) + '</div>';
   }
+}
+
+/* v6.2.0: backup & cleanup — Settings section. Shows the last
+nightly backup + last cleanup, the backups kept on this server
+(last 7), a download link, and the recent cleanup log. */
+async function loadBackupStatus() {
+  const el = document.getElementById('backup-status');
+  if (!el) return;
+  try {
+    const j = await api('/api/backup/status');
+    const last = j.last_backup_at ? new Date(j.last_backup_at * 1000).toLocaleString() : 'never';
+    let html = '<div><b>Last backup:</b> ' + esc(last) +
+      (j.last_backup_file ? ' • ' + esc(j.last_backup_file) : '') + ' — ' +
+      (j.last_backup_ok ? '<b style="color:#00c853">OK</b>' :
+        '<b style="color:#ef4444">FAILED</b>' + (j.last_backup_error ? ' (' + esc(j.last_backup_error) + ')' : '')) + '</div>';
+    html += '<div class="muted small" style="margin-top:4px">Backups kept on this server: ' + j.backups.length + ' (last 7 nights). ' +
+      (j.backups.length ? '<a href="/api/backup/download/' + esc(j.backups[0].file) + '">Download latest backup</a>' : '') + '</div>';
+    html += '<div style="margin-top:8px"><b>Last cleanup:</b> ' +
+      (j.cleanup_last_at ? new Date(j.cleanup_last_at * 1000).toLocaleString() : 'never run') +
+      ' — checked ' + j.cleanup_last_checked + ' keys, deleted ' + j.cleanup_last_deleted +
+      (j.cleanup_last_failed ? ', failed ' + j.cleanup_last_failed : '') +
+      (j.cleanup_running ? ' • <b>running…</b>' : '') + '</div>';
+    el.innerHTML = html;
+    const tok = document.getElementById('backup-token');
+    if (tok) tok.value = j.token || '';
+    const log = document.getElementById('cleanup-log');
+    if (log) {
+      const dels = (j.cleanup_log || []).filter(r => r.status === 'deleted').slice(0, 10);
+      log.innerHTML = dels.length ? '<div class="muted small">Recently deleted by cleanup:</div><ul class="muted small">' +
+        dels.map(r => '<li>' + esc(r.key_name) + ' — ' + esc(r.server_name) +
+          ' (expired ' + new Date(r.expiry * 1000).toLocaleDateString() + ')</li>').join('') + '</ul>' : '';
+    }
+  } catch (e) {
+    el.innerHTML = '<div class="error">Could not load backup status: ' + esc(e.message) + '</div>';
+  }
+}
+async function runBackupNow(btn) {
+  btn.disabled = true;
+  const out = document.getElementById('backup-result');
+  out.innerHTML = '<div class="spin">Backing up…</div>';
+  try {
+    const j = await api('/api/backup/run', {method: 'POST'});
+    out.innerHTML = '<div class="card" style="margin-top:0">Backup done: <b>' + esc(j.file) + '</b> (' +
+      j.servers + ' servers, ' + j.users + ' users).</div>';
+    toast('Backup done');
+  } catch (e) {
+    out.innerHTML = '<div class="error">Backup failed: ' + esc(e.message) + '</div>';
+  }
+  btn.disabled = false;
+  loadBackupStatus();
+}
+async function previewCleanup(btn) {
+  btn.disabled = true;
+  const out = document.getElementById('backup-result');
+  out.innerHTML = '<div class="spin">Scanning all servers…</div>';
+  try {
+    const j = await api('/api/backup/cleanup', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({dry_run: true})});
+    out.innerHTML = '<div class="card" style="margin-top:0">Cleanup preview: <b>' + j.would_delete +
+      '</b> key' + (j.would_delete === 1 ? '' : 's') + ' expired more than 30 days ago (checked ' +
+      j.checked + ' keys on ' + j.servers + ' servers).</div>';
+  } catch (e) {
+    out.innerHTML = '<div class="error">Preview failed: ' + esc(e.message) + '</div>';
+  }
+  btn.disabled = false;
+}
+async function runCleanupNow(btn) {
+  if (!confirm('Delete all keys expired more than 30 days ago? A backup is required first.')) return;
+  btn.disabled = true;
+  const out = document.getElementById('backup-result');
+  out.innerHTML = '<div class="spin">Cleanup running in the background…</div>';
+  try {
+    const j = await api('/api/backup/cleanup', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({})});
+    out.innerHTML = j.started ? '<div class="card" style="margin-top:0">Cleanup started — the result shows below when it finishes. Reload this page in a minute to see it.</div>'
+      : '<div class="error">' + esc(j.error || 'could not start') + '</div>';
+  } catch (e) {
+    out.innerHTML = '<div class="error">Cleanup failed to start: ' + esc(e.message) + '</div>';
+  }
+  btn.disabled = false;
+  setTimeout(loadBackupStatus, 30000);
+}
+async function regenBackupToken(btn) {
+  if (!confirm('Make a new backup token? The nightly Drive upload must use the new one.')) return;
+  btn.disabled = true;
+  try {
+    const j = await api('/api/backup/regenerate-token', {method: 'POST'});
+    document.getElementById('backup-token').value = j.token;
+    toast('New token — copy it to the Drive upload job');
+  } catch (e) {
+    toast('Could not make a new token: ' + e.message);
+  }
+  btn.disabled = false;
 }
 
 /* v6.1.11: PWA — register the service worker (static assets only;
