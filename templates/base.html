@@ -57,6 +57,11 @@
   </div>
 </nav>
 {% endif %}
+{# v6.1.13: version footer — "KHP Panel • v6.1.13" at the bottom of
+   EVERY page, below the bottom nav (fixed, so it is always visible).
+   The version comes from APP_VERSION via the context processor, so
+   it updates itself on every release. #}
+<footer class="ver-foot">KHP Panel • <b>v{{ app_version }}</b></footer>
 <div id="toast"></div>
 <!-- shared key-action modal (Renew / Edit GB), used by dashboard + server page -->
 <div class="modal-back" id="action-modal">
