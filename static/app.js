@@ -302,7 +302,10 @@ function serverRowHtml(s) {
       '<div class="grow"><b style="font-size:15px">' + esc(s.name) +
       '<span class="badge-down">DOWN</span></b>' +
       '<div class="muted small">' + '<span style="white-space:nowrap">' + (s.type === 'xui' ? '3X-UI' : 'Marzban') + '</span>' + ' • ' + h.clients + ' clients</div></div>' +
-      '<button class="btn ghost sm srv-edit" onclick="event.stopPropagation();editServerFromDashboard(' + s.id + ')">Edit</button>' +
+      // v6.1.13: Edit pill is ADMIN-ONLY — resellers never see it on
+      // any server row (they have no server-edit permission; the
+      // button was dead weight for them). Admin keeps it everywhere.
+      (IS_ADMIN ? '<button class="btn ghost sm srv-edit" onclick="event.stopPropagation();editServerFromDashboard(' + s.id + ')">Edit</button>' : '') +
       '<div class="used"><span class="dot off"></span><div class="muted small" style="color:var(--red)">' + seen + '</div></div>' +
       '<button class="keybtn" style="background:transparent;color:var(--red);border:1px solid var(--red)" onclick="event.stopPropagation();retryServer(' + s.id + ', this)">Retry</button></div>';
   }
@@ -330,11 +333,14 @@ function serverRowHtml(s) {
     '<div class="flag">' + flagFor(s.country) + '</div>' +
     '<div class="grow"><b style="font-size:15px">' + esc(s.name) + badges + '</b>' +
     '<div class="muted small">' + sub + '</div></div>' +
-    '<button class="btn ghost sm srv-edit" onclick="event.stopPropagation();editServerFromDashboard(' + s.id + ')">Edit</button>' +
+    // v6.1.13: Edit pill is ADMIN-ONLY (see the DOWN branch above).
+    (IS_ADMIN ? '<button class="btn ghost sm srv-edit" onclick="event.stopPropagation();editServerFromDashboard(' + s.id + ')">Edit</button>' : '') +
     '<div class="used"><span class="dot ' + dot + '"></span>' +
     (h && h.online ? '<div class="muted small">' + fmtGB(h.used) + '</div>' : '') + '</div>' +
     onlineHtml +
-    '<button class="keybtn" onclick="event.stopPropagation();location.href=\'/server/' + s.id + '#add\'">+ Key</button>' +
+    // v6.1.13: the "+ Key" button is GONE from dashboard server rows
+    // (all users) — everyone knows to tap the server to add a key
+    // inside. The Add Key button on the server page itself stays.
     '<span class="chev chev-l3">›</span>' + bar + '</div>';
 }
 /* Right side of a group header: server count + total keys + whether the
@@ -401,7 +407,9 @@ function renderServers() {
       '<span class="gflag">' + flagFor(g === 'Other' ? '' : g) + '</span>' +
       '<b>' + esc(countryName(g)) + '</b>' +
       groupMetaHtml(items, true) +
-      '<span class="chev chev-l2">' + chev + '</span></div>';
+      // v6.1.13: the chevron sits in .g-actions at the FAR RIGHT —
+      // before, it hung mid-row with empty space to its right.
+      '<span class="g-actions"><span class="chev chev-l2">' + chev + '</span></span></div>';
     if (collapsed) return html;
     html += items.map(serverRowHtml).join('');
     return html;
@@ -467,8 +475,12 @@ function countryGroupsHtml(servers, f, keyPrefix) {
       // opens the add-server form with that country pre-filled.
       // The raw country value (e.g. 'SG') is passed so the new
       // server joins this same group instead of a duplicate one.
+      // v6.1.13: "+" and chevron sit in .g-actions at the FAR RIGHT
+      // with a clear gap between them — before, they hung cramped
+      // mid-row with empty space to their right.
+      '<span class="g-actions">' +
       (IS_ADMIN ? '<button class="group-add" title="Add server in ' + esc(countryName(g)) + '" onclick="event.stopPropagation();addServerFromGroup(\'' + esc(g).replace(/'/g, "\\'") + '\')">+</button>' : '') +
-      '<span class="chev chev-l2">' + chev + '</span></div>';
+      '<span class="chev chev-l2">' + chev + '</span></span></div>';
     if (collapsed) return html;
     html += items.map(serverRowHtml).join('');
     return html;
@@ -479,7 +491,10 @@ function ownerGroupHtml(key, title, servers, f, persons) {
   const chev = collapsed ? '▼' : '▲';
   let html = '<div class="group-h" data-group="' + esc(key) + '" onclick="toggleGroup(\'' + esc(key) + '\')">' +
     '<b>' + esc(title) + '</b>' + groupMetaHtml(servers) +
-    '<span class="chev chev-l1">' + chev + '</span></div>';
+    // v6.1.13: chevron in .g-actions (same wrapper as the country /
+    // channel headers — the two-line meta's margin-left:auto still
+    // pushes the whole right side to the far right, as before).
+    '<span class="g-actions"><span class="chev chev-l1">' + chev + '</span></span></div>';
   if (collapsed) return html;
   if (persons) {
     html += persons.map(p => {
@@ -489,7 +504,10 @@ function ownerGroupHtml(key, title, servers, f, persons) {
       let ph = '<div class="person-h" data-group="' + esc(pkey) + '" onclick="toggleGroup(\'' + esc(pkey) + '\')">' +
         '<b>' + esc(p.servers[0].owner_display || p.owner) + '</b>' +
         groupMetaHtml(p.servers, true) +
-        '<span class="chev chev-l2">' + pchev + '</span></div>';
+        // v6.1.13: chevron in .g-actions at the FAR RIGHT (was
+        // mid-row with empty space to its right, like the country
+        // headers).
+        '<span class="g-actions"><span class="chev chev-l2">' + pchev + '</span></span></div>';
       if (pCollapsed) return ph;
       return ph + '<div class="person-body">' +
         '<div class="person-servers-h">SERVERS</div>' +
@@ -554,15 +572,20 @@ function toggleOwnerSectionAll(owner, which, showAll) {
 }
 function secHeaderHtml(owner, which, title, total) {
   const m = SEC_META[which];
-  const collapsed = secCollapsed(owner, which);
   const badge = (OVERVIEW_LOADED && total)
     ? '<span class="' + m.badge + '">' + total + '</span>' : '';
+  // v6.1.13: NO chevron arrow and NO "tap to show" text beside the
+  // bar anymore (user: the arrows are annoying/dizzying — everyone
+  // already knows to tap the box to expand it). The whole header is
+  // still clickable (toggleOwnerSection). The badge sits OUTSIDE the
+  // bar, to its right, in the bar's own colour (see style.css
+  // v6.1.13) — and the bar's flex rule guarantees room for it, so
+  // the number can never be pushed off-screen the way the Low GB
+  // count was in the old version.
   return '<div class="sec-head owner-sec" data-owner="' + esc(owner) + '" data-which="' + which +
     '" onclick="toggleOwnerSection(\'' + esc(owner) + '\', \'' + which + '\')">' +
     '<h2 class="sec ' + m.cls + '">' + title + '</h2>' +
-    '<span class="muted small">' + (collapsed ? 'tap to show' : 'tap to hide') + '</span>' +
-    badge +
-    '<span class="chev">' + (collapsed ? '▼' : '▲') + '</span></div>';
+    badge + '</div>';
 }
 function secBodyHtml(owner, which, list, total) {
   const m = SEC_META[which];
