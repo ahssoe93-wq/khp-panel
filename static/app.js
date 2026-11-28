@@ -57,6 +57,24 @@ function toggleTheme() {
 }
 applyTheme(currentTheme());
 
+/* v6.1.19: header title fit — the channel name must stay on ONE line
+   (the v6.1.18 side-by-side pills squeezed "Dolly VPN KEY" to 2
+   lines). The h1 is nowrap + overflow hidden (see style.css); this
+   steps its size down from 21px until it fits its box (floor 17px).
+   Pure measurement, no timers; re-run on resize (rotation). */
+function fitHeaderTitle() {
+  var h = document.querySelector('header h1');
+  if (!h) return;
+  var size = 21;
+  h.style.fontSize = size + 'px';
+  while (size > 17 && h.scrollWidth > h.clientWidth) {
+    size -= 1;
+    h.style.fontSize = size + 'px';
+  }
+}
+fitHeaderTitle();
+window.addEventListener('resize', debounce(fitHeaderTitle, 150));
+
 /* ---------------- dashboard ---------------- */
 let SERVERS = [], HEALTH = {};
 // v6.1.1 (DEFECT 1 root fix): the role + username are baked into the
