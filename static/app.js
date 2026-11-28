@@ -538,7 +538,7 @@ const SEC_META = {
   exp3: {title: 'Expiring in 3 days', cls: 'sec-exp3', badge: 'badge-exp',
          listKey: 'expiring',
          empty: 'Nothing expiring in the next 3 days.', row: expiringRowHtml},
-  lowgb: {title: 'Low GB — under 10 GB left', cls: 'sec-lowgb', badge: 'badge-lowgb',
+  lowgb: {title: 'Under 10GB left', cls: 'sec-lowgb', badge: 'badge-lowgb',
           listKey: 'low_gb',
           empty: 'No keys under 10 GB left.', row: lowGbRowHtml},
   expired: {title: 'Expired keys', cls: 'sec-expired', badge: 'badge-expired',
@@ -602,11 +602,6 @@ function secBodyHtml(owner, which, list, total) {
   // month picker + Renew selected above the rows, checkboxes on the
   // rows. Expired / Low keys never get a renew bar.
   if (which === 'exp3') body += renSelBarHtml(owner, list);
-  // v6.1.3: sharing check — one button per expanded section; it
-  // marks rows used from 3+ IPs with a SHARED? badge (see
-  // checkSharingSection). Lazy on purpose: the IP log is fetched
-  // only when asked, never on dashboard load.
-  body += '<div style="margin:2px 0 10px"><button class="btn ghost sm" onclick="checkSharingSection(\'' + esc(owner) + '\', \'' + which + '\', this)">Check sharing</button></div>';
   body += shown.map(m.row).join('');
   if (!all && list.length > 5) {
     body += '<button class="see-all" onclick="toggleOwnerSectionAll(\'' + esc(owner) + '\', \'' + which + '\', true)">See all ' + total + ' →</button>';
@@ -678,7 +673,7 @@ function expiringRowHtml(c) {
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleRenSel(this)">' +
     '<div class="grow">' +
-    '<div class="name">' + esc(c.name) + sharedBadgeHtml(c.server_id, proto, c.name) + '</div>' +
+    '<div class="name">' + esc(c.name) + '</div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • expires ' + esc(c.expiry_h) +
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
     '<span class="status ' + c.status + '">' + c.status + '</span></div>' +
@@ -687,7 +682,7 @@ function expiringRowHtml(c) {
 function lowGbRowHtml(c) {
   const proto = c.protocol || 'outline';
   return '<div class="card client"><div class="row"><div class="grow">' +
-    '<div class="name">' + esc(c.name) + sharedBadgeHtml(c.server_id, proto, c.name) + '</div>' +
+    '<div class="name">' + esc(c.name) + '</div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.remaining_h) + ' left of ' + esc(c.limit_h) +
     ' • exp ' + esc(c.expiry_h) + '</div></div>' +
     '<span class="status ' + c.status + '">' + c.status + '</span></div>' +
@@ -708,7 +703,7 @@ function expiredRowHtml(c) {
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleExpSel(this)">' +
     '<div class="grow">' +
-    '<div class="name">' + esc(c.name) + sharedBadgeHtml(c.server_id, proto, c.name) + '</div>' +
+    '<div class="name">' + esc(c.name) + '</div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + reason + '</div></div>' +
     '<span class="status expired">expired</span></div>' +
     '<div class="actions">' +
@@ -820,11 +815,12 @@ async function deleteExpiredSelected(owner, btn) {
    Expiring). Same selection model as the expired-section bulk delete:
    "serverId|proto|name" in REN_SEL, shared across sections; Select
    all takes the section's whole LISTED set (capped at 100) and
-   expands the section so every selected row is visible. A month
-   picker (1/2/3) sits next to the button; the two-click confirm
-   shows the count AND the months. Renewal reuses the existing
-   per-server /bulk-renew-key endpoint, grouped by server. Only
-   expiring keys get this — expired / low-GB keys never do. */
+   expands the section so every selected row is visible. v6.1.14:
+   the month picker is gone (user: remove the +1M/+2M/+3M dropdown)
+   so bulk renew always adds 1 month; the two-click confirm shows
+   the count AND the months. Renewal reuses the existing per-server
+   /bulk-renew-key endpoint, grouped by server. Only expiring keys
+   get this — expired / low-GB keys never do. */
 let REN_SEL = new Set();
 function renSelKey(serverId, proto, name) { return serverId + '|' + proto + '|' + name; }
 function expiringSectionList(owner) {
@@ -839,9 +835,6 @@ function renSelBarHtml(owner, list) {
   return '<div class="sel-bar ren-sel-bar" data-owner="' + esc(owner) + '">' +
     '<label class="sel-all"><input type="checkbox"' + (allChecked ? ' checked' : '') +
     ' onchange="toggleRenSelAll(\'' + esc(owner) + '\', this.checked)"> <span>Select all (' + list.length + ')</span></label>' +
-    '<select class="ren-month" aria-label="Months to renew">' +
-    '<option value="1">+1M</option><option value="2">+2M</option><option value="3">+3M</option>' +
-    '<option value="4">+4M</option><option value="5">+5M</option><option value="6">+6M</option></select>' +
     '<button class="btn sm" style="display:' + (n ? '' : 'none') + '" onclick="renewExpiringSelected(\'' + esc(owner) + '\', this)">Renew selected (' + n + ')</button></div>';
 }
 function toggleRenSel(cb) {
@@ -888,8 +881,7 @@ async function renewExpiringSelected(owner, btn) {
   const list = expiringSectionList(owner);
   const items = list.filter(c => REN_SEL.has(renSelKey(c.server_id, c.protocol || 'outline', c.name)));
   if (!items.length) return;
-  const bar = btn.closest('.ren-sel-bar');
-  const months = parseInt((bar && bar.querySelector('.ren-month') || {}).value || '1', 10) || 1;
+  const months = 1; // v6.1.14: month picker removed — bulk renew is always +1M.
   const byServer = {};
   items.forEach(c => {
     (byServer[c.server_id] = byServer[c.server_id] || []).push(
@@ -925,78 +917,6 @@ async function renewExpiringSelected(owner, btn) {
     toast('Renewed ' + renewed + ' keys +' + months + 'M' + (failed.length ? ' • ' + failed.length + ' failed' : ''));
   });
 }
-/* v6.1.3: key-sharing flag. SHARED_MAP is "serverId|proto|name" ->
-   distinct-IP count, filled ONLY by an explicit check (server page,
-   section, or search) and cached for the session — the IP log is
-   never fetched on load. 2 phones is normal (the owner's 2-phone
-   policy), so only 3+ distinct IPs get the badge. */
-let SHARED_MAP = {};
-function sharedKey(serverId, proto, name) { return serverId + '|' + (proto || 'outline') + '|' + name; }
-function sharedBadgeHtml(serverId, proto, name) {
-  const n = SHARED_MAP[sharedKey(serverId, proto, name)];
-  if (n == null || n < 3) return '';
-  return '<span class="badge-shared" title="used from ' + n + ' different IPs">SHARED? (' + n + ' IPs)</span>';
-}
-async function checkSharing(serverId, items) {
-  // items: [{name, protocol}] (max 100). Returns true when the check
-  // ran, false when the server cannot report IPs (Marzban).
-  const todo = items.filter(it => !(sharedKey(serverId, it.protocol || 'outline', it.name) in SHARED_MAP));
-  if (!todo.length) return true;
-  const names = todo.slice(0, 100).map(it => it.name);
-  const j = await api('/api/server/' + serverId + '/key-ips', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({names})});
-  if (!j.supported) { toast('IP log not available on Marzban servers'); return false; }
-  todo.forEach(it => {
-    const n = (j.counts || {})[it.name];
-    if (typeof n === 'number') SHARED_MAP[sharedKey(serverId, it.protocol || 'outline', it.name)] = n;
-  });
-  return true;
-}
-async function checkSharingSection(owner, which, btn) {
-  const list = which === 'exp3' ? expiringSectionList(owner)
-    : which === 'lowgb' ? ((owner === 'total' ? OV_TOTAL : OV_BY_OWNER[owner]) || {}).low_gb || []
-    : expSectionList(owner);
-  if (!list.length) { toast('No keys in this section'); return; }
-  btn.disabled = true; btn.textContent = 'Checking…';
-  try {
-    const byServer = {};
-    list.forEach(c => {
-      (byServer[c.server_id] = byServer[c.server_id] || []).push(
-        {name: c.name, protocol: c.protocol || 'outline'});
-    });
-    let checked = 0, shared = 0;
-    for (const serverId of Object.keys(byServer)) {
-      const ok = await checkSharing(parseInt(serverId, 10), byServer[serverId]);
-      if (!ok) { btn.disabled = false; btn.textContent = 'Check sharing'; return; }
-      checked += byServer[serverId].length;
-    }
-    list.forEach(c => {
-      const n = SHARED_MAP[sharedKey(c.server_id, c.protocol || 'outline', c.name)];
-      if (n != null && n >= 3) shared++;
-    });
-    renderServers();
-    toast('Checked ' + checked + ' keys • ' + shared + ' shared (3+ IPs)');
-  } catch (e) { toast('Sharing check failed: ' + e.message); }
-  btn.disabled = false; btn.textContent = 'Check sharing';
-}
-async function checkSharedServerPage(btn) {
-  // checks the currently-filtered keys on this server page (both
-  // protocols, capped at 100) and marks shared rows with a badge.
-  const items = selFiltered().slice(0, 100);
-  if (!items.length) { toast('No keys to check'); return; }
-  btn.disabled = true; btn.textContent = 'Checking…';
-  try {
-    const ok = await checkSharing(SERVER_ID, items);
-    if (ok) {
-      const shared = items.filter(it =>
-        (SHARED_MAP[sharedKey(SERVER_ID, it.protocol, it.name)] || 0) >= 3).length;
-      renderClients();
-      toast('Checked ' + items.length + ' keys • ' + shared + ' shared (3+ IPs)');
-    }
-  } catch (e) { toast('Sharing check failed: ' + e.message); }
-  btn.disabled = false; btn.textContent = 'Check shared';
-}
 function exportServerKeys() {
   // v6.1.3: CSV backup of ALL keys on this server — a plain GET
   // download (the endpoint enforces ownership server-side).
@@ -1006,14 +926,12 @@ let LAST_SEARCH = [];
 function renderSearchResults() {
   const el = document.getElementById('search-results');
   if (!LAST_SEARCH.length) { el.innerHTML = ''; return; }
-  el.innerHTML = '<div style="margin:2px 0 10px"><button class="btn ghost sm" onclick="checkSharingSearch(this)">Check sharing</button></div>' +
-    LAST_SEARCH.map(c => {
+  el.innerHTML = LAST_SEARCH.map(c => {
       const n = esc(c.name).replace(/'/g, "\\'");
       const proto = c.protocol || 'outline';
       return '<div class="card client" data-server="' + c.server_id + '" data-name="' + esc(c.name) +
       '" onclick="location.href=\'/server/' + c.server_id + '\'">' +
-      '<div class="row"><div class="grow"><div class="name">' + esc(c.name) +
-      sharedBadgeHtml(c.server_id, proto, c.name) + '</div>' +
+      '<div class="row"><div class="grow"><div class="name">' + esc(c.name) + '</div>' +
       '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.used_h) + ' / ' + esc(c.limit_h) +
       ' • exp ' + esc(c.expiry_h) + '</div></div>' +
       '<span class="status ' + c.status + '">' + c.status + '</span>' +
@@ -1022,30 +940,6 @@ function renderSearchResults() {
       // "Outline" like the key card's main-link button.
       '<button class="btn ghost sm" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button></div></div>';
     }).join('');
-}
-async function checkSharingSearch(btn) {
-  if (!LAST_SEARCH.length) return;
-  btn.disabled = true; btn.textContent = 'Checking…';
-  try {
-    const byServer = {};
-    LAST_SEARCH.forEach(c => {
-      (byServer[c.server_id] = byServer[c.server_id] || []).push(
-        {name: c.name, protocol: c.protocol || 'outline'});
-    });
-    let checked = 0, shared = 0;
-    for (const serverId of Object.keys(byServer)) {
-      const ok = await checkSharing(parseInt(serverId, 10), byServer[serverId]);
-      if (!ok) { btn.disabled = false; btn.textContent = 'Check sharing'; return; }
-      checked += byServer[serverId].length;
-    }
-    LAST_SEARCH.forEach(c => {
-      const n = SHARED_MAP[sharedKey(c.server_id, c.protocol || 'outline', c.name)];
-      if (n != null && n >= 3) shared++;
-    });
-    renderSearchResults();
-    toast('Checked ' + checked + ' keys • ' + shared + ' shared (3+ IPs)');
-  } catch (e) { toast('Sharing check failed: ' + e.message); }
-  btn.disabled = false; btn.textContent = 'Check sharing';
 }
 async function globalSearch() {
   const q = document.getElementById('q').value.trim();
@@ -1515,8 +1409,7 @@ function renderClients() {
       return '<div class="card client' + (isExpiringToday(c) ? ' expiring-today' : '') + (isNew ? ' is-new' : '') + '">' +
       '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
       '<div class="grow"><div class="name">' + esc(c.name) +
-      (isNew ? '<span class="badge-new">NEW</span>' : '') +
-      sharedBadgeHtml(c.server_id, proto, c.name) + '</div></div>' +
+      (isNew ? '<span class="badge-new">NEW</span>' : '') + '</div></div>' +
       '<div class="badges"><span class="status ' + c.status + '">' + c.status + '</span>' +
       onlinePillHtml(c) + '</div></div>' +
       '<div class="muted small" style="margin-top:4px">' + esc(c.used_h) + ' / ' + esc(c.limit_h) + ' • exp ' + esc(c.expiry_h) + '</div>' +
