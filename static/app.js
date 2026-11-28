@@ -31,6 +31,32 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+/* v6.1.18: Dark/Light mode — dark is the default (no data-theme
+   attribute on <html>); light sets html[data-theme="light"]. The
+   choice persists per device in localStorage ('khp_theme'). An
+   inline script in base.html <head> applies the stored theme before
+   first paint (no dark flash); this re-applies it at script load
+   and keeps the header pill label + PWA theme-color meta in sync. */
+function currentTheme() {
+  try { return localStorage.getItem('khp_theme') === 'light' ? 'light' : 'dark'; }
+  catch (e) { return 'dark'; }
+}
+function applyTheme(theme) {
+  const root = document.documentElement;
+  if (theme === 'light') root.setAttribute('data-theme', 'light');
+  else root.removeAttribute('data-theme');
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', theme === 'light' ? '#eef2f7' : '#040b1a');
+  const label = document.getElementById('theme-label');
+  if (label) label.textContent = theme === 'light' ? 'Light' : 'Dark';
+}
+function toggleTheme() {
+  const next = currentTheme() === 'light' ? 'dark' : 'light';
+  try { localStorage.setItem('khp_theme', next); } catch (e) {}
+  applyTheme(next);
+}
+applyTheme(currentTheme());
+
 /* ---------------- dashboard ---------------- */
 let SERVERS = [], HEALTH = {};
 // v6.1.1 (DEFECT 1 root fix): the role + username are baked into the
