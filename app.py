@@ -50,7 +50,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.1.14"
+APP_VERSION = "6.1.15"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1299,14 +1299,22 @@ def api_search():
     link_name, link_pw = _parse_ss_link(q_raw)
     vless_name, vless_uuid = _parse_vless_link(q_raw)
     q = q_raw.lower()
-    results = []
-    for s in list_servers():
-        full = get_server(s["id"])
+    # v6.1.15: scan the visible servers in PARALLEL (was one by one:
+    # 54 sequential panel round-trips took >30s and gunicorn's default
+    # 30s worker timeout killed the worker mid-scan -> HTTP 500).
+    # DB reads (server rows + created maps) happen here first — get_db
+    # needs the request context, so only the network scans run in the
+    # pool. Same result shape, sort order and cap as before.
+    servers = [get_server(s["id"]) for s in list_servers()]
+    created_maps = {s["id"]: created_map(s["id"]) for s in servers}
+
+    def scan(full):
         try:
             clients = server_all_clients(full)
         except Exception:  # noqa: BLE001 - one down server must not break search
-            continue
-        created = created_map(s["id"])
+            return []
+        created = created_maps[full["id"]]
+        out = []
         for c in clients:
             if (link_name is not None or link_pw is not None
                     or vless_name is not None or vless_uuid is not None):
@@ -1320,10 +1328,16 @@ def api_search():
             else:
                 hit = q in c["name"].lower()
             if hit:
-                pc = public_client(s["id"], c, created.get(c["name"]))
-                pc["server_name"] = s["name"]
-                pc["server_type"] = s["type"]
-                results.append(pc)
+                pc = public_client(full["id"], c, created.get(c["name"]))
+                pc["server_name"] = full["name"]
+                pc["server_type"] = full["type"]
+                out.append(pc)
+        return out
+
+    results = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for part in pool.map(scan, servers):
+            results.extend(part)
     results.sort(key=lambda r: r["name"].lower())
     return jsonify({"ok": True, "results": results[:100]})
 
