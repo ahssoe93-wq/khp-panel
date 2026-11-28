@@ -35,8 +35,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from flask import (Flask, Response, abort, g, jsonify, redirect,
-                   render_template, request, send_from_directory, session,
-                   url_for)
+                   render_template, render_template_string, request,
+                   session, url_for)
 
 from panels import (GB_BYTES, MM, MONTHS_GB, PanelError, add_months,
                     client_status, expiry_for, fmt_gb, make_client)
@@ -44,6 +44,13 @@ from panels import (GB_BYTES, MM, MONTHS_GB, PanelError, add_months,
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "khp_panel.db")
 SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
+
+# v6.1.13: the panel version — SINGLE SOURCE OF TRUTH. It feeds the
+# footer on every page (via the context processor below) and the
+# service-worker's cache name (the /sw.js route renders sw.js as a
+# Jinja template with this value). Bump it here on every version;
+# never hardcode a version string anywhere else.
+APP_VERSION = "6.1.13"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -62,6 +69,14 @@ else:
 
 app.secret_key = secret_key
 FERNET = Fernet(secret_key)
+
+
+@app.context_processor
+def inject_app_version():
+    # v6.1.13: every template gets {{ app_version }} — the footer in
+    # base.html renders it, so the version on screen always matches
+    # APP_VERSION with no per-template edits.
+    return {"app_version": APP_VERSION}
 
 
 def encrypt_pw(plain):
@@ -550,8 +565,15 @@ def service_worker():
     # root (not /static/) or its scope would be /static/ only and it
     # could never control the app. No-cache so a new deploy's worker
     # (new CACHE name) is picked up on the next load, never a stale one.
-    resp = send_from_directory(os.path.join(BASE_DIR, "static"), "sw.js",
-                               mimetype="application/javascript", max_age=0)
+    # v6.1.13: sw.js is rendered as a Jinja template with
+    # version=APP_VERSION, so the CACHE name always matches the
+    # release — the file itself holds a {{ version }} placeholder,
+    # never a hardcoded version string.
+    body = render_template_string(
+        open(os.path.join(BASE_DIR, "static", "sw.js"),
+             encoding="utf-8").read(),
+        version=APP_VERSION)
+    resp = Response(body, mimetype="application/javascript")
     resp.headers["Cache-Control"] = "no-cache"
     resp.headers["Service-Worker-Allowed"] = "/"
     return resp
