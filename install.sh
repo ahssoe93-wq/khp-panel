@@ -18,7 +18,7 @@ fi
 if [ "$(id -u)" -ne 0 ]; then echo "Run as root." >&2; exit 1; fi
 
 apt-get update -qq
-apt-get install -y -qq python3 python3-venv python3-pip git curl debian-keyring debian-archive-keyring apt-transport-https > /dev/null
+apt-get install -y -qq python3 python3-venv python3-pip git curl cron debian-keyring debian-archive-keyring apt-transport-https > /dev/null
 # The venv needs the ensurepip module for the EXACT python3 version on this
 # box (Ubuntu 20.04 default is 3.8, but this server's python3 is 3.9 — the
 # plain python3-venv package installs the 3.8 one and the venv build fails).
@@ -60,6 +60,14 @@ fi
 # The service runs as www-data, so it must own the app dir (it writes the
 # SQLite DB + secret.key there at runtime).
 chown -R www-data:www-data /opt/khp-panel
+
+# v6.2.0: nightly backup + cleanup — the panel backs itself up at
+# 03:00 Myanmar time (20:30 UTC) and deletes keys expired >30 days
+# (only after a good backup). Backups live in /opt/khp-panel/backups/.
+mkdir -p /opt/khp-panel/backups
+chown www-data:www-data /opt/khp-panel/backups
+CRON_LINE="30 20 * * * /opt/khp-panel/.venv/bin/python /opt/khp-panel/backup_cli.py >> /opt/khp-panel/backups/cron.log 2>&1"
+(crontab -u www-data -l 2>/dev/null | grep -v "backup_cli.py"; echo "$CRON_LINE") | crontab -u www-data -
 
 # Systemd service (runs gunicorn on 127.0.0.1:5000)
 cp khp-panel.service /etc/systemd/system/khp-panel.service
