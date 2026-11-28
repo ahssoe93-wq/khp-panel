@@ -9,6 +9,10 @@
    layout is fixed instead (see style.css v6.1.11). #}
 <link rel="manifest" href="{{ url_for('static', filename='manifest.json') }}">
 <meta name="theme-color" content="#040b1a">
+{# v6.1.18: Dark/Light mode — apply the stored theme before first
+   paint so the page never flashes dark on a light-mode device.
+   app.js re-applies it at load and keeps the pill + meta in sync. #}
+<script>try{if(localStorage.getItem('khp_theme')==='light'){document.documentElement.setAttribute('data-theme','light');var _m=document.querySelector('meta[name="theme-color"]');if(_m)_m.setAttribute('content','#eef2f7');}}catch(e){}</script>
 <link rel="apple-touch-icon" href="{{ url_for('static', filename='icon-192.png') }}">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -32,6 +36,14 @@
   </div>
   <div class="spacer"></div>
   {% if session.get('logged_in') %}
+  {# v6.1.18: Dark/Light toggle — shows the CURRENT theme (moon +
+     "Dark" in dark mode, sun + "Light" in light mode). Tapping
+     switches instantly, no reload; the choice persists per device. #}
+  <button type="button" class="theme-toggle" id="theme-toggle" onclick="toggleTheme()" aria-label="Switch theme">
+    <span class="theme-ic theme-sun"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4" fill="#f59e0b" stroke="none"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/><line x1="4.9" y1="4.9" x2="7" y2="7"/><line x1="17" y1="17" x2="19.1" y2="19.1"/><line x1="4.9" y1="19.1" x2="7" y2="17"/><line x1="17" y1="7" x2="19.1" y2="4.9"/></svg></span>
+    <span class="theme-ic theme-moon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg></span>
+    <span id="theme-label">Dark</span>
+  </button>
   <a class="chip" href="{{ url_for('logout') }}">Logout</a>
   {% endif %}
 </header>
