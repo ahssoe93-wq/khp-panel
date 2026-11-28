@@ -50,7 +50,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.1.13"
+APP_VERSION = "6.1.14"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2008,47 +2008,6 @@ def api_bulk_renew_key(server_id):
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # renewed keys leave the expiring lists
     return jsonify({"ok": True, "renewed": renewed, "failed": failed})
-
-
-@app.route("/api/server/<int:server_id>/key-ips", methods=["POST"])
-@login_required
-def api_key_ips(server_id):
-    """v6.1.3: distinct-IP counts for up to 100 keys, for the
-    key-sharing flag. Body: {"names": [...]}. 3X-UI only — Marzban
-    has no IP log API, so it answers supported=false and the UI says
-    so. The panel is fanned out to with 5 workers; a per-key failure
-    reports count null (unknown), never 0."""
-    server, err = _owned_server(server_id)
-    if err:
-        return err
-    if server["type"] != "xui":
-        return jsonify({"ok": True, "supported": False, "counts": {}})
-    data = request.get_json(force=True, silent=True) or {}
-    names = data.get("names") or []
-    if not isinstance(names, list) or not names or len(names) > 100:
-        return jsonify({"ok": False,
-                        "error": "names must be a list of 1..100 keys"}), 400
-    names = [str(n).strip() for n in names if str(n).strip()]
-    if not names:
-        return jsonify({"ok": False,
-                        "error": "names must be a list of 1..100 keys"}), 400
-    try:
-        client = make_client(server)
-    except Exception as exc:  # noqa: BLE001
-        return jsonify({"ok": False, "error": str(exc)[:300]}), 502
-
-    def one(name):
-        try:
-            res = client.client_ips(name)
-            return name, (res["count"] if res else None)
-        except Exception:  # noqa: BLE001
-            return name, None
-
-    counts = {}
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        for name, count in pool.map(one, names):
-            counts[name] = count
-    return jsonify({"ok": True, "supported": True, "counts": counts})
 
 
 @app.route("/api/server/<int:server_id>/export")
