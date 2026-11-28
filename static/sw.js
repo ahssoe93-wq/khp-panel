@@ -1,4 +1,4 @@
-/* KHP Panel v6.1.12 — service worker.
+/* KHP Panel v{{ version }} — service worker.
    Cache STATIC ASSETS ONLY (app shell: CSS / JS / logo / icons).
    NEVER cache API responses: every /api/ request is network-only,
    so key / server / online data is always live. Pages (HTML) are
@@ -6,8 +6,10 @@
    Static files are stale-while-revalidate: serve the cached copy
    at once, refresh it in the background, so a deploy that changes
    only style.css/app.js still reaches the user without waiting for
-   this file to change. Bump CACHE on every version. */
-const CACHE = 'khp-panel-v6.1.12';
+   this file to change. Bump APP_VERSION in app.py on every version —
+   the /sw.js route renders this file with that value, so the CACHE
+   name below always matches the release. */
+const CACHE = 'khp-panel-v{{ version }}';
 const SHELL = [
   '/static/style.css',
   '/static/app.js',
