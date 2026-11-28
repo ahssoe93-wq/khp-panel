@@ -64,10 +64,10 @@ button { font-family: inherit; cursor: pointer; }
 /* header */
 header {
   background: var(--bg2);
-  padding: 14px 16px;
+  padding: 10px 12px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   position: sticky;
   top: 0;
   z-index: 10;
@@ -83,7 +83,12 @@ header {
   display: flex; align-items: center; justify-content: center;
   flex: none;
 }
-header h1 { color: var(--emerald-ink); font-size: 22px; letter-spacing: 0.5px; line-height: 1.1; }
+/* v6.1.19: channel name on ONE line only — nowrap + hidden overflow
+   (JS fitHeaderTitle steps it down from 21px to a 17px floor, so the
+   longest name "STH - PREMIUM - KEY" fits at 360px). The ellipsis is
+   the safety net if JS never runs. */
+header h1 { color: var(--emerald-ink); font-size: 21px; letter-spacing: 0.5px; line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hdr-title { min-width: 0; }
 header .sub { color: var(--muted); font-size: 13px; }
 header .spacer { flex: 1; }
 .chip {
@@ -113,6 +118,27 @@ header .spacer { flex: 1; }
 .theme-toggle .theme-sun { display: none; }
 html[data-theme="light"] .theme-toggle .theme-sun { display: inline-flex; }
 html[data-theme="light"] .theme-toggle .theme-moon { display: none; }
+
+/* v6.1.19: header fix — the v6.1.18 Dark pill + Logout pill side by
+   side squeezed the channel name to 2 lines ("Dolly VPN KEY"). The
+   two pills now stack vertically in one 76px column on the right
+   (Dark on top, Logout below). Header padding/gap tightened so the
+   longest name ("STH - PREMIUM - KEY", 201px at 19px) fits at 360px:
+   360 - 12 - 44 - 10 - 76 - 12 = 206px available. */
+.hdr-actions { display: flex; flex-direction: column; gap: 6px; width: 76px; flex: none; }
+.hdr-actions .theme-toggle,
+.hdr-actions .chip { width: 100%; justify-content: center; font-size: 12px; line-height: 1.2; padding: 6px 8px; }
+/* Dark pill keeps its green frame (sample); in light mode the frame
+   is gold to match the sun icon. */
+.hdr-actions .theme-toggle { border-color: var(--emerald); }
+html[data-theme="light"] .hdr-actions .theme-toggle { border-color: #f59e0b; }
+/* v6.1.19: Logout pill gets a coloured frame like the Dark pill's
+   green one — red border #ef4444; red text #ef4444 in dark, #b91c1c
+   in light (sample). Hover keeps the red, never goes green. */
+.hdr-actions .chip { border-color: var(--red); color: var(--red); }
+.hdr-actions .chip:hover { border-color: var(--red); }
+html[data-theme="light"] .hdr-actions .chip { color: #b91c1c; border-color: #b91c1c; }
+html[data-theme="light"] .hdr-actions .chip:hover { border-color: #b91c1c; }
 
 main { max-width: 720px; margin: 0 auto; padding: 16px 16px 110px; }
 
