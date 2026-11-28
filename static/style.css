@@ -408,8 +408,40 @@ nav.bottom a.on { color: var(--emerald); font-weight: 700; }
 /* dashboard section headings — ALL CAPS, one colour each */
 /* v5: each heading sits in a SOLID colour box with dark text */
 h2.sec { text-transform: uppercase; letter-spacing: 0.5px; padding: 10px 14px; border-radius: 10px; }
-h2.sec-find { color: #0b1220; background: #38bdf8; }
-h2.sec-servers { color: #0b1220; background: var(--emerald); font-size: 22px; letter-spacing: 1px; }
+/* v6.1.15: FIND A KEY / FIND A SERVER are boxes with a magnifier at
+   the far right — tapping it turns the box itself into the search
+   field (the separate Find/Filter input boxes are gone). The head is
+   a button so the whole box is tappable; the input view keeps the
+   same solid colour with a darker inset field. Same colours as the
+   old h2.sec-find / h2.sec-servers boxes they replace. */
+.findbox { margin: 22px 0 16px; border-radius: 10px; padding: 10px 14px; }
+.findbox.find-key { background: #38bdf8; }
+.findbox.find-server { background: var(--emerald); }
+.findbox-head {
+  display: flex; align-items: center; width: 100%;
+  background: none; border: none; padding: 0; cursor: pointer;
+  color: #0b1220; font: inherit; font-size: 19px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.5px; text-align: left;
+}
+.findbox.find-server .findbox-head { font-size: 22px; letter-spacing: 1px; }
+.findbox-mag { margin-left: auto; flex: none; }
+.findbox-input { display: none; align-items: center; gap: 8px; }
+.findbox.open .findbox-input { display: flex; }
+.findbox.open .findbox-head { display: none; }
+.findbox-input input {
+  flex: 1; min-width: 0; padding: 10px 12px;
+  background: rgba(11, 18, 32, 0.28); border: 1px solid transparent;
+  border-radius: 9px; color: #fff; font-size: 15px;
+}
+.findbox-input input::placeholder { color: rgba(255, 255, 255, 0.75); }
+.findbox-input input:focus {
+  border-color: rgba(255, 255, 255, 0.6); box-shadow: none;
+}
+.findbox-x {
+  flex: none; background: none; border: none; padding: 0 4px;
+  color: #0b1220; font-size: 22px; font-weight: 700; cursor: pointer;
+  line-height: 1;
+}
 h2.sec-exp { color: #0b1220; background: #f59e0b; }
 /* stat numbers — one colour each (down state still turns it red) */
 .stat b.stat-green { color: var(--emerald); }
@@ -632,6 +664,19 @@ body[data-role="reseller"] #toast { bottom: 24px; }
    are BLUE — the same #38BDF8 as the Search pill. Only the frame
    changes; section colours, nav pills and everything else stay. */
 .group-h.country { border-color: #38bdf8; box-shadow: 0 0 14px rgba(56, 189, 248, 0.22); }
+/* v6.1.15: owner headers are SOLID colour boxes — MY SERVERS solid
+   cyan, OTHERS' solid light purple — dark text, dark dot + chevron.
+   Neither colour repeats any other box on the page: FIND A KEY is
+   blue #38BDF8, FIND A SERVER is green #00FF81, TOTAL bars are
+   yellow/orange/red. Country groups + channel headers keep their
+   neon frames (untouched). */
+.group-h.owner-mine { background: #00e5ff; border-color: #00e5ff; box-shadow: 0 0 14px rgba(0, 229, 255, 0.25); color: #0b1220; }
+.group-h.owner-others { background: #c084fc; border-color: #c084fc; box-shadow: 0 0 14px rgba(192, 132, 252, 0.25); color: #0b1220; }
+.group-h.owner-mine b, .group-h.owner-others b { color: #0b1220; }
+.group-h.owner-mine .meta .n, .group-h.owner-others .meta .n { color: #0b1220; }
+.group-h.owner-mine .meta .s, .group-h.owner-others .meta .s { color: rgba(11, 18, 32, 0.72); }
+.group-h.owner-mine .dot, .group-h.owner-others .dot { background: #0b1220; box-shadow: none; }
+.group-h.owner-mine .chev.chev-l1, .group-h.owner-others .chev.chev-l1 { color: #0b1220; }
 /* ITEM 5 — total-online strip: full-width stat-style row under the
    4 cards, same card look (emerald border + glow, big green number). */
 .online-strip {
