@@ -22,21 +22,25 @@ admin password on first run — do NOT use it in production.
 """
 import base64
 import csv
+import functools
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import urllib.parse
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from flask import (Flask, Response, abort, g, jsonify, redirect,
                    render_template, render_template_string, request,
-                   session, url_for)
+                   send_file, session, url_for)
 
 from panels import (GB_BYTES, MM, MONTHS_GB, PanelError, add_months,
                     client_status, expiry_for, fmt_gb, make_client)
@@ -50,7 +54,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.1.19"
+APP_VERSION = "6.2.0"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -158,6 +162,26 @@ def init_db():
                       name TEXT NOT NULL,
                       created_at INTEGER NOT NULL,
                       PRIMARY KEY (server_id, name))""")
+    # v6.2.0: one row per key the nightly cleanup touches (deleted or
+    # failed), so the Settings page can show what happened each night.
+    db.execute("""CREATE TABLE IF NOT EXISTS cleanup_log (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      run_at INTEGER NOT NULL,
+                      server_id INTEGER NOT NULL,
+                      server_name TEXT NOT NULL,
+                      key_name TEXT NOT NULL,
+                      expiry INTEGER NOT NULL,
+                      status TEXT NOT NULL,
+                      detail TEXT NOT NULL DEFAULT '')""")
+    # v6.2.0: the backup token authenticates the nightly Drive-upload
+    # job (no browser session). Generated once, stored in meta, shown
+    # in Settings (admin only) — a restore brings the same token back
+    # because it lives in the backed-up DB.
+    row = db.execute("SELECT value FROM meta WHERE key='backup_token'"
+                     ).fetchone()
+    if not row:
+        db.execute("INSERT INTO meta(key, value) VALUES('backup_token', ?)",
+                   (secrets.token_hex(24),))
     db.commit()
     migrate_legacy_admin(db)
     db.close()
@@ -2435,6 +2459,367 @@ def api_import_servers():
     db.commit()
     return jsonify({"ok": True, "added": added, "skipped": skipped,
                     "errors": errors})
+
+
+# ---------------------------------------------------------------- v6.2.0 backup & cleanup
+# #4 (user picked 2026-11-28, ordered 2026-11-29): every night the
+# panel backs itself up, then deletes keys expired >30 days.
+#
+# How it runs: the VPS cron (install.sh) runs backup_cli.py at 03:00
+# Myanmar time — create a backup, then (ONLY if the backup succeeded)
+# run the cleanup. A separate daily job on Muse's side downloads the
+# latest backup from /api/backup/download and uploads it to the user's
+# Google Drive ("KHP Panel Backups", last 7 kept) — the panel VPS has
+# no Google credentials, so the off-site copy is Muse's job.
+#
+# Restore (VPS dies): fresh VPS + install one-liner, then copy
+# khp_panel.db + secret.key out of the latest Drive backup zip into
+# /opt/khp-panel/ (same names, www-data owned) and restart the
+# service. Servers, users, presets and the (Fernet-encrypted) panel
+# passwords all come back, because secret.key decrypts them.
+BACKUP_DIR = os.path.join(BASE_DIR, "backups")
+BACKUP_KEEP = 7
+BACKUP_NAME_RE = re.compile(r"^khp-panel-backup-\d{8}-\d{6}\.zip$")
+CLEANUP_MIN_DAYS = 30
+CLEANUP_BACKUP_MAX_AGE = 26 * 3600  # cleanup needs a good backup <26h old
+
+
+def _backup_token():
+    return meta_get("backup_token") or ""
+
+
+def backup_auth(fn):
+    """v6.2.0: backup endpoints accept a logged-in Super Admin session
+    OR the backup token (Authorization: Bearer <token>). NOTE:
+    current_user() defaults to admin with NO session, so the session
+    branch must check session['logged_in'] explicitly — a bare
+    current_user() check would let anyone in."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if session.get("logged_in") and \
+                session.get("role") == "admin":
+            return fn(*args, **kwargs)
+        auth = (request.headers.get("Authorization") or "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        want = _backup_token()
+        if want and token and hmac.compare_digest(token, want):
+            return fn(*args, **kwargs)
+        return jsonify({"ok": False, "error": "admin only"}), 403
+    return wrapper
+
+
+def create_backup():
+    """v6.2.0: snapshot the live DB (sqlite3 backup API — a consistent
+    copy while the app runs) + secret.key + manifest into a zip in
+    backups/, keep the last 7, record the result in meta. Returns a
+    dict; on failure records the error in meta and returns ok False.
+    The zip is a FULL restore: the DB holds servers/users/presets and
+    the Fernet-encrypted panel passwords; secret.key decrypts them."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    now = time.time()
+    stamp = datetime.fromtimestamp(now, MM).strftime("%Y%m%d-%H%M%S")
+    name = "khp-panel-backup-%s.zip" % stamp
+    tmp_db = os.path.join(BACKUP_DIR, ".tmp-%s.db" % stamp)
+    path = os.path.join(BACKUP_DIR, name)
+    try:
+        src = sqlite3.connect(DB_PATH)
+        dst = sqlite3.connect(tmp_db)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        db = get_db()
+        servers = db.execute("SELECT COUNT(*) FROM servers").fetchone()[0]
+        users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        with open(tmp_db, "rb") as f:
+            db_sha = hashlib.sha256(f.read()).hexdigest()
+        manifest = {"app": "KHP Panel", "version": APP_VERSION,
+                    "created_at": int(now),
+                    "created_at_mm": datetime.fromtimestamp(
+                        now, MM).strftime("%Y-%m-%d %H:%M:%S"),
+                    "servers": servers, "users": users,
+                    "db_sha256": db_sha}
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(tmp_db, "khp_panel.db")
+            z.write(SECRET_KEY_PATH, "secret.key")
+            z.writestr("manifest.json", json.dumps(manifest, indent=2))
+        os.remove(tmp_db)
+        keep = sorted(f for f in os.listdir(BACKUP_DIR)
+                      if BACKUP_NAME_RE.match(f))
+        for old in keep[:-BACKUP_KEEP]:
+            try:
+                os.remove(os.path.join(BACKUP_DIR, old))
+            except OSError:
+                pass
+        meta_set("backup_last_at", str(int(now)))
+        meta_set("backup_last_file", name)
+        meta_set("backup_last_ok", "1")
+        meta_set("backup_last_error", "")
+        return {"ok": True, "file": name,
+                "size": os.path.getsize(path),
+                "servers": servers, "users": users,
+                "created_at": int(now)}
+    except Exception as exc:  # noqa: BLE001
+        try:
+            os.remove(tmp_db)
+        except OSError:
+            pass
+        try:
+            meta_set("backup_last_ok", "0")
+            meta_set("backup_last_error", str(exc)[:200])
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": False, "error": str(exc)[:300]}
+
+
+def backup_status():
+    """v6.2.0: last backup + last cleanup + local backup list + recent
+    cleanup log, for the Settings page and the Drive-upload job."""
+    db = get_db()
+    last_at = meta_get("backup_last_at")
+    local = []
+    if os.path.isdir(BACKUP_DIR):
+        for f in sorted((f for f in os.listdir(BACKUP_DIR)
+                         if BACKUP_NAME_RE.match(f)), reverse=True):
+            p = os.path.join(BACKUP_DIR, f)
+            local.append({"file": f, "size": os.path.getsize(p),
+                          "mtime": int(os.path.getmtime(p))})
+    log = db.execute("SELECT * FROM cleanup_log "
+                     "ORDER BY id DESC LIMIT 20").fetchall()
+    return {
+        "ok": True,
+        "last_backup_at": int(last_at) if last_at else 0,
+        "last_backup_file": meta_get("backup_last_file") or "",
+        "last_backup_ok": meta_get("backup_last_ok") == "1",
+        "last_backup_error": meta_get("backup_last_error") or "",
+        "backups": local,
+        "token": _backup_token(),
+        "cleanup_running": meta_get("cleanup_running") == "1",
+        "cleanup_last_at": int(meta_get("cleanup_last_at") or 0),
+        "cleanup_last_checked": int(meta_get("cleanup_last_checked") or 0),
+        "cleanup_last_deleted": int(meta_get("cleanup_last_deleted") or 0),
+        "cleanup_last_failed": int(meta_get("cleanup_last_failed") or 0),
+        "cleanup_last_error": meta_get("cleanup_last_error") or "",
+        "cleanup_log": [dict(r) for r in log],
+    }
+
+
+def select_cleanup_candidates(clients, now=None):
+    """v6.2.0 (pure — unit-tested): from one server's merged client
+    list, the keys the nightly cleanup may delete: date-expired MORE
+    than 30 days ago. NEVER: active keys, keys with no expiry
+    (unlimited), keys expired <=30 days, or keys that only hit their
+    GB limit while the expiry date is still in the future — only the
+    DATE decides. Returns (candidates, stats)."""
+    now = now or time.time()
+    cutoff = now - CLEANUP_MIN_DAYS * 86400
+    cands = []
+    stats = {"active": 0, "no_expiry": 0, "expired_recent": 0,
+             "gb_only": 0}
+    for c in clients:
+        exp = c.get("expiry") or 0
+        if not exp:
+            stats["no_expiry"] += 1
+            continue
+        if exp > now:
+            if c.get("limit") and (c.get("used") or 0) >= c["limit"]:
+                stats["gb_only"] += 1
+            else:
+                stats["active"] += 1
+            continue
+        if exp >= cutoff:
+            # expired within the last 30 days (including exactly 30
+            # days ago — "more than 30 days" excludes the boundary).
+            stats["expired_recent"] += 1
+            continue
+        # exp < cutoff: date-expired MORE than 30 days ago.
+        cands.append(c)
+    return cands, stats
+
+
+def _all_servers_admin():
+    """All servers, Super Admin scope (no per-user filter — the
+    nightly job is an admin job). Mirrors get_server's decryption."""
+    rows = get_db().execute(
+        "SELECT * FROM servers ORDER BY sort_order, name").fetchall()
+    out = []
+    for row in rows:
+        d = dict(row)
+        d["admin_pw"] = decrypt_pw(d["admin_pw_enc"]) \
+            if d["admin_pw_enc"] else ""
+        out.append(d)
+    return out
+
+
+def _acquire_cleanup_lock():
+    """Atomic across gunicorn workers: the UPDATE only succeeds when
+    the flag is '0'. Returns True when this process owns the run."""
+    db = get_db()
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('cleanup_running', '0')")
+    cur = db.execute("UPDATE meta SET value='1' "
+                     "WHERE key='cleanup_running' AND value='0'")
+    db.commit()
+    return cur.rowcount == 1
+
+
+def _release_cleanup_lock():
+    db = get_db()
+    db.execute("UPDATE meta SET value='0' WHERE key='cleanup_running'")
+    db.commit()
+
+
+def run_cleanup(dry_run=False):
+    """v6.2.0: scan ALL servers, delete keys date-expired >30 days.
+    Runs ONLY after a good backup <26h old (dry runs skip the gate —
+    they delete nothing). Each deletion uses the SAME delete path as
+    the UI (delete_merged_client / delete_user, which verify the key
+    is gone) and is logged in cleanup_log. A down/unreachable server
+    is SKIPPED — nothing is ever deleted from a server we could not
+    read. Synchronous — the HTTP route runs it in a thread, the
+    nightly CLI runs it inline. Returns a summary dict."""
+    now = time.time()
+    if not dry_run:
+        last_at = meta_get("backup_last_at")
+        last_ok = meta_get("backup_last_ok") == "1"
+        if not (last_ok and last_at and
+                now - int(last_at) < CLEANUP_BACKUP_MAX_AGE):
+            return {"ok": False,
+                    "error": "cleanup refused: no good backup in the "
+                             "last 26 hours — run a backup first"}
+    if not _acquire_cleanup_lock():
+        return {"ok": False, "error": "cleanup already running"}
+    try:
+        servers = _all_servers_admin()
+        run_at = int(now)
+
+        def scan(full):
+            try:
+                return full, server_all_clients(full)
+            except Exception:  # noqa: BLE001
+                return full, None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            scans = list(pool.map(scan, servers))
+        checked = deleted = failed = 0
+        log_rows = []
+        deleted_keys = []
+        for full, clients in scans:
+            if clients is None:
+                continue  # server down — skipped, never deleted from
+            checked += len(clients)
+            cands, _stats = select_cleanup_candidates(clients, now)
+            for c in cands:
+                name = c["name"]
+                exp = c.get("expiry") or 0
+                if dry_run:
+                    deleted_keys.append(
+                        {"server": full["name"], "name": name,
+                         "expiry": exp})
+                    continue
+                try:
+                    client = make_client(full)
+                    if full["type"] == "xui":
+                        client.delete_merged_client(name)
+                    else:
+                        client.delete_user(name)
+                    note_key_deleted(full["id"], name)
+                    HEALTH_CACHE.pop(full["id"], None)
+                    status, detail = "deleted", ""
+                    deleted += 1
+                    deleted_keys.append(
+                        {"server": full["name"], "name": name,
+                         "expiry": exp})
+                except Exception as exc:  # noqa: BLE001
+                    status, detail = "failed", str(exc)[:200]
+                    failed += 1
+                log_rows.append((run_at, full["id"], full["name"],
+                                 name, exp, status, detail))
+        if not dry_run:
+            db = get_db()
+            if log_rows:
+                db.executemany(
+                    "INSERT INTO cleanup_log(run_at, server_id, "
+                    "server_name, key_name, expiry, status, detail) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?)", log_rows)
+                db.commit()
+            invalidate_overview()
+            meta_set("cleanup_last_at", str(run_at))
+            meta_set("cleanup_last_checked", str(checked))
+            meta_set("cleanup_last_deleted", str(deleted))
+            meta_set("cleanup_last_failed", str(failed))
+            meta_set("cleanup_last_error", "")
+        return {"ok": True, "dry_run": dry_run,
+                "servers": len(servers), "checked": checked,
+                "deleted": 0 if dry_run else deleted,
+                "would_delete": len(deleted_keys) if dry_run else 0,
+                "failed": failed, "deleted_keys": deleted_keys}
+    except Exception as exc:  # noqa: BLE001
+        if not dry_run:
+            try:
+                meta_set("cleanup_last_error", str(exc)[:200])
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": False, "error": str(exc)[:300]}
+    finally:
+        _release_cleanup_lock()
+
+
+def _cleanup_thread():
+    with app.app_context():
+        run_cleanup(dry_run=False)
+
+
+@app.route("/api/backup/status")
+@backup_auth
+def api_backup_status():
+    return jsonify(backup_status())
+
+
+@app.route("/api/backup/run", methods=["POST"])
+@backup_auth
+def api_backup_run():
+    return jsonify(create_backup())
+
+
+@app.route("/api/backup/download/<path:name>")
+@backup_auth
+def api_backup_download(name):
+    # v6.2.0: the name must be exactly one of our backup files — no
+    # separators, no traversal, no other file on the box.
+    if not BACKUP_NAME_RE.match(name):
+        abort(404)
+    path = os.path.join(BACKUP_DIR, name)
+    if not os.path.isfile(path):
+        abort(404)
+    return send_file(path, as_attachment=True, download_name=name,
+                     mimetype="application/zip")
+
+
+@app.route("/api/backup/cleanup", methods=["POST"])
+@backup_auth
+def api_backup_cleanup():
+    data = request.get_json(force=True, silent=True) or {}
+    if data.get("dry_run"):
+        # Preview only: scan + select, delete nothing (~one scan).
+        return jsonify(run_cleanup(dry_run=True))
+    if meta_get("cleanup_running") == "1":
+        return jsonify({"ok": False,
+                        "error": "cleanup already running"}), 409
+    threading.Thread(target=_cleanup_thread, daemon=True).start()
+    return jsonify({"ok": True, "started": True})
+
+
+@app.route("/api/backup/regenerate-token", methods=["POST"])
+@login_required
+@require_admin
+def api_backup_regenerate_token():
+    # Session admin only (never token auth — a token must not rotate
+    # itself out from under the nightly job by accident).
+    token = secrets.token_hex(24)
+    meta_set("backup_token", token)
+    return jsonify({"ok": True, "token": token})
 
 
 if __name__ == "__main__":
