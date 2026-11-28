@@ -391,10 +391,11 @@ nav.bottom a.on { color: var(--emerald); font-weight: 700; }
 .chip-btn.sel.blue { background: #38bdf8; border-color: #38bdf8; }
 
 /* v6.1.10: key-card action buttons in a 3-column grid — link
-   buttons (Outline / Vless-WS / Vless-XHTTP) on row 1, Renew /
+   buttons (Outline / Vless-WS / Vless-X) on row 1, Renew /
    Swap / Disable on row 2, Edit / Delete on row 3. Buttons are
-   small enough that the longest label ("Vless-XHTTP") fits at
-   360px (12px font under 560px); labels never wrap or overflow. */
+   small enough that the longest label ("Vless-WS") fits at
+   360px (12px font under 560px); labels never wrap or overflow.
+   v6.1.12: Vless-XHTTP renamed Vless-X (truncated in narrow cards). */
 .actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
 .actions .btn { min-width: 0; padding: 7px 6px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 560px) { .actions .btn { font-size: 12px; } }
