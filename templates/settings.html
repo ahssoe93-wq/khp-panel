@@ -62,6 +62,27 @@
   <button class="btn block" onclick="addUser()">Add reseller</button>
 </div>
 
+{# v6.2.0: nightly backup + auto cleanup — Super Admin only (whole page is admin-only). #}
+<h2 class="sec">Backup &amp; cleanup</h2>
+<div class="card">
+  <p class="muted small">Every night at 03:00 the panel backs up its database on this server, then deletes keys expired more than 30 days ago (only after a good backup). The backup holds everything needed to rebuild the panel: servers, users, presets and the encryption key for the panel passwords. A daily job also copies the latest backup to Google Drive ("KHP Panel Backups").</p>
+  <div id="backup-status"><div class="spin">Loading…</div></div>
+  <div class="row" style="margin-top:12px">
+    <button class="btn" onclick="runBackupNow(this)">Back up now</button>
+    <button class="btn ghost" onclick="previewCleanup(this)">Preview cleanup</button>
+    <button class="btn ghost" onclick="runCleanupNow(this)">Run cleanup now</button>
+  </div>
+  <div id="backup-result" style="margin-top:10px"></div>
+  <div id="cleanup-log" style="margin-top:10px"></div>
+  <div style="height:12px"></div>
+  <label>Backup token (for the nightly Drive upload — keep it private)</label>
+  <div class="row">
+    <input id="backup-token" readonly style="flex:1">
+    <button class="btn ghost" onclick="copyText(document.getElementById('backup-token').value, 'Token copied')">Copy</button>
+    <button class="btn ghost" onclick="regenBackupToken(this)">New token</button>
+  </div>
+</div>
+
 {# v6: bulk server import — paste a JSON array of servers. #}
 <h2 class="sec">Bulk import servers</h2>
 <div class="card">
