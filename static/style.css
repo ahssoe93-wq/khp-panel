@@ -746,3 +746,63 @@ main { padding-bottom: calc(110px + env(safe-area-inset-bottom, 0px)); }
 .group-h.country .meta .s, .person-h .meta .s {
   display: inline; font-size: 14px; font-weight: 700; color: var(--emerald);
 }
+
+/* ---- v6.1.13 ---- */
+/* ITEM 1 — version footer: "KHP Panel • v6.1.13" at the bottom of
+   EVERY page, BELOW the bottom nav (fixed, always visible). The nav
+   is lifted by the footer's height, and the page/toast bottom
+   padding grows by the same 28px so nothing is hidden behind it.
+   Resellers have no nav, so only their padding/toast move. */
+footer.ver-foot {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+  height: calc(28px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  display: flex; align-items: center; justify-content: center;
+  background: var(--bg); border-top: 1px solid var(--border);
+  color: var(--muted); font-size: 13px;
+}
+footer.ver-foot b { color: var(--gold); font-weight: 700; }
+nav.bottom { bottom: calc(28px + env(safe-area-inset-bottom, 0px)); }
+main { padding-bottom: calc(138px + env(safe-area-inset-bottom, 0px)); }
+body[data-role="reseller"] main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
+#toast { bottom: calc(118px + env(safe-area-inset-bottom, 0px)); }
+body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
+
+/* ITEM 2 — group-header actions at the FAR RIGHT: the "+" add-server
+   button and the expand chevron live in one .g-actions wrapper that
+   is pushed to the row's right edge with a clear 14px gap between
+   them. Before, they hung cramped mid-row (right after the dot)
+   with empty space to their right. The owner headers (MY SERVERS /
+   OTHER) keep their two-line meta's margin-left:auto doing the
+   pushing, so their wrapper only needs the 6px gap the chevron
+   had before. The chevron rules stay (L1 green 18px, L2 blue 14px)
+   — only the position changes. */
+.g-actions { display: flex; align-items: center; gap: 14px; flex: none; }
+.group-h.country .g-actions, .person-h .g-actions { margin-left: auto; }
+.group-h .g-actions { margin-left: 6px; }
+.g-actions .chev { margin-left: 0; }
+.g-actions .group-add { margin-left: 0; }
+
+/* ITEMS 5+6 — TOTAL / owner section bars (sec-head): the badge sits
+   OUTSIDE the coloured bar, to its right, in the BAR's own colour
+   (yellow expiring, orange low-GB, red expired) — before, all three
+   badges were dark red/maroon regardless of the bar. The bar itself
+   is now flex:1 with min-width:0 (it was flex:none, so the long
+   "TOTAL LOW GB — UNDER 10 GB LEFT" label took the whole row and
+   pushed the number off-screen — the old Low GB bug). The label
+   stays FULL text, never shortened: on narrow phones the bar drops
+   to 12px so the longest label still fits on ONE line beside the
+   badge at 360px (measured with Liberation Sans Bold: 240px text
+   + 24px padding = 264px vs a 276px budget — 328px content minus
+   a ~42px badge and the 10px gap). min-width:0 + normal wrapping
+   is the safety net: on a device whose font runs wider, the label
+   wraps instead of ever pushing the badge off-screen again.
+   The chevron and "tap to show" text are gone from the markup
+   (app.js secHeaderHtml); the bar stays tappable to expand. */
+.sec-head h2.sec { flex: 1 1 auto; min-width: 0; }
+.badge-exp { background: #facc15; color: #0b1220; }
+.badge-lowgb { background: #f97316; color: #0b1220; }
+.badge-expired { background: var(--red); color: #fff; }
+@media (max-width: 560px) {
+  .sec-head h2.sec { font-size: 12px; padding: 10px 12px; }
+}
