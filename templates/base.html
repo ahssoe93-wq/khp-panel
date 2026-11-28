@@ -27,7 +27,7 @@
    login whenever a snapshot existed). #}
 <header>
   <img class="logo-img" src="{{ url_for('static', filename='logo.png') }}" alt="KHP">
-  <div>
+  <div class="hdr-title">
     {# v6: the header shows the logged-in user's display name — the
        Super Admin sees "KHP PANEL", resellers see their channel name.
        Logged out (the shared login page) it says "KHP FAMILY PANEL". #}
@@ -36,6 +36,10 @@
   </div>
   <div class="spacer"></div>
   {% if session.get('logged_in') %}
+  {# v6.1.19: the two pills stack vertically in one 76px column
+     (theme toggle on top, sign-out below) — side by side they
+     squeezed the channel name to 2 lines ("Dolly VPN KEY"). #}
+  <div class="hdr-actions">
   {# v6.1.18: Dark/Light toggle — shows the CURRENT theme (moon +
      "Dark" in dark mode, sun + "Light" in light mode). Tapping
      switches instantly, no reload; the choice persists per device. #}
@@ -45,6 +49,7 @@
     <span id="theme-label">Dark</span>
   </button>
   <a class="chip" href="{{ url_for('logout') }}">Logout</a>
+  </div>
   {% endif %}
 </header>
 <main id="page">
