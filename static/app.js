@@ -1478,13 +1478,16 @@ function renderClients() {
       // Vless-XHTTP (user's exact words) and sit in the 3-column
       // .actions grid: row 1 links, row 2 Renew/Swap/Disable,
       // row 3 Edit/Delete. Behaviour unchanged.
+      // v6.1.12: Vless-XHTTP renamed Vless-X (user: the long label
+      // truncated to "Vless-XH…" in narrow cards) — same button,
+      // same XHTTP link, only the label is shorter.
       const copyBtns =
         (proto !== 'vless'
           ? '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this)">Outline</button>'
           : '') +
         (proto !== 'outline'
           ? '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'ws\', this)">Vless-WS</button>' +
-            '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'xhttp\', this)">Vless-XHTTP</button>'
+            '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>'
           : '');
       return '<div class="card client' + (isExpiringToday(c) ? ' expiring-today' : '') + (isNew ? ' is-new' : '') + '">' +
       '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
@@ -2124,12 +2127,37 @@ function addServerFromGroup(country) {
   });
 }
 let EDITING_ID = null;
+/* v6.1.12: OWNER-EDIT BUG — editing a reseller server (STH-TH45-241)
+   in Settings + Save silently reassigned it to admin (STH 13→12).
+   Root cause: the Owner <select> starts with only the "admin (me)"
+   option (templates/settings.html); its reseller options are added
+   asynchronously by loadUsers() -> populateOwnerDropdown(). If
+   editServer() ran before that fetch returned, setting
+   f-owner.value = 'sth28' silently failed (no matching option ->
+   value ''), the form showed "admin (me)", and Save sent owner=''
+   which the API turns into 'admin'. Fix: make sure the server's
+   owner exists as an option BEFORE setting the value, using the
+   USERS list for the display name when known. populateOwnerDropdown()
+   rebuilds the options later but preserves sel.value, so this
+   composes with it in either order. */
+function ensureOwnerOption(username) {
+  const sel = document.getElementById('f-owner');
+  if (!sel || !username) return;
+  if ([...sel.options].some(o => o.value === username)) return;
+  const users = (typeof USERS !== 'undefined' && USERS) ? USERS : [];
+  const u = users.find(x => x.username === username);
+  const opt = document.createElement('option');
+  opt.value = username;
+  opt.textContent = u ? username + ' — ' + (u.display_name || '') : username;
+  sel.appendChild(opt);
+}
 function editServer(id) {
   const s = SERVERS.find(x => x.id === id);
   if (!s) return;
   EDITING_ID = id;
   document.getElementById('f-name').value = s.name || '';
   document.getElementById('f-country').value = s.country || '';
+  ensureOwnerOption(s.owner || 'admin');
   document.getElementById('f-owner').value = s.owner || 'admin';
   document.getElementById('f-type').value = s.type || 'xui';
   document.getElementById('f-base').value = s.base_url || '';
