@@ -510,10 +510,15 @@ function ownerGroupHtml(key, title, servers, f, persons) {
       let ph = '<div class="person-h" data-group="' + esc(pkey) + '" onclick="toggleGroup(\'' + esc(pkey) + '\')">' +
         '<b>' + esc(p.servers[0].owner_display || p.owner) + '</b>' +
         groupMetaHtml(p.servers, true) +
-        // v6.1.13: chevron in .g-actions at the FAR RIGHT (was
-        // mid-row with empty space to its right, like the country
-        // headers).
-        '<span class="g-actions"><span class="chev chev-l2">' + pchev + '</span></span></div>';
+        // v6.1.17: "+" on every reseller owner-group header (admin
+        // only) — opens the add-server form with that reseller as
+        // the Owner. Same circular button, same far-right spot in
+        // .g-actions before the chevron, as the country-group "+"
+        // (v6.1.10). The reseller username is passed so the new
+        // server joins this reseller.
+        '<span class="g-actions">' +
+        (IS_ADMIN ? '<button class="group-add" title="Add server for ' + esc(p.servers[0].owner_display || p.owner) + '" onclick="event.stopPropagation();addServerForOwner(\'' + esc(p.owner).replace(/'/g, "\\'") + '\')">+</button>' : '') +
+        '<span class="chev chev-l2">' + pchev + '</span></span></div>';
       if (pCollapsed) return ph;
       return ph + '<div class="person-body">' +
         '<div class="person-servers-h">SERVERS</div>' +
@@ -2082,6 +2087,26 @@ function addServerFromGroup(country) {
     if (!f) return;
     cancelEdit();
     f.value = country;
+    window.scrollTo({top: document.getElementById('form-title').offsetTop - 10, behavior: 'smooth'});
+    const name = document.getElementById('f-name');
+    if (name) name.focus();
+  });
+}
+/* v6.1.17: "+" on a reseller owner-group header (admin only) — open
+   the Settings add-server form with that reseller pre-filled as the
+   Owner. ensureOwnerOption() FIRST (v6.1.12 fix): the Owner select's
+   reseller options arrive asynchronously via loadUsers() ->
+   populateOwnerDropdown(), so setting the value before the option
+   exists silently fails and Save would send owner='' (which the API
+   turns into 'admin'). populateOwnerDropdown() preserves sel.value,
+   so this composes in either order. */
+function addServerForOwner(owner) {
+  goTab('/settings').then(() => {
+    const f = document.getElementById('f-owner');
+    if (!f) return;
+    cancelEdit();
+    ensureOwnerOption(owner);
+    f.value = owner;
     window.scrollTo({top: document.getElementById('form-title').offsetTop - 10, behavior: 'smooth'});
     const name = document.getElementById('f-name');
     if (name) name.focus();
