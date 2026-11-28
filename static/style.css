@@ -643,18 +643,6 @@ body[data-role="reseller"] #toast { bottom: 24px; }
 .online-strip b { font-size: 28px; color: var(--emerald); }
 .online-strip span { color: var(--muted); font-size: 14px; }
 .online-strip .dot { width: 12px; height: 12px; }
-/* ITEM 4 — key-sharing flag: amber badge on rows used from 3+ IPs
-   (2 phones is normal, so 3+ is the warning line). */
-.badge-shared {
-  background: #f59e0b; color: #0b1220;
-  font-size: 11px; font-weight: 800;
-  border-radius: 12px; padding: 2px 8px;
-  vertical-align: middle; margin-left: 8px; white-space: nowrap;
-}
-/* ITEM 1 — bulk-renew bar: the month picker sits next to the Renew
-   button. (Inputs default to width:100% in this stylesheet, so the
-   picker needs an explicit width.) */
-.ren-month { width: auto; flex: none; padding: 7px 10px; font-size: 14px; }
 /* v6.1.3 + chevron update: expand-arrow hierarchy — parent vs child
    arrows differ in colour AND size (colour matters most). L1 owner
    groups (MY SERVERS / OTHER) green 18px; L2 country + channel
@@ -790,13 +778,15 @@ body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bott
    is now flex:1 with min-width:0 (it was flex:none, so the long
    "TOTAL LOW GB — UNDER 10 GB LEFT" label took the whole row and
    pushed the number off-screen — the old Low GB bug). The label
-   stays FULL text, never shortened: on narrow phones the bar drops
-   to 12px so the longest label still fits on ONE line beside the
-   badge at 360px (measured with Liberation Sans Bold: 240px text
-   + 24px padding = 264px vs a 276px budget — 328px content minus
-   a ~42px badge and the 10px gap). min-width:0 + normal wrapping
-   is the safety net: on a device whose font runs wider, the label
-   wraps instead of ever pushing the badge off-screen again.
+   v6.1.14: the Low GB label is shortened to "TOTAL UNDER 10GB
+   LEFT" (user: 12px was too small, keep 19px) so all three labels
+   render at 19px on ONE line beside the badge at 360px (measured
+   with Liberation Sans Bold: "TOTAL UNDER 10GB LEFT" 242px,
+   "TOTAL EXPIRING IN 3 DAYS" 254px, "TOTAL EXPIRED KEYS" 207px,
+   vs a ~256px text budget after the side padding was trimmed
+   12px -> 10px). min-width:0 + normal wrapping is the safety net:
+   on a device whose font runs wider, the label wraps instead of
+   ever pushing the badge off-screen again.
    The chevron and "tap to show" text are gone from the markup
    (app.js secHeaderHtml); the bar stays tappable to expand. */
 .sec-head h2.sec { flex: 1 1 auto; min-width: 0; }
@@ -804,5 +794,5 @@ body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bott
 .badge-lowgb { background: #f97316; color: #0b1220; }
 .badge-expired { background: var(--red); color: #fff; }
 @media (max-width: 560px) {
-  .sec-head h2.sec { font-size: 12px; padding: 10px 12px; }
+  .sec-head h2.sec { font-size: 19px; padding: 10px 10px; }
 }
