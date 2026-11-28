@@ -67,7 +67,12 @@ chown -R www-data:www-data /opt/khp-panel
 mkdir -p /opt/khp-panel/backups
 chown www-data:www-data /opt/khp-panel/backups
 CRON_LINE="30 20 * * * /opt/khp-panel/.venv/bin/python /opt/khp-panel/backup_cli.py >> /opt/khp-panel/backups/cron.log 2>&1"
-(crontab -u www-data -l 2>/dev/null | grep -v "backup_cli.py"; echo "$CRON_LINE") | crontab -u www-data -
+# NOTE: crontab -l exits 1 when www-data has no crontab yet, and grep -v
+# exits 1 when it prints nothing — either one kills this script under
+# `set -e` + `pipefail` before the service restart (found 2026-11-29: the
+# v6.2.0 install stopped right after git pull twice). The `|| true`
+# neutralises both so the cron line is always written.
+{ crontab -u www-data -l 2>/dev/null | grep -v "backup_cli.py" || true; echo "$CRON_LINE"; } | crontab -u www-data -
 
 # Systemd service (runs gunicorn on 127.0.0.1:5000)
 cp khp-panel.service /etc/systemd/system/khp-panel.service
