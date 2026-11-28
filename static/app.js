@@ -53,7 +53,7 @@ let OV_BY_OWNER = {};
 // v6.1.2: the "total" aggregate from /api/key-overview — the same
 // three lists merged across ALL visible servers (admin: 54; reseller:
 // own servers only). Renders as the TOTAL sections below MY SERVERS /
-// OTHER on the admin dashboard.
+// OTHERS' on the admin dashboard.
 let OV_TOTAL = null;
 let OV_STATS = null, OVERVIEW_LOADED = false;
 let EXP_COUNTS = {};
@@ -167,7 +167,7 @@ async function loadDashboard(force) {
     SERVERS = sj.servers;
     IS_ADMIN = sj.role === 'admin';
     // v6.1: on the first load, MY SERVERS starts expanded for the admin
-    // (OTHER + the person groups stay collapsed). Seeded once per device.
+    // (OTHERS' + the person groups stay collapsed). Seeded once per device.
     if (IS_ADMIN && !localStorage.getItem('khp_owner_seeded_v61')) {
       EXPANDED.add('owner:admin');
       localStorage.setItem('khp_owner_seeded_v61', '1');
@@ -352,7 +352,7 @@ function serverRowHtml(s) {
    the name + flag + dot + "+" + chevron squeezed the meta narrow.
    The one-line version lives on its own dedicated line (see
    style.css v6.1.11) and can never stack. line=false keeps the old
-   two-line meta for the owner headers (MY SERVERS / OTHER), whose
+   two-line meta for the owner headers (MY SERVERS / OTHERS'), whose
    short fixed names leave the meta room. */
 function groupMetaHtml(items, line) {
   const hasHealth = items.some(s => HEALTH[s.id]);
@@ -384,7 +384,7 @@ function renderServers() {
     return;
   }
   // v6.1: the Super Admin sees owner grouping — MY SERVERS on top, then
-  // OTHER with one sub-group per reseller (channel name). Resellers
+  // OTHERS' with one sub-group per reseller (channel name). Resellers
   // keep the country grouping (they only ever see their own servers).
   if (IS_ADMIN) { renderServersByOwner(el, list, f); return; }
   // group by country: Singapore / Japan / Thailand first, then the rest
@@ -423,7 +423,7 @@ function renderServers() {
   if (lastServersHtml !== html) { el.innerHTML = html; lastServersHtml = html; }
 }
 /* v6.1.1: admin owner grouping — nested drill-down.
-   MY SERVERS (his 12) expanded by default; OTHER (the 42 reseller
+   MY SERVERS (his 12) expanded by default; OTHERS' (the 42 reseller
    servers) collapsed by default; inside it one collapsed sub-group
    per reseller, headed by their channel name. Tapping a top group
    opens SG / JP / TH country groups inside it (collapsed by default);
@@ -440,7 +440,7 @@ function renderServersByOwner(el, list, f) {
   let html = '';
   // a filter hides a top group with no matches (like country groups)
   if (mine.length || !f) html += ownerGroupHtml('owner:admin', 'MY SERVERS', mine, f, null);
-  if (others.length || !f) html += ownerGroupHtml('group:other', 'OTHER', others, f,
+  if (others.length || !f) html += ownerGroupHtml('group:other', "OTHERS'", others, f,
     personOrder.map(o => ({owner: o, servers: persons[o]})));
   // v6.1.2: TOTAL sections below the owner groups (admin only) — the
   // same three lists aggregated across ALL visible servers.
@@ -489,7 +489,13 @@ function countryGroupsHtml(servers, f, keyPrefix) {
 function ownerGroupHtml(key, title, servers, f, persons) {
   const collapsed = f ? false : !EXPANDED.has(key);
   const chev = collapsed ? '▼' : '▲';
-  let html = '<div class="group-h" data-group="' + esc(key) + '" onclick="toggleGroup(\'' + esc(key) + '\')">' +
+  // v6.1.15: owner headers are SOLID colour boxes — MY SERVERS solid
+  // cyan, OTHERS' solid light purple (dark text, dark dot + chevron
+  // via CSS). The class comes from the group key, so the reseller
+  // channel headers (.person-h) and country groups are untouched.
+  const ownCls = key === 'owner:admin' ? ' owner-mine' :
+    key === 'group:other' ? ' owner-others' : '';
+  let html = '<div class="group-h' + ownCls + '" data-group="' + esc(key) + '" onclick="toggleGroup(\'' + esc(key) + '\')">' +
     '<b>' + esc(title) + '</b>' + groupMetaHtml(servers) +
     // v6.1.13: chevron in .g-actions (same wrapper as the country /
     // channel headers — the two-line meta's margin-left:auto still
@@ -631,7 +637,7 @@ function ownerSectionsHtml(owner) {
   }).join('');
 }
 /* v6.1.2: the TOTAL sections — same three lists aggregated across ALL
-   visible servers (the admin's 54), rendered below MY SERVERS / OTHER.
+   visible servers (the admin's 54), rendered below MY SERVERS / OTHERS'.
    Titles are the per-owner titles with "Total " in front (the h2.sec
    CSS uppercases them). Reseller dashboards never render these: their
    own three sections already ARE their totals. Collapse state reuses
@@ -1799,12 +1805,41 @@ function snapshotTab(url) {
     q: q ? q.value : '', sf: sf ? sf.value : ''};
   persistTabCache();
 }
+/* v6.1.15: FIND A KEY / FIND A SERVER are boxes with a magnifier —
+   tapping it turns THAT box itself into the search field (the
+   separate Find/Filter input boxes are gone). The inputs keep their
+   ids (#q / #server-filter), so the search + filter handlers,
+   snapshot restore and the Search tab all work exactly as before.
+   Closing clears the query/filter first, so no stale search or
+   filter survives the box closing. */
+function openFindBox(which, doFocus) {
+  const box = document.getElementById('find-' + which + '-box');
+  if (!box) return;
+  box.classList.add('open');
+  if (doFocus !== false) {
+    const inp = box.querySelector('input');
+    if (inp) inp.focus();
+  }
+}
+function closeFindBox(which) {
+  const box = document.getElementById('find-' + which + '-box');
+  if (!box) return;
+  const inp = box.querySelector('input');
+  if (inp && inp.value) {
+    inp.value = '';
+    inp.dispatchEvent(new Event('input', {bubbles: true}));
+  }
+  box.classList.remove('open');
+}
 function bindDashboardInputs() {
   const sf = document.getElementById('server-filter');
   if (sf) sf.addEventListener('input', filterServers);
   const q = document.getElementById('q');
   if (q) q.addEventListener('input', debounce(globalSearch, 350));
   if (location.hash === '#search') {
+    // v6.1.15: the search field lives inside the box now — open it
+    // first, otherwise focusing a hidden input does nothing.
+    openFindBox('key');
     const q2 = document.getElementById('q');
     if (q2) q2.focus();
   }
@@ -1832,6 +1867,10 @@ function initDashboardSmart() {
       if (q && snap.q) q.value = snap.q;
       const sf = document.getElementById('server-filter');
       if (sf && snap.sf) sf.value = snap.sf;
+      // v6.1.15: a restored query/filter must be VISIBLE — reopen the
+      // box it lives in (no focus: this is a background restore).
+      if (q && snap.q) openFindBox('key', false);
+      if (sf && snap.sf) openFindBox('server', false);
       // v5.1: re-render the restored view from the restored state at once
       // — a snapshot saved by older code shows expanded groups, while the
       // restored EXPANDED set says collapsed; without this the old view
@@ -1868,6 +1907,9 @@ function swapMain(url, data, push) {
     if (q && data.q) q.value = data.q;
     const sf = document.getElementById('server-filter');
     if (sf && data.sf) sf.value = data.sf;
+    // v6.1.15: reopen a box holding a restored query/filter (no focus).
+    if (q && data.q) openFindBox('key', false);
+    if (sf && data.sf) openFindBox('server', false);
   }
   if (url === '/settings' && SERVERS.length) {
     // v4.2: the dashboard already fetched the server list — show real
@@ -1906,6 +1948,9 @@ function navTab(link, ev) {
     setActiveTab('search');
     const q = document.getElementById('q');
     if (q) {
+      // v6.1.15: the search field lives inside the box now — open it
+      // first, otherwise focusing a hidden input does nothing.
+      openFindBox('key');
       q.focus();
       q.scrollIntoView({behavior: 'smooth', block: 'start'});
       history.replaceState(null, '', '/dashboard#search');
@@ -1915,7 +1960,7 @@ function navTab(link, ev) {
         // the user tapped the Search tab.
         setActiveTab('search');
         const q2 = document.getElementById('q');
-        if (q2) { q2.focus(); q2.scrollIntoView({behavior: 'smooth'}); }
+        if (q2) { openFindBox('key'); q2.focus(); q2.scrollIntoView({behavior: 'smooth'}); }
       });
     }
     return false;
