@@ -423,7 +423,6 @@ h2.sec { text-transform: uppercase; letter-spacing: 0.5px; padding: 10px 14px; b
   color: #0b1220; font: inherit; font-size: 19px; font-weight: 700;
   text-transform: uppercase; letter-spacing: 0.5px; text-align: left;
 }
-.findbox.find-server .findbox-head { font-size: 22px; letter-spacing: 1px; }
 .findbox-mag { margin-left: auto; flex: none; }
 .findbox-input { display: none; align-items: center; gap: 8px; }
 .findbox.open .findbox-input { display: flex; }
