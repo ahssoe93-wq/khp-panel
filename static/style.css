@@ -722,13 +722,16 @@ body[data-role="reseller"] #toast { bottom: 24px; }
 .server .srv-edit { flex: none; white-space: nowrap; }
 /* "+" button on country-group headers (Item 5, admin only): opens
    the add-server form with that country pre-filled. Sits between
-   the group meta and the expand chevron. */
-.group-h .group-add {
+   the group meta and the expand chevron. v6.1.17: the same circular
+   button also sits on reseller owner-group headers (.person-h) —
+   same size, border and colour, opening the form with that reseller
+   as the Owner. */
+.group-h .group-add, .person-h .group-add {
   flex: none; width: 34px; height: 34px; border-radius: 50%;
   border: 2px solid #38bdf8; background: transparent; color: #38bdf8;
   font-size: 20px; font-weight: 800; line-height: 1; margin-left: 8px;
 }
-.group-h .group-add:hover { background: rgba(56, 189, 248, .12); }
+.group-h .group-add:hover, .person-h .group-add:hover { background: rgba(56, 189, 248, .12); }
 
 /* ---- v6.1.11 ---- */
 /* Fixed layout, 3X-UI style (user's complaint, 2026-11-28): on his
