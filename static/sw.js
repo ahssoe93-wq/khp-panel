@@ -1,4 +1,4 @@
-/* KHP Panel v6.1.11 — service worker.
+/* KHP Panel v6.1.12 — service worker.
    Cache STATIC ASSETS ONLY (app shell: CSS / JS / logo / icons).
    NEVER cache API responses: every /api/ request is network-only,
    so key / server / online data is always live. Pages (HTML) are
@@ -7,7 +7,7 @@
    at once, refresh it in the background, so a deploy that changes
    only style.css/app.js still reaches the user without waiting for
    this file to change. Bump CACHE on every version. */
-const CACHE = 'khp-panel-v6.1.11';
+const CACHE = 'khp-panel-v6.1.12';
 const SHELL = [
   '/static/style.css',
   '/static/app.js',
