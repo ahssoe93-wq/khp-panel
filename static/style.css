@@ -82,14 +82,12 @@ header {
   flex: none;
 }
 /* v6.1.19: channel name on ONE line only — nowrap + hidden overflow
-   (JS fitHeaderTitle steps it down from 21px to a 17px floor, so the
+   (JS fitHeaderTitle steps it down from 21px to a 15px floor, so the
    longest name "STH - PREMIUM - KEY" fits at 360px). The ellipsis is
    the safety net if JS never runs. */
-header h1 { color: var(--emerald-ink); font-size: 21px; letter-spacing: 0.5px; line-height: 1.1; display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-/* v6.2.11: the name truncates, the version never does — the old
-   whole-h1 ellipsis cut "v6.2.10" to "v6..." on long names
-   ("STH - PREMIUM - KEY"). */
-.hdr-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+/* v6.2.12: the h1 is a plain name again — the version no longer sits
+   beside it (v6.2.10/6.2.11), so no flex row and no .hdr-name span. */
+header h1 { color: var(--emerald-ink); font-size: 21px; letter-spacing: 0.5px; line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hdr-title { min-width: 0; }
 header .sub { color: var(--muted); font-size: 13px; }
 header .spacer { flex: 1; }
@@ -273,8 +271,11 @@ main { max-width: 720px; margin: 0 auto; padding: 16px 16px 110px; }
    size/weight/wrapping unchanged. */
 /* v6.2.5 (item 4): key names a touch smaller so long names fit on
    one line — the text ellipsises instead of wrapping. */
+/* v6.2.12: the ellipsis is GONE — key names shrink to fit instead
+   (fitKeyNames in app.js steps 15px -> 10px), so a name is never
+   cut to "…". overflow hidden stays as the safety net only. */
 .client .name { font-weight: 700; font-size: 15px; color: var(--amber); display: flex; align-items: center; gap: 6px; }
-.client .name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 auto; }
+.client .name-text { overflow: hidden; white-space: nowrap; min-width: 0; flex: 1 1 auto; }
 /* v6.2.5 (item 2): the searched key flashes once when the server
    page opens on it — a soft emerald glow that fades out. */
 .card.client.flash { animation: flashbg 2.4s ease-out 1; }
@@ -545,15 +546,9 @@ h2.sec-exp { color: #0b1220; background: #f59e0b; }
 .stat b.stat-green { color: var(--emerald-ink); }
 .stat b.stat-blue { color: #38bdf8; }
 .stat b.stat-red { color: var(--red); }
-/* NEW badge on just-created keys */
-.badge-new {
-  background: var(--emerald); color: var(--bg);
-  font-size: 11px; font-weight: 800;
-  border-radius: 12px; padding: 2px 8px;
-  vertical-align: middle; margin-left: 8px;
-  flex: none;
-}
-.client.is-new { border-color: var(--emerald); }
+/* v6.2.12: the NEW badge is GONE (user order 2026-11-30) — its rules
+   are removed, not just hidden. If a badge ever comes back, it goes
+   ONLY on today's sold keys. */
 /* slimmer usage bar on key cards */
 .client .bar { height: 5px; margin-top: 8px; }
 /* collapsible key-section header (v4) — tap to show/hide */
@@ -725,8 +720,8 @@ h2.sec-expired { color: #fff; background: var(--red); }
   margin-bottom: 12px;
 }
 .sel-all { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 700; color: var(--text); cursor: pointer; margin: 0; }
-.sel-all input[type="checkbox"] { width: 22px; height: 22px; accent-color: #38bdf8; margin: 0; }
-.key-check { width: 22px; height: 22px; accent-color: #38bdf8; flex: none; margin: 0; }
+.sel-all input[type="checkbox"] { width: 18px; height: 18px; accent-color: #38bdf8; margin: 0; }
+.key-check { width: 18px; height: 18px; accent-color: #38bdf8; flex: none; margin: 0; }
 /* online / offline pill on key rows (next to the status badge) */
 .badges { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex: none; }
 /* v6.2.7: the status stack is one tidy right-aligned column — every
@@ -1111,13 +1106,13 @@ html[data-theme="light"] .sold-total .sold-name { color: #b45309; }
 .sales-pick-row .muted { margin-left: auto; text-align: right; }
 
 /* ---- v6.2.10 ---- */
-/* ITEM 4 — header brand is a reload button (logo + channel name).
-   ITEM 8 — version beside the channel name, BRIGHT WHITE in dark
+/* ITEM 4 — header brand is a reload button (logo + channel name). */
+/* v6.2.12 — version under "Own VPN Panel": SMALL white 11px in dark
    mode; dark ink on light mode (white would vanish on the light
-   header). The version shrinks with the name (fitHeaderTitle). */
+   header). Replaces the v6.2.10/6.2.11 beside-the-name version. */
 .hdr-brand { display: flex; align-items: center; gap: 10px; min-width: 0; cursor: pointer; }
-.hdr-ver { color: #fff; font-size: .85em; font-weight: 700; flex: none; }
-html[data-theme="light"] .hdr-ver { color: #0b1220; }
+.hdr-ver-sub { color: #fff; font-size: 11px; font-weight: 700; line-height: 1.3; }
+html[data-theme="light"] .hdr-ver-sub { color: #0b1220; }
 /* ITEM 5 — the bottom nav is now ONE floating circular Settings
    button (admin only). The old pill rules (nav-servers / nav-search /
    nav-settings) no longer match anything and stay as dead CSS. */
