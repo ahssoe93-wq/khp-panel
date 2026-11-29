@@ -278,7 +278,9 @@ main { max-width: 720px; margin: 0 auto; padding: 16px 16px 110px; }
   100% { box-shadow: 0 0 0 0 transparent; }
 }
 .status { font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 12px; }
-.status.active { background: rgba(0,255,129,.15); color: var(--emerald-ink); }
+/* v6.2.7: "Active" is SOLID cyan neon #00E5FF with dark text, everywhere
+   it appears (user order 2026-11-29 — the old translucent green is gone). */
+.status.active { background: #00E5FF; color: #0b1220; }
 .status.expired { background: rgba(239,68,68,.15); color: var(--red); }
 .status.disabled { background: rgba(148,163,184,.15); color: var(--muted); }
 .status.over-limit { background: rgba(251,191,36,.15); color: var(--amber); }
@@ -713,6 +715,29 @@ h2.sec-expired { color: #fff; background: var(--red); }
 .key-check { width: 22px; height: 22px; accent-color: #38bdf8; flex: none; margin: 0; }
 /* online / offline pill on key rows (next to the status badge) */
 .badges { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex: none; }
+/* v6.2.7: the status stack is one tidy right-aligned column — every
+   pill the same width with centred text (the scattered Active / Online
+   / Outline the user circled on his phone). */
+.badges .status, .badges .pill-online, .badges .pill-offline,
+.badges .pill-proto { width: 84px; text-align: center; }
+/* v6.2.7: search cards stack THREE pills (Active / Online / protocol)
+   in the row height the name + 2-line meta already sets (~60px), so
+   the card does NOT grow: 3 x ~15px pills + 2 x 2px gaps ≈ 50px, inside
+   the ~53px the old 2-pill stack already took. Font a touch smaller,
+   as the user allowed. */
+.badges.compact { gap: 2px; }
+.badges.compact .status, .badges.compact .pill-online,
+.badges.compact .pill-offline, .badges.compact .pill-proto {
+  font-size: 11px; line-height: 1.2; padding: 1px 8px;
+}
+/* protocol pill on search cards — a copy button shaped like the other
+   pills (dark fill, grey frame); same copyLink behaviour as the old
+   "Outline" button it replaces. */
+.pill-proto {
+  font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 12px;
+  background: #1e293b; color: #e2e8f0; border: 1px solid #475569;
+  white-space: nowrap; cursor: pointer; font-family: inherit;
+}
 .pill-online {
   font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 12px;
   background: rgba(34, 197, 94, .15); color: #4ade80;
