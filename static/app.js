@@ -1061,7 +1061,7 @@ function expiringRowHtml(c) {
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleRenSel(this)">' +
     '<div class="grow">' +
-    '<div class="name">' + esc(c.name) + '</div>' +
+    '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • expires ' + esc(c.expiry_h) +
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
     '<span class="status ' + c.status + '">' + c.status + '</span></div>' +
@@ -1070,7 +1070,7 @@ function expiringRowHtml(c) {
 function lowGbRowHtml(c) {
   const proto = c.protocol || 'outline';
   return '<div class="card client"><div class="row"><div class="grow">' +
-    '<div class="name">' + esc(c.name) + '</div>' +
+    '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.remaining_h) + ' left of ' + esc(c.limit_h) +
     ' • exp ' + esc(c.expiry_h) + '</div></div>' +
     '<span class="status ' + c.status + '">' + c.status + '</span></div>' +
@@ -1091,7 +1091,7 @@ function expiredRowHtml(c) {
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleExpSel(this)">' +
     '<div class="grow">' +
-    '<div class="name">' + esc(c.name) + '</div>' +
+    '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + reason + '</div></div>' +
     '<span class="status expired">expired</span></div>' +
     '<div class="actions">' +
@@ -1318,11 +1318,14 @@ function renderSearchResults() {
       const n = esc(c.name).replace(/'/g, "\\'");
       const proto = c.protocol || 'outline';
       return '<div class="card client" data-server="' + c.server_id + '" data-name="' + esc(c.name) +
-      '" onclick="location.href=\'/server/' + c.server_id + '\'">' +
-      '<div class="row"><div class="grow"><div class="name">' + esc(c.name) + '</div>' +
+      // v6.2.5 (item 2): the key rides along in ?key=, so the server
+      // page pins it to the top and flashes it once.
+      '" onclick="location.href=\'/server/' + c.server_id + '?key=' + encodeURIComponent(c.name) + '\'">' +
+      '<div class="row"><div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
       '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.used_h) + ' / ' + esc(c.limit_h) +
       ' • exp ' + esc(c.expiry_h) + '</div></div>' +
-      '<span class="status ' + c.status + '">' + c.status + '</span>' +
+      '<div class="badges"><span class="status ' + c.status + '">' + c.status + '</span>' +
+      onlinePillHtml(c) + '</div>' +
       // v6.1.3: Copy on every search result — stopPropagation so the
       // copy does not navigate to the server page. v6.1.10: labelled
       // "Outline" like the key card's main-link button.
@@ -1349,6 +1352,27 @@ let SORT_BY = 'newest'; // v4: newest keys first (was expiry)
 let FILTER_BY = 'all';
 const PAGE_SIZE = 20;
 let SHOWN = PAGE_SIZE;
+/* v6.2.5 (item 2): a key reached from the magnifier search is pinned
+   to the top of this list and flashed once — HIGHLIGHT_NAME is the
+   key, HIGHLIGHT_SCROLLED keeps the scroll one-time. Any filter,
+   sort or list change clears it. */
+let HIGHLIGHT_NAME = null;
+let HIGHLIGHT_SCROLLED = false;
+function clearHighlight() { HIGHLIGHT_NAME = null; HIGHLIGHT_SCROLLED = false; }
+/* v6.2.5 (item 1): a just-created key must be the first row — force
+   the list back to Newest / All and clear the find box, and sync the
+   chips the template renders (they always start on Newest / All, but
+   the module-level sort var used to survive a tab swap). */
+function resetListToNewest() {
+  SORT_BY = 'newest';
+  FILTER_BY = 'all';
+  SHOWN = PAGE_SIZE;
+  clearHighlight();
+  const f = document.getElementById('client-filter');
+  if (f) f.value = '';
+  document.querySelectorAll('#sort-chips .chip-btn').forEach(x => x.classList.toggle('sel', x.dataset.sort === 'newest'));
+  document.querySelectorAll('#filter-chips .chip-btn').forEach(x => x.classList.toggle('sel', x.dataset.filter === 'all'));
+}
 const ARMED = {}; // two-click confirm state, keyed by action+name
 /* v4 SPEED: after a key action, update ONLY that key's row from the
    action's own response — no full /clients re-fetch, no health re-check
@@ -1537,6 +1561,12 @@ async function loadServerPage() {
     const j = await api('/api/server/' + SERVER_ID + '/clients');
     ALL_CLIENTS = j.clients;
     document.getElementById('count-all').textContent = ALL_CLIENTS.length;
+    // v6.2.5 (item 1): the sort/filter vars start on Newest / All,
+    // as the chips render. (item 2): a ?key= from the magnifier
+    // search pins that key to the top with a one-time flash.
+    resetListToNewest();
+    const hk = new URLSearchParams(location.search).get('key');
+    if (hk) { HIGHLIGHT_NAME = hk; HIGHLIGHT_SCROLLED = false; }
     renderClients();
     // v6: VLESS section (3X-UI only) — shown when the server has a
     // VLESS inbound; the Add Key modal gets the Outline/VLESS switch.
@@ -1644,6 +1674,7 @@ async function submitBulkCreate() {
   const count = parseInt(document.getElementById('bulk-count').value, 10);
   const gbRaw = (document.getElementById('bulk-gb').value || '').trim();
   const dateRaw = (document.getElementById('bulk-date').value || '').trim();
+  const timeRaw = (document.getElementById('bulk-time').value || '').trim();
   const bulkTier = selectedTier('bulk-months');
   const months = bulkTier ? bulkTier.months : 1;
   const protoBtn = document.querySelector('#bulk-proto .sel');
@@ -1660,11 +1691,18 @@ async function submitBulkCreate() {
     const picked = new Date(dateRaw + 'T00:00:00');
     const today = new Date(); today.setHours(0, 0, 0, 0);
     if (picked < today) { toast('Expiry date is in the past'); return; }
+  } else if (timeRaw !== '') {
+    toast('Pick a custom date to go with the time'); return;
   }
   const body = {base_name: base, count, months, protocol: proto};
   if (gbRaw !== '') body.gb = parseFloat(gbRaw);
   else if (bulkTier) body.gb = bulkTier.gb; // v6.1.6: preset tier GB
   if (dateRaw !== '') body.expiry_date = dateRaw;
+  // v6.2.5: an exact hour applies only with a custom date.
+  if (dateRaw !== '' && timeRaw !== '') {
+    if (!/^\d{2}:\d{2}$/.test(timeRaw)) { toast('Pick a valid time'); return; }
+    body.expiry_time = timeRaw;
+  }
   btn.disabled = true; btn.textContent = 'Creating…';
   try {
     const j = await api('/api/server/' + SERVER_ID + '/bulk-add-key', {
@@ -1686,8 +1724,9 @@ async function submitBulkCreate() {
       '<button class="btn ghost block" onclick="closeBulkCreate()">Done</button>';
     toast('Created ' + j.created_count + ' keys');
     // the new keys appear at the top at once (Newest sort + NEW badge)
+    // — unshifted in reverse so BulkA-1 (not the last one) is first.
     const now = Math.floor(Date.now() / 1000);
-    j.created.forEach(k => {
+    j.created.slice().reverse().forEach(k => {
       const c = {name: k.name, server_id: SERVER_ID, status: 'active', enable: true,
         used: 0, used_h: '0 GB', limit: j.limit, limit_h: fmtGB(j.limit),
         expiry: 0, expiry_h: j.expiry_h, pct: 0, created_at: now,
@@ -1696,7 +1735,7 @@ async function submitBulkCreate() {
     });
     if (typeof ALL_CLIENTS !== 'undefined') {
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
-      SHOWN = PAGE_SIZE;
+      resetListToNewest();
       renderClients();
     }
     scheduleQuietSync(SERVER_ID);
@@ -1749,6 +1788,13 @@ function filteredClients() {
     list.sort((a, b) => (b.used || 0) - (a.used || 0));
   else
     list.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  // v6.2.5 (item 2): the key reached from the magnifier search pins
+  // to the front, ahead of the sort — so it is the first row on the
+  // server page and needs no hunting.
+  if (HIGHLIGHT_NAME) {
+    const i = list.findIndex(c => c.name === HIGHLIGHT_NAME);
+    if (i > 0) list.unshift(list.splice(i, 1)[0]);
+  }
   return list;
 }
 function isNewKey(c) {
@@ -1794,9 +1840,9 @@ function renderClients() {
           ? '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'ws\', this)">Vless-WS</button>' +
             '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>'
           : '');
-      return '<div class="card client' + (isExpiringToday(c) ? ' expiring-today' : '') + (isNew ? ' is-new' : '') + '">' +
+      return '<div class="card client' + (isExpiringToday(c) ? ' expiring-today' : '') + (isNew ? ' is-new' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">' +
       '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
-      '<div class="grow"><div class="name">' + esc(c.name) +
+      '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
       (isNew ? '<span class="badge-new">NEW</span>' : '') + '</div></div>' +
       '<div class="badges"><span class="status ' + c.status + '">' + c.status + '</span>' +
       onlinePillHtml(c) + '</div></div>' +
@@ -1810,6 +1856,16 @@ function renderClients() {
       '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
       '</div></div>';
     }).join('');
+  }
+  // v6.2.5 (item 2): the searched key flashes once and scrolls into
+  // view; the pin clears on the next filter/sort/list change.
+  if (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED) {
+    const flash = el.querySelector('.card.client.flash');
+    if (flash) {
+      flash.scrollIntoView({ block: 'center' });
+      HIGHLIGHT_SCROLLED = true;
+      setTimeout(clearHighlight, 60000);
+    }
   }
   document.getElementById('page-info').textContent =
     'Showing ' + Math.min(SHOWN, list.length) + ' of ' + list.length + ' keys';
@@ -1923,8 +1979,47 @@ function openSubInfo(serverId, name, proto) {
     '<div class="subinfo-row"><span class="muted">Days left</span><b>' + days + '</b></div>' +
     '<div class="subinfo-row"><span class="muted">Protocol</span><b>' + protoLabel + '</b></div>' +
     '</div>' +
+    '<div id="subinfo-links"><div class="muted small">Loading link…</div></div>' +
     '<div style="height:14px"></div>' +
     '<button class="btn ghost block" onclick="closeActionModal()">Close</button>');
+  // v6.2.5 (item 6): the same link(s) the key card's copy button
+  // copies, each with its own Copy — like 3xui.
+  loadSubInfoLinks(serverId, name);
+}
+/* v6.2.5 (item 6): fetch the key's link(s) for the Sub-info dialog —
+   the same endpoints the key card's copy buttons use, so Copy copies
+   the exact same link. Dual Outline+VLESS shows both, Outline first. */
+async function loadSubInfoLinks(serverId, name) {
+  const box = document.getElementById('subinfo-links');
+  if (!box) return;
+  const rows = [];
+  try {
+    const c = findClientRecord(serverId, name);
+    const proto = c ? (c.protocol || 'outline') : 'outline';
+    if (proto !== 'vless') {
+      const j = await api('/api/server/' + serverId + '/link/' + encodeURIComponent(name));
+      if (j.link) rows.push(['Outline', j.link]);
+    }
+    if (proto !== 'outline') {
+      const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
+      if (j.links) {
+        if (j.links.ws) rows.push(['VLESS WS', j.links.ws]);
+        if (j.links.xhttp) rows.push(['VLESS XHTTP', j.links.xhttp]);
+      }
+    }
+  } catch (e) {
+    box.innerHTML = '<div class="error">Could not load link: ' + esc(e.message) + '</div>';
+    return;
+  }
+  if (!rows.length) {
+    box.innerHTML = '<div class="muted small" style="margin-top:10px">No link available for this key.</div>';
+    return;
+  }
+  box.innerHTML = rows.map(([label, link], i) =>
+    '<div class="muted small" style="margin-top:10px">' + label + ' link:</div>' +
+    '<div class="linkbox" id="subinfo-link-' + i + '">' + esc(link) + '</div>' +
+    '<button class="btn block" onclick="copyText(document.getElementById(\'subinfo-link-' + i + '\').textContent, \'' + label + ' link copied\')">Copy ' + label + ' link</button>'
+  ).join('');
 }
 // v6.2.4: no UI button calls swapKey any more (Sub-info replaced Swap
 // on every key card); the function stays for the retained /swap
@@ -2075,25 +2170,40 @@ function baseNameOf(name) {
   // suffix (a dateless name is its own base name).
   return (name || '').replace(/__\d{1,2}[_-]\d{1,2}[-_]\d{4}$/, '');
 }
+/* v6.2.5 (item 5): the exact hour this key actually expires, in the
+   browser's local (Myanmar) time — '' when the key uses the panel
+   default (3X-UI: named date +1 day 00:00; Marzban: 23:59), so the
+   time box stays blank and re-saving keeps the default. */
+function expiryTimePrefill(c, name) {
+  if (!c || !c.expiry) return '';
+  const d = new Date(c.expiry * 1000);
+  const iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  if (iso !== nameDateISO(name)) return '';
+  const hh = d.getHours(), mm = d.getMinutes();
+  const isMarzban = (typeof SERVER_TYPE !== 'undefined' && SERVER_TYPE === 'marzban');
+  if (isMarzban && hh === 23 && mm === 59) return '';
+  return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+}
 function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   let gbVal = gbPrefill, dateVal = datePrefill;
-  if (gbVal == null || !dateVal) {
-    // v6.1.5: one merged list — the key is looked up there whatever
-    // its protocol is.
-    const list = (typeof ALL_CLIENTS !== 'undefined' ? ALL_CLIENTS : []);
-    const c = list.find(x => x.name === name);
-    if (c) {
-      if (gbVal == null) gbVal = Math.round((c.limit || 0) / 1073741824) || 400;
-      if (!dateVal) dateVal = nameDateISO(name);
-    }
+  let timeVal = '';
+  // v6.2.5: the Edit box holds the FULL key name (item 7) and the
+  // time box is pre-filled with the key's exact expiry hour (item 5)
+  // — both need the record, so look it up whenever it is around.
+  const list = (typeof ALL_CLIENTS !== 'undefined' ? ALL_CLIENTS : []);
+  const c = list.find(x => x.name === name) || findClientRecord(serverId, name);
+  if (c) {
+    if (gbVal == null) gbVal = Math.round((c.limit || 0) / 1073741824) || 400;
+    if (!dateVal) dateVal = nameDateISO(name);
+    timeVal = expiryTimePrefill(c, name);
   }
   if (gbVal == null) gbVal = 400;
   if (!dateVal) dateVal = '';
   openActionModal('Edit key — ' + name,
-    '<p class="muted">GB can be any number. A new expiry date renames the key to that date; used traffic is kept.</p>' +
+    '<p class="muted">GB can be any number. A new expiry date renames the key to that date; used traffic is kept. The name box holds the full key name — what you type is the new name.</p>' +
     '<div style="height:12px"></div>' +
     '<label>Customer name</label>' +
-    '<input id="edit-name" type="text" value="' + esc(baseNameOf(name)) + '">' +
+    '<input id="edit-name" type="text" value="' + esc(name) + '">' +
     '<div style="height:12px"></div>' +
     '<label>GB limit</label>' +
     '<input id="edit-gb" type="number" min="1" step="1" value="' + gbVal + '">' +
@@ -2103,6 +2213,9 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
     ).join('') + '</div>' +
     '<label>Expiry date</label>' +
     '<input id="edit-date" type="date" value="' + dateVal + '">' +
+    '<label>Expiry time</label>' +
+    '<input id="edit-time" type="time" value="' + timeVal + '">' +
+    '<p class="muted small">Leave the time blank for the default (midnight after the date / 23:59). A time only applies with a date.</p>' +
     '<div style="height:12px"></div>' +
     '<div class="row"><button class="btn" id="edit-save" style="flex:1" onclick="submitEdit(' + serverId + ', \'' + esc(name).replace(/'/g, "\\'") + '\', this, \'' + (proto || 'outline') + '\')">Save changes</button>' +
     '<button class="btn ghost" style="flex:1" onclick="closeActionModal()">Cancel</button></div>');
@@ -2111,15 +2224,25 @@ async function submitEdit(serverId, name, btn, proto) {
   clearQuietSync();
   const gbRaw = document.getElementById('edit-gb').value;
   const dateRaw = document.getElementById('edit-date').value;
+  const timeRaw = (document.getElementById('edit-time').value || '').trim();
   const gb = parseFloat(gbRaw);
   const body = {};
   if (gbRaw !== '' && !isNaN(gb) && gb > 0) body.gb = gb;
-  if (dateRaw && /^\d{4}-\d{2}-\d{2}$/.test(dateRaw)) body.expiry_date = dateRaw;
-  // v6.2.4: a changed customer name renames the key (same password /
-  // UUID — the old link keeps working); an unchanged name is not sent.
+  // v6.2.5 (item 5): an exact hour — a time-only change moves the
+  // expiry without renaming. Only sent when set.
+  if (timeRaw !== '') {
+    if (!/^\d{2}:\d{2}$/.test(timeRaw)) { toast('Pick a valid time'); return; }
+    body.expiry_time = timeRaw;
+  }
+  // v6.2.5 (item 7): the box holds the FULL name — what is typed is
+  // the new name, verbatim. The date field is only sent when it
+  // differs from the name's own date (a date-only change renames the
+  // key to that date); when the typed name carries a date that
+  // disagrees with the field, the typed name wins.
   const nameRaw = (document.getElementById('edit-name').value || '').trim();
-  if (nameRaw && nameRaw !== baseNameOf(name)) body.name = nameRaw;
-  if (!body.gb && !body.expiry_date && !body.name) { toast('Change the name, GB or the date first'); return; }
+  if (nameRaw && nameRaw !== name) body.full_name = nameRaw;
+  if (dateRaw && /^\d{4}-\d{2}-\d{2}$/.test(dateRaw) && dateRaw !== nameDateISO(name)) body.expiry_date = dateRaw;
+  if (!body.gb && !body.expiry_date && !body.full_name && !body.expiry_time) { toast('Change the name, GB, date or time first'); return; }
   btn.disabled = true; btn.textContent = 'Saving…';
   try {
     const base = proto === 'vless'
@@ -2169,6 +2292,7 @@ async function submitAddKey() {
   // v4: optional custom GB / custom expiry date override the preset.
   const gbRaw = (document.getElementById('add-gb').value || '').trim();
   const dateRaw = (document.getElementById('add-date').value || '').trim();
+  const timeRaw = (document.getElementById('add-time').value || '').trim();
   const body = {name, months};
   if (gbRaw !== '') {
     const gb = parseFloat(gbRaw);
@@ -2185,6 +2309,13 @@ async function submitAddKey() {
     const today = new Date(); today.setHours(0, 0, 0, 0);
     if (picked < today) { toast('Expiry date is in the past'); return; }
     body.expiry_date = dateRaw;
+    // v6.2.5: an exact hour applies only with a custom date.
+    if (timeRaw !== '') {
+      if (!/^\d{2}:\d{2}$/.test(timeRaw)) { toast('Pick a valid time'); return; }
+      body.expiry_time = timeRaw;
+    }
+  } else if (timeRaw !== '') {
+    toast('Pick a custom date to go with the time'); return;
   }
   const protoBtn = document.querySelector('#add-proto .sel');
   const proto = protoBtn ? protoBtn.dataset.p : 'outline';
@@ -2223,7 +2354,7 @@ async function submitAddKey() {
         protocol: proto,
       });
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
-      SHOWN = PAGE_SIZE;
+      resetListToNewest();
       renderClients();
     }
     scheduleQuietSync(SERVER_ID);
