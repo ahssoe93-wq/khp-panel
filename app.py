@@ -43,7 +43,8 @@ from flask import (Flask, Response, abort, g, jsonify, redirect,
                    send_file, session, url_for)
 
 from panels import (GB_BYTES, MM, MONTHS_GB, PanelError, add_months,
-                    client_status, expiry_for, fmt_gb, make_client)
+                    client_status, expiry_for, fmt_gb, make_client,
+                    parse_name_date)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "khp_panel.db")
@@ -54,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.3"
+APP_VERSION = "6.2.4"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -930,12 +931,12 @@ def _today_sales_ids_from(data):
 @app.route("/api/today-sales/add", methods=["POST"])
 @login_required
 def api_today_sales_add():
-    # v6.2.2: reseller-only management — the admin gets no sales box
-    # and no + / − controls, so the endpoint refuses admin outright.
+    # v6.2.4: the admin manages his OWN servers' sale picks too (the
+    # owner-page box on MY SERVERS) — the blanket admin 403 is gone;
+    # the ownership filter below does the work (a server only passes
+    # when its owner == the logged-in username, so other owners'
+    # servers are still refused, for admin and resellers alike).
     u = current_user()
-    if u["role"] == "admin":
-        return jsonify({"ok": False,
-                        "error": "resellers only"}), 403
     data = request.get_json(force=True, silent=True) or {}
     ids = _today_sales_ids_from(data)
     if ids is None:
@@ -956,18 +957,21 @@ def api_today_sales_add():
         if cur.rowcount:
             added.append(sid)
     db.commit()
+    # v6.2.4: the response list is the caller's full visible set
+    # (every owner's picks for the admin — the same list GET returns),
+    # so the frontend's SALES stays complete after an add.
+    owner = None if u["role"] == "admin" else u["username"]
     return jsonify({"ok": True, "date": today,
-                    "servers": today_sales_list(u["username"]),
+                    "servers": today_sales_list(owner),
                     "added": added})
 
 
 @app.route("/api/today-sales/remove", methods=["POST"])
 @login_required
 def api_today_sales_remove():
+    # v6.2.4: same as add — no blanket admin 403; the ownership
+    # filter below refuses any server the caller does not own.
     u = current_user()
-    if u["role"] == "admin":
-        return jsonify({"ok": False,
-                        "error": "resellers only"}), 403
     data = request.get_json(force=True, silent=True) or {}
     ids = _today_sales_ids_from(data)
     if ids is None:
@@ -986,8 +990,10 @@ def api_today_sales_remove():
         if cur.rowcount:
             removed.append(sid)
     db.commit()
+    # v6.2.4: same as add — the caller's full visible set.
+    owner = None if u["role"] == "admin" else u["username"]
     return jsonify({"ok": True, "date": today,
-                    "servers": today_sales_list(u["username"]),
+                    "servers": today_sales_list(owner),
                     "removed": removed})
 
 
@@ -1360,9 +1366,12 @@ def api_gb_key(server_id, name):
 @login_required
 def api_edit_key(server_id, name):
     """Edit a key (v3): custom GB limit and/or expiry date. Body:
-    {"gb": <GB number, optional>, "expiry_date": "YYYY-MM-DD", optional}.
-    A date change RENAMES the key to the new date (the name encodes the
-    expiry); a GB-only change does not rename. Returns the new name +
+    {"gb": <GB number, optional>, "expiry_date": "YYYY-MM-DD", optional,
+     "name": <new customer name, optional>}. A date change RENAMES the
+    key to the new date (the name encodes the expiry); a GB-only change
+    does not rename. v6.2.4: a customer NAME change renames the key to
+    the new name (same password/UUID kept — the old link still works);
+    an unchanged name behaves exactly as before. Returns the new name +
     new link, like the renew endpoint."""
     server, err = _key_action_server(server_id)
     if err:
@@ -1385,7 +1394,19 @@ def api_edit_key(server_id, name):
         except ValueError:
             return jsonify({"ok": False,
                             "error": "expiry_date must be YYYY-MM-DD"}), 400
-    if gb is None and new_date is None:
+    # v6.2.4: optional customer-name change — same alnum/_- rule as
+    # Add Key; only a base name DIFFERENT from the current one counts
+    # as a change (an unchanged name is not a rename).
+    new_name_base = None
+    if data.get("name") is not None:
+        raw = "".join(ch for ch in str(data.get("name")).strip()
+                      if ch.isalnum() or ch in "_-")
+        if not raw:
+            return jsonify({"ok": False,
+                            "error": "customer name needed"}), 400
+        if raw != parse_name_date(name)[0]:
+            new_name_base = raw
+    if gb is None and new_date is None and new_name_base is None:
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
@@ -1394,10 +1415,12 @@ def api_edit_key(server_id, name):
             # v6.1.5: edits BOTH sides of a dual customer (a date
             # change renames both records to the same new date).
             rec, new_name = client.edit_merged_client(name, gb_bytes,
-                                                      new_date)
+                                                      new_date,
+                                                      new_name_base)
             link, links = _merged_links(client, rec)
         else:
-            rec, new_name = client.edit_user(name, gb_bytes, new_date)
+            rec, new_name = client.edit_user(name, gb_bytes, new_date,
+                                             new_name_base)
             link = client.build_link(rec)
             links = None
     except Exception as exc:  # noqa: BLE001
@@ -2411,12 +2434,24 @@ def api_edit_vless_key(server_id, name):
         except ValueError:
             return jsonify({"ok": False,
                             "error": "expiry_date must be YYYY-MM-DD"}), 400
-    if gb is None and new_date is None:
+    # v6.2.4: optional customer-name change (same rule as the Outline
+    # edit endpoint — a base name different from the current one).
+    new_name_base = None
+    if data.get("name") is not None:
+        raw = "".join(ch for ch in str(data.get("name")).strip()
+                      if ch.isalnum() or ch in "_-")
+        if not raw:
+            return jsonify({"ok": False,
+                            "error": "customer name needed"}), 400
+        if raw != parse_name_date(name)[0]:
+            new_name_base = raw
+    if gb is None and new_date is None and new_name_base is None:
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
         gb_bytes = int(gb * 1073741824) if gb is not None else None
-        rec, new_name = client.edit_vless_client(name, gb_bytes, new_date)
+        rec, new_name = client.edit_vless_client(name, gb_bytes, new_date,
+                                                 new_name_base)
         links = client.build_vless_links(rec)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
