@@ -106,14 +106,15 @@ let EXP_COUNTS = {};
 // failed). Null/missing = unknown — the row shows no count, never
 // a fake number. Refreshed with the overview every 60s.
 let OV_PER_SERVER_ONLINE = null;
-// v6.2.2: TODAY'S SALES VPS — the reseller's picks for today
-// (Asia/Yangon date, from /api/today-sales). SALES is the pick list;
-// applySalesToServers() stamps s.sale_today on every SERVERS entry,
-// so the SALE badge renders on server rows in the country groups
-// (reseller dashboard AND the admin's OTHERS' view) and the box.
-// The 60s refresh re-fetches the set, so a pick made on another
-// device shows up without a reload. SALES_LOADED gates the count:
-// before the first fetch the box says "Loading…" — never a fake 0.
+// v6.2.2: TODAY'S SALES (renamed from "TODAY'S SALES VPS" in v6.2.3)
+// — the reseller's picks for today (Asia/Yangon date, from
+// /api/today-sales). SALES is the pick list; applySalesToServers()
+// stamps s.sale_today on every SERVERS entry, so the SALE badge
+// renders on server rows in the country groups (reseller dashboard
+// AND the admin's OTHERS' view) and the box. The 60s refresh
+// re-fetches the set, so a pick made on another device shows up
+// without a reload. SALES_LOADED gates the count badge: before the
+// first fetch there is no badge — never a fake 0.
 let SALES = [], SALES_DATE = '', SALES_LOADED = false;
 function applySalesToServers() {
   const ids = new Set(SALES.map(s => s.id));
@@ -775,14 +776,17 @@ function secBodyHtml(owner, which, list, total) {
   }
   return body;
 }
-/* v6.2.2: TODAY'S SALES VPS — reseller-only box directly ABOVE the
+/* v6.2.3: TODAY'S SALES — reseller-only box directly ABOVE the
    EXPIRING IN 3 DAYS bar. Works like the TOTAL bars: tapping the bar
    toggles expand/collapse (no chevron — the user had it removed);
    the + / − round buttons are separate controls (stopPropagation, so
-   they never toggle the box). Collapsed shows "N servers on sale" +
-   the count badge at the far right edge, like the EXPIRING bars.
-   Expanded shows the picked servers as display-only rows (name +
-   dark SALE pill); tapping a row goes nowhere. The picks are dated
+   they never toggle the box). The bar is ONE line, exactly the TOTAL
+   bars' height (same h2.sec padding + 19px label; the "N servers on
+   sale" sub-line is gone — the count badge at the far right edge
+   already shows the number). Expanded shows the picked servers as
+   rows (name + dark SALE pill); tapping a row opens that server's
+   page (/server/<id>), where keys are issued — user order 2026-11-29
+   12:56, reversing the v6.2.2 display-only rule. The picks are dated
    Asia/Yangon: each new day the box starts empty until the reseller
    picks again (rows are never deleted server-side). Admins get no
    box and no + / − — only the SALE badge on rows (serverRowHtml). */
@@ -799,25 +803,20 @@ function toggleSalesBox() {
   renderServers();
 }
 function salesRowHtml(s) {
-  return '<div class="sales-row"><span>' + esc(s.name) + '</span>' +
+  return '<div class="sales-row" onclick="location.href=\'/server/' + s.id + '\'"><span>' + esc(s.name) + '</span>' +
     '<span class="sale-badge">SALE</span></div>';
 }
 function salesBoxHtml() {
   if (IS_ADMIN) return '';
   const n = SALES.length;
   const open = !salesCollapsed();
-  const sub = SALES_LOADED
-    ? n + ' server' + (n === 1 ? '' : 's') + ' on sale'
-    : 'Loading…';
   const badge = SALES_LOADED ? '<span class="badge-sale">' + n + '</span>' : '';
   // the + / − buttons live INSIDE the green bar, pulled back from
   // its right edge; the count badge sits OUTSIDE the bar, like the
   // EXPIRING bars' badges (v6.1.13 pattern).
   let html = '<div class="sec-head sales-head' + (open ? ' sales-open' : '') +
     '" onclick="toggleSalesBox()">' +
-    '<h2 class="sec sec-sale"><span class="sales-titles">' +
-    '<span class="sales-title">Today\'s Sales VPS</span>' +
-    '<span class="sales-sub">' + sub + '</span></span>' +
+    '<h2 class="sec sec-sale"><span class="sales-title">Today\'s Sales</span>' +
     '<span class="sales-actions">' +
     '<button type="button" class="sales-round" aria-label="Add servers to today\'s sale" onclick="event.stopPropagation();openSalesAdd()">+</button>' +
     '<button type="button" class="sales-round" aria-label="Remove servers from today\'s sale" onclick="event.stopPropagation();openSalesRemove()">\u2212</button>' +
