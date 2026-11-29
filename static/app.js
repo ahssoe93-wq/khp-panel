@@ -1982,44 +1982,28 @@ function openSubInfo(serverId, name, proto) {
     '<div id="subinfo-links"><div class="muted small">Loading link…</div></div>' +
     '<div style="height:14px"></div>' +
     '<button class="btn ghost block" onclick="closeActionModal()">Close</button>');
-  // v6.2.5 (item 6): the same link(s) the key card's copy button
-  // copies, each with its own Copy — like 3xui.
+  // v6.2.6: the client's SUBSCRIPTION link only — what 3xui shows in
+  // Sub-info. The ss:// / vless:// key links already have their own
+  // copy buttons on the key card, so they do NOT belong here.
   loadSubInfoLinks(serverId, name);
 }
-/* v6.2.5 (item 6): fetch the key's link(s) for the Sub-info dialog —
-   the same endpoints the key card's copy buttons use, so Copy copies
-   the exact same link. Dual Outline+VLESS shows both, Outline first. */
+/* v6.2.6: fetch the client's subscription link for the Sub-info
+   dialog — one link, one Copy button. When the server has no
+   subscription link for this key, say so plainly (never a guessed
+   or broken link). */
 async function loadSubInfoLinks(serverId, name) {
   const box = document.getElementById('subinfo-links');
   if (!box) return;
-  const rows = [];
   try {
-    const c = findClientRecord(serverId, name);
-    const proto = c ? (c.protocol || 'outline') : 'outline';
-    if (proto !== 'vless') {
-      const j = await api('/api/server/' + serverId + '/link/' + encodeURIComponent(name));
-      if (j.link) rows.push(['Outline', j.link]);
-    }
-    if (proto !== 'outline') {
-      const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
-      if (j.links) {
-        if (j.links.ws) rows.push(['VLESS WS', j.links.ws]);
-        if (j.links.xhttp) rows.push(['VLESS XHTTP', j.links.xhttp]);
-      }
-    }
+    const j = await api('/api/server/' + serverId + '/subscription-link/' + encodeURIComponent(name));
+    if (!j.url) throw new Error(j.error || 'No subscription link for this key');
+    box.innerHTML =
+      '<div class="muted small" style="margin-top:10px">Subscription link:</div>' +
+      '<div class="linkbox" id="subinfo-link">' + esc(j.url) + '</div>' +
+      '<button class="btn block" onclick="copyText(document.getElementById(\'subinfo-link\').textContent, \'Subscription link copied\')">Copy subscription link</button>';
   } catch (e) {
-    box.innerHTML = '<div class="error">Could not load link: ' + esc(e.message) + '</div>';
-    return;
+    box.innerHTML = '<div class="muted small" style="margin-top:10px">No subscription link available for this key.</div>';
   }
-  if (!rows.length) {
-    box.innerHTML = '<div class="muted small" style="margin-top:10px">No link available for this key.</div>';
-    return;
-  }
-  box.innerHTML = rows.map(([label, link], i) =>
-    '<div class="muted small" style="margin-top:10px">' + label + ' link:</div>' +
-    '<div class="linkbox" id="subinfo-link-' + i + '">' + esc(link) + '</div>' +
-    '<button class="btn block" onclick="copyText(document.getElementById(\'subinfo-link-' + i + '\').textContent, \'' + label + ' link copied\')">Copy ' + label + ' link</button>'
-  ).join('');
 }
 // v6.2.4: no UI button calls swapKey any more (Sub-info replaced Swap
 // on every key card); the function stays for the retained /swap
