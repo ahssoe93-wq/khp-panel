@@ -1056,7 +1056,7 @@ function expiringRowHtml(c) {
   // checked in its owner's section is checked in Total too.
   const proto = c.protocol || 'outline';
   const checked = REN_SEL.has(renSelKey(c.server_id, proto, c.name)) ? ' checked' : '';
-  return '<div class="card client"><div class="row">' +
+  return '<div class="card client' + frameClass(c) + '"><div class="row">' +
     '<input type="checkbox" class="key-check ren-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleRenSel(this)">' +
@@ -1069,7 +1069,7 @@ function expiringRowHtml(c) {
 }
 function lowGbRowHtml(c) {
   const proto = c.protocol || 'outline';
-  return '<div class="card client"><div class="row"><div class="grow">' +
+  return '<div class="card client' + frameClass(c) + '"><div class="row"><div class="grow">' +
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.remaining_h) + ' left of ' + esc(c.limit_h) +
     ' • exp ' + esc(c.expiry_h) + '</div></div>' +
@@ -1086,7 +1086,7 @@ function expiredRowHtml(c) {
   // checked in its owner's section is checked in Total too.
   const proto = c.protocol || 'outline';
   const checked = EXP_SEL.has(expSelKey(c.server_id, proto, c.name)) ? ' checked' : '';
-  return '<div class="card client"><div class="row">' +
+  return '<div class="card client' + frameClass(c) + '"><div class="row">' +
     '<input type="checkbox" class="key-check exp-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleExpSel(this)">' +
@@ -1317,7 +1317,7 @@ function renderSearchResults() {
   el.innerHTML = LAST_SEARCH.map(c => {
       const n = esc(c.name).replace(/'/g, "\\'");
       const proto = c.protocol || 'outline';
-      return '<div class="card client" data-server="' + c.server_id + '" data-name="' + esc(c.name) +
+      return '<div class="card client' + frameClass(c) + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) +
       // v6.2.5 (item 2): the key rides along in ?key=, so the server
       // page pins it to the top and flashes it once.
       '" onclick="location.href=\'/server/' + c.server_id + '?key=' + encodeURIComponent(c.name) + '\'">' +
@@ -1335,7 +1335,9 @@ function renderSearchResults() {
       // the card does NOT grow.
       '<div class="badges compact"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
       onlinePillHtml(c) +
-      '<button class="pill-proto" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>';
+      // v6.2.8: the protocol pill is a solid box too — Outline blue,
+      // VLESS purple (pill-proto-outline / pill-proto-vless).
+      '<button class="pill-proto ' + (proto === 'vless' ? 'pill-proto-vless' : 'pill-proto-outline') + '" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>';
     }).join('');
 }
 async function globalSearch() {
@@ -1603,7 +1605,7 @@ function statusText(s) {
    as Active: a disabled key can still be online, an enabled key offline. */
 function onlinePillHtml(c) {
   if (c.online === true) return '<span class="pill-online">● Online</span>';
-  if (c.online === false) return '<span class="pill-offline">○ Offline</span>';
+  if (c.online === false) return '<span class="pill-offline">● Offline</span>';
   return '';
 }
 /* v6.1: bulk selection — "proto:name" keys, kept across re-renders. */
@@ -1785,14 +1787,21 @@ function filteredClients() {
   if (FILTER_BY === 'high')
     list = list.filter(c => c.pct >= 70);
   if (SORT_BY === 'newest') {
-    // v4 default: keys this panel created, newest first; keys with no
-    // recorded creation time (created elsewhere / before v4) come after,
-    // soonest-expiring first.
+    // v6.2.8 (item 4): STRICT creation-time order, newest first. Keys
+    // this panel created carry created_at (newest first). Keys with no
+    // recorded time (created elsewhere / before v4) keep the panel's
+    // own list order — 3X-UI settings and Marzban both list oldest
+    // first — so they run newest-first by their position in the list.
+    // The old expiry-ascending fallback scattered them: a key made at
+    // 8:03 with a late expiry sorted BELOW a key made at 8:01.
+    const pos = new Map();
+    ALL_CLIENTS.forEach((c, i) => pos.set(c, i));
     list.sort((a, b) => {
       const ca = a.created_at || 0, cb = b.created_at || 0;
-      if ((ca > 0) !== (cb > 0)) return cb - ca;
-      if (ca && cb) return cb - ca;
-      return (a.expiry || 1e15) - (b.expiry || 1e15);
+      if (ca > 0 && cb > 0) return cb - ca;
+      if (ca > 0) return -1;
+      if (cb > 0) return 1;
+      return (pos.get(b) || 0) - (pos.get(a) || 0);
     });
   } else if (SORT_BY === 'expiry')
     list.sort((a, b) => (a.expiry || 1e15) - (b.expiry || 1e15));
@@ -1814,9 +1823,22 @@ function isNewKey(c) {
   const ca = c.created_at || 0;
   return ca > 0 && (Date.now() / 1000 - ca) < 24 * 3600;
 }
-function isExpiringToday(c) {
+/* v6.2.8: frame rule — RED only when the key is EXPIRED (date passed
+   or GB used up, the panel's own expired set); GOLD when it expires
+   within 3 days. The old isExpiringToday (24h) painted still-valid
+   keys red — e.g. Nov29-TEST-KEY, exp 30 Nov 2026, showed a red frame
+   while it was still valid. frameClass() is used by every key-card
+   render (server page, search results, dashboard rows). */
+function isExpiredKey(c) {
   const now = Date.now() / 1000;
-  return c.expiry && c.expiry - now <= 86400;
+  return c.status === 'expired' || (c.expiry && c.expiry <= now) ||
+    (c.limit && c.used >= c.limit);
+}
+function frameClass(c) {
+  const now = Date.now() / 1000;
+  if (isExpiredKey(c)) return ' frame-expired';
+  if (c.expiry && c.expiry - now <= 3 * 86400) return ' frame-expiring';
+  return '';
 }
 function renderClients() {
   const el = document.getElementById('client-list');
@@ -1852,7 +1874,7 @@ function renderClients() {
           ? '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'ws\', this)">Vless-WS</button>' +
             '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>'
           : '');
-      return '<div class="card client' + (isExpiringToday(c) ? ' expiring-today' : '') + (isNew ? ' is-new' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">' +
+      return '<div class="card client' + frameClass(c) + (isNew ? ' is-new' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">' +
       '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
       '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
       (isNew ? '<span class="badge-new">NEW</span>' : '') + '</div></div>' +
@@ -1984,7 +2006,7 @@ function openSubInfo(serverId, name, proto) {
   openActionModal('Subscription info — ' + c.name,
     '<div class="subinfo">' +
     '<div class="subinfo-row"><span class="muted">Customer</span><b>' + esc(c.name) + '</b></div>' +
-    '<div class="subinfo-row"><span class="muted">Status</span><b>' + esc(statusText(c.status)) + '</b></div>' +
+    '<div class="subinfo-row"><span class="muted">Status</span><span class="status ' + c.status + '">' + esc(statusText(c.status)) + '</span></div>' +
     '<div class="subinfo-row"><span class="muted">Traffic</span><b>' + esc(c.used_h) + ' / ' + esc(c.limit_h) + '</b></div>' +
     '<div class="bar" style="margin:2px 0 8px"><i style="width:' + (c.pct || 0) + '%"></i></div>' +
     '<div class="subinfo-row"><span class="muted">Expiry</span><b>' + esc(c.expiry_h) + '</b></div>' +
