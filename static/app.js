@@ -850,11 +850,11 @@ function ownerSalesBoxHtml(owner) {
   if (!owner) return '';
   const list = SALES.filter(s => s.owner === owner);
   const canManage = owner === BODY_USER;
-  // the channel name: the admin's is "KHP" (his words for this box —
-  // the stored display name "KHP PANEL" is too long to fit beside
-  // the + / − buttons at 360px); resellers keep their full channel.
-  const channel = owner === 'admin' ? 'KHP' : ownerDisplayOf(owner);
-  const title = "Today's Sales - " + channel;
+  // v6.2.7: the "- <name>" suffix lives ONLY on the admin's own owner
+  // page ("Today's Sales - KHP"). Every other owner page — a reseller's
+  // own dashboard, or an owner page the admin is viewing — is plain
+  // "Today's Sales" (the old "- STH - ..." title truncated at 360px).
+  const title = owner === 'admin' ? "Today's Sales - KHP" : "Today's Sales";
   const empty = canManage
     ? 'Nothing on sale today yet — tap + to pick servers.'
     : 'Nothing on sale today yet.';
@@ -1064,7 +1064,7 @@ function expiringRowHtml(c) {
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • expires ' + esc(c.expiry_h) +
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
-    '<span class="status ' + c.status + '">' + c.status + '</span></div>' +
+    '<span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
     '<div class="actions">' + keyRowActions(c) + '</div></div>';
 }
 function lowGbRowHtml(c) {
@@ -1073,7 +1073,7 @@ function lowGbRowHtml(c) {
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.remaining_h) + ' left of ' + esc(c.limit_h) +
     ' • exp ' + esc(c.expiry_h) + '</div></div>' +
-    '<span class="status ' + c.status + '">' + c.status + '</span></div>' +
+    '<span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
     '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
     '<div class="actions">' + keyRowActions(c) + '</div></div>';
 }
@@ -1093,7 +1093,7 @@ function expiredRowHtml(c) {
     '<div class="grow">' +
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + reason + '</div></div>' +
-    '<span class="status expired">expired</span></div>' +
+    '<span class="status expired">Expired</span></div>' +
     '<div class="actions">' +
     '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Outline</button>' +
     '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', \'' + proto + '\')">Renew</button>' +
@@ -1324,12 +1324,18 @@ function renderSearchResults() {
       '<div class="row"><div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
       '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.used_h) + ' / ' + esc(c.limit_h) +
       ' • exp ' + esc(c.expiry_h) + '</div></div>' +
-      '<div class="badges"><span class="status ' + c.status + '">' + c.status + '</span>' +
-      onlinePillHtml(c) + '</div>' +
-      // v6.1.3: Copy on every search result — stopPropagation so the
-      // copy does not navigate to the server page. v6.1.10: labelled
-      // "Outline" like the key card's main-link button.
-      '<button class="btn ghost sm" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button></div></div>';
+      // v6.2.7: the three pills stack vertically in ONE tidy column
+      // (Active / Online / protocol) — the old layout had the Outline
+      // copy button sitting beside the two pills, scattered. The
+      // protocol pill IS the copy button (same copyLink + stopPropagation
+      // as before, so a tap copies and never navigates); its label is
+      // the key's real protocol (a VLESS-only key used to say "Outline").
+      // Compact sizing (see style.css .badges.compact) keeps the stack
+      // inside the row height the name + 2-line meta already sets, so
+      // the card does NOT grow.
+      '<div class="badges compact"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
+      onlinePillHtml(c) +
+      '<button class="pill-proto" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>';
     }).join('');
 }
 async function globalSearch() {
@@ -1585,6 +1591,12 @@ async function loadServerPage() {
 }
 /* v6.1.5: the VLESS list is gone — the key list is MERGED
    (one row per customer); see renderClients(). */
+/* v6.2.7: status text is capitalised wherever it shows ("Active",
+   "Expired", "Disabled", "Over-limit") — the pill class stays the
+   lowercase status, only the displayed text changes. */
+function statusText(s) {
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
 /* v6.1: Online / Offline pill. "online" is present only when the panel
    actually supplied it — absent means unknown, and no pill is shown
    (never "everyone Offline" on a failed read). Online is NOT the same
@@ -1844,7 +1856,7 @@ function renderClients() {
       '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
       '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
       (isNew ? '<span class="badge-new">NEW</span>' : '') + '</div></div>' +
-      '<div class="badges"><span class="status ' + c.status + '">' + c.status + '</span>' +
+      '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
       onlinePillHtml(c) + '</div></div>' +
       '<div class="muted small" style="margin-top:4px">' + esc(c.used_h) + ' / ' + esc(c.limit_h) + ' • exp ' + esc(c.expiry_h) + '</div>' +
       '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
@@ -1972,7 +1984,7 @@ function openSubInfo(serverId, name, proto) {
   openActionModal('Subscription info — ' + c.name,
     '<div class="subinfo">' +
     '<div class="subinfo-row"><span class="muted">Customer</span><b>' + esc(c.name) + '</b></div>' +
-    '<div class="subinfo-row"><span class="muted">Status</span><b>' + esc(c.status) + '</b></div>' +
+    '<div class="subinfo-row"><span class="muted">Status</span><b>' + esc(statusText(c.status)) + '</b></div>' +
     '<div class="subinfo-row"><span class="muted">Traffic</span><b>' + esc(c.used_h) + ' / ' + esc(c.limit_h) + '</b></div>' +
     '<div class="bar" style="margin:2px 0 8px"><i style="width:' + (c.pct || 0) + '%"></i></div>' +
     '<div class="subinfo-row"><span class="muted">Expiry</span><b>' + esc(c.expiry_h) + '</b></div>' +
