@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.7"
+APP_VERSION = "6.2.8"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -828,6 +828,8 @@ def public_client(server_id, c, created=None):
                 if c.get("limit") else 0),
         # v4: unix time this panel created the key (0 = created elsewhere
         # or before v4); drives the "Newest" sort and the NEW badge.
+        # v6.2.8: the caller may pass the server's own created_at
+        # instead (Marzban users carry one); 3X-UI has none, so 0.
         "created_at": created or 0,
         # v6: which protocol this key is (outline / vless / both).
         # v6.1.5: "both" = one customer holding an Outline key AND a
@@ -1049,8 +1051,12 @@ def api_clients(server_id):
     created = created_map(server_id)
     return jsonify({"ok": True, "server": server["name"],
                     "vless": vless_info,
+                    # v6.2.8 (item 4): the panel's own created_at wins;
+                    # otherwise the server's own (Marzban users carry
+                    # created_at; 3X-UI clients have none, so 0).
                     "clients": [public_client(server_id, c,
-                                              created.get(c["name"]))
+                                              created.get(c["name"]) or
+                                              c.get("created_at") or 0)
                                 for c in clients]})
 
 
