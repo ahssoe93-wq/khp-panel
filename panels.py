@@ -19,6 +19,7 @@ import base64
 import json
 import secrets
 import string
+import threading
 import time
 import uuid
 import urllib.parse
@@ -48,6 +49,39 @@ TIMEOUT = (5, 20)
 # online, refreshed while they stay connected. 5 minutes matches the
 # recency the Marzban admin UI itself uses.
 ONLINE_WINDOW_SECS = 300
+
+# ---------------------------------------------------------------- v6.2.7: cross-request panel caches
+# make_client() used to build a fresh requests.Session and log in again
+# on EVERY api call (GET / + csrf-token + POST login = 3 round trips
+# before any real call), so a Sub-info tap cost 6 round trips and a
+# search ~8 per server, every time — the ~10s Sub-info wait and the
+# slow key loading / search the user reported (2026-11-29 19:38).
+# Login artifacts now live in process memory, keyed by panel URL +
+# username: the CSRF token + session cookies (3X-UI) or the JWT
+# (Marzban), TTL 10 min; sub settings (subURI) 5 min; the inbounds
+# list 60 s (panel writes invalidate it at once). A stale entry
+# self-heals: _request re-logs in on 401/403 and refreshes the cache.
+# Each client still owns its OWN Session object — only plain-data
+# login artifacts are shared, so concurrent pool threads never share
+# a live connection. Gunicorn runs 4 workers; each keeps its own
+# cache, so a request may rarely hit a cold worker and pay one login.
+_SESSION_CACHE = {}   # (url, username) -> {"ts", "csrf", "cookies"}
+_TOKEN_CACHE = {}     # (url, username) -> {"ts", "token"}
+_SUBURI_CACHE = {}    # (url, username) -> {"ts", "data"}
+_INBOUNDS_CACHE = {}  # (url, username) -> {"ts", "data"}
+_CACHE_LOCK = threading.Lock()
+SESSION_TTL = 600
+SUBURI_TTL = 300
+INBOUNDS_TTL = 60
+
+
+def clear_panel_caches():
+    """Drop every cross-request panel cache (tests + server edits)."""
+    with _CACHE_LOCK:
+        _SESSION_CACHE.clear()
+        _TOKEN_CACHE.clear()
+        _SUBURI_CACHE.clear()
+        _INBOUNDS_CACHE.clear()
 
 
 # ---------------------------------------------------------------- helpers
@@ -373,10 +407,33 @@ class XuiClient:
         self.csrf = None
         self._inbounds_cache = None  # raw /panel/api/inbounds/list result
         self._sub_settings_cache = None  # /panel/api/setting/defaultSettings
+        # v6.2.7: cross-request session cache key + seed (skips the
+        # 3-round-trip login on a warm worker).
+        self._cache_key = (self.url, self.username)
+        self._seed_session()
+
+    def _seed_session(self):
+        """Load a fresh cached login (CSRF token + session cookies) into
+        this client's own Session. A miss or stale entry just means the
+        next _request logs in normally and re-seeds the cache."""
+        with _CACHE_LOCK:
+            ent = _SESSION_CACHE.get(self._cache_key)
+        if not ent or time.time() - ent["ts"] > SESSION_TTL:
+            return
+        self.csrf = ent["csrf"]
+        host = urllib.parse.urlparse(self.url).hostname or ""
+        for name, value in (ent.get("cookies") or {}).items():
+            try:
+                self.session.cookies.set(name, value, domain=host, path="/")
+            except Exception:
+                pass
 
     def login(self):
         s = self.session
-        s.get(self.url + "/", timeout=TIMEOUT, verify=False)
+        # v6.2.7: no initial GET / any more — the csrf-token endpoint
+        # sets the session cookie itself (verified live on SG-Gift
+        # 2026-11-29: csrf-token -> login -> inbounds/list all 200).
+        # Login is now 2 round trips instead of 3.
         r = s.get(self.url + "/csrf-token", timeout=TIMEOUT, verify=False)
         try:
             self.csrf = r.json().get("obj", "")
@@ -395,6 +452,11 @@ class XuiClient:
             ok = False
         if not ok:
             raise PanelError("panel login failed (bad username/password?)")
+        # v6.2.7: remember the login for the next client on this panel.
+        with _CACHE_LOCK:
+            _SESSION_CACHE[self._cache_key] = {
+                "ts": time.time(), "csrf": self.csrf,
+                "cookies": self.session.cookies.get_dict()}
 
     def _headers(self):
         return {"X-CSRF-Token": self.csrf or ""}
@@ -420,13 +482,35 @@ class XuiClient:
                                      headers=headers, **kwargs)
         return r
 
+    def _drop_inbounds_cache(self):
+        """Clear the inbounds list everywhere it is cached (this
+        instance + the cross-request cache) — called by every write."""
+        self._inbounds_cache = None
+        key = getattr(self, "_cache_key", None)
+        if key is not None:
+            with _CACHE_LOCK:
+                _INBOUNDS_CACHE.pop(key, None)
+
     def list_inbounds_raw(self, refresh=False):
         """Raw inbounds list from the panel (cached per instance; a write
-        invalidates it)."""
+        invalidates it). v6.2.7: also cached cross-request for 60s, so a
+        dashboard scan / search / Sub-info tap on a warm worker skips
+        this round trip too."""
+        key = getattr(self, "_cache_key", None)
+        if not refresh and key is not None:
+            with _CACHE_LOCK:
+                ent = _INBOUNDS_CACHE.get(key)
+            if ent and time.time() - ent["ts"] < INBOUNDS_TTL:
+                self._inbounds_cache = ent["data"]
+                return self._inbounds_cache
         if self._inbounds_cache is None or refresh:
             r = self._request("GET", "/panel/api/inbounds/list")
             data = r.json()
             self._inbounds_cache = data.get("obj", []) or []
+            if key is not None:
+                with _CACHE_LOCK:
+                    _INBOUNDS_CACHE[key] = {
+                        "ts": time.time(), "data": self._inbounds_cache}
         return self._inbounds_cache
 
     def _usage_map(self, inbounds):
@@ -689,7 +773,7 @@ class XuiClient:
         if not res.get("success"):
             raise PanelError("inbound update failed: %s"
                              % res.get("msg", r2.text[:200]))
-        self._inbounds_cache = None
+        self._drop_inbounds_cache()
         return dict(target)
 
     def update_merged_client(self, old_email, **changes):
@@ -878,7 +962,7 @@ class XuiClient:
         if not res.get("success"):
             raise PanelError("create vless failed: %s"
                              % res.get("msg", r.text[:200]))
-        self._inbounds_cache = None
+        self._drop_inbounds_cache()
         for v in vl:
             if self._raw_vless_client(name, v["id"]) is None:
                 r2 = self._request(
@@ -894,7 +978,7 @@ class XuiClient:
                 if not res2.get("success"):
                     raise PanelError("create vless: inbound %s failed: %s"
                                      % (v["id"], res2.get("msg", "")))
-                self._inbounds_cache = None
+                self._drop_inbounds_cache()
         rec = self.get_vless_client(name)
         if not rec or rec.get("uuid") != new_uuid:
             raise PanelError("create vless: client not found on panel "
@@ -929,7 +1013,7 @@ class XuiClient:
             if not res.get("success"):
                 raise PanelError("update vless failed: %s"
                                  % res.get("msg", r.text[:200]))
-        self._inbounds_cache = None
+        self._drop_inbounds_cache()
         new_email = changes.get("email", old_email)
         got = verify_with_retry(lambda: self.get_vless_client(new_email))
         if not got:
@@ -1017,7 +1101,7 @@ class XuiClient:
             raise
         except Exception:
             pass  # some panels return non-JSON; verify below instead
-        self._inbounds_cache = None
+        self._drop_inbounds_cache()
         if verify_with_retry(lambda: self.get_vless_client(email),
                              expect_present=False) is not None:
             raise PanelError("delete vless: client still on panel after "
@@ -1131,7 +1215,7 @@ class XuiClient:
             raise PanelError("create: bad response from panel")
         if not res.get("success"):
             raise PanelError("create failed: %s" % res.get("msg", r.text[:200]))
-        self._inbounds_cache = None
+        self._drop_inbounds_cache()
         # verify: read the client back from the Outline inbound
         # (password is generated by the panel)
         r = self._request("GET", "/panel/api/inbounds/get/%s" % ol["id"])
@@ -1156,7 +1240,14 @@ class XuiClient:
         """3X-UI subscription settings, cached per instance: the panel's
         own subURI base + subEnable flag. v6.2.6: POST
         /panel/api/setting/defaultSettings — the /panel/api/setting/all
-        route does not exist on panel 3.3.1 (verified live: 404)."""
+        route does not exist on panel 3.3.1 (verified live: 404).
+        v6.2.7: also cached cross-request for 5 min, so a Sub-info tap
+        on a warm worker skips this round trip too."""
+        with _CACHE_LOCK:
+            ent = _SUBURI_CACHE.get(getattr(self, "_cache_key", None))
+        if ent and time.time() - ent["ts"] < SUBURI_TTL:
+            self._sub_settings_cache = ent["data"]
+            return self._sub_settings_cache
         if self._sub_settings_cache is None:
             r = self._request("POST", "/panel/api/setting/defaultSettings",
                               json={})
@@ -1170,6 +1261,11 @@ class XuiClient:
                 except Exception:
                     obj = {}
             self._sub_settings_cache = obj
+            key = getattr(self, "_cache_key", None)
+            if key is not None:
+                with _CACHE_LOCK:
+                    _SUBURI_CACHE[key] = {"ts": time.time(),
+                                          "data": self._sub_settings_cache}
         return self._sub_settings_cache
 
     def _client_sub_id(self, email):
@@ -1257,7 +1353,7 @@ class XuiClient:
             raise PanelError("update: bad response from panel")
         if not res.get("success"):
             raise PanelError("update failed: %s" % res.get("msg", r.text[:200]))
-        self._inbounds_cache = None
+        self._drop_inbounds_cache()
         new_email = changes.get("email", old_email)
         got = verify_with_retry(lambda: self.get_client(new_email))
         if not got:
@@ -1339,7 +1435,7 @@ class XuiClient:
             raise
         except Exception:
             pass  # some panels return non-JSON; verify below instead
-        self._inbounds_cache = None
+        self._drop_inbounds_cache()
         if verify_with_retry(lambda: self.get_client(email),
                              expect_present=False) is not None:
             raise PanelError("delete: client still on panel after delete")
@@ -1378,6 +1474,12 @@ class MarzbanClient:
         self.share_host = share_host
         self.share_port = int(share_port)
         self.token = None
+        # v6.2.7: seed the JWT from the cross-request cache when fresh.
+        self._cache_key = (self.url, self.username)
+        with _CACHE_LOCK:
+            ent = _TOKEN_CACHE.get(self._cache_key)
+        if ent and time.time() - ent["ts"] < SESSION_TTL:
+            self.token = ent["token"]
 
     def login(self):
         r = requests.post(self.url + "/api/admin/token",
@@ -1388,6 +1490,10 @@ class MarzbanClient:
             self.token = r.json()["access_token"]
         except Exception:
             raise PanelError("marzban login failed (bad username/password?)")
+        # v6.2.7: remember the token for the next client on this panel.
+        with _CACHE_LOCK:
+            _TOKEN_CACHE[self._cache_key] = {"ts": time.time(),
+                                             "token": self.token}
 
     def _headers(self):
         return {"Authorization": "Bearer " + (self.token or "")}
