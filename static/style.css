@@ -959,3 +959,53 @@ body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bott
 @media (max-width: 560px) {
   .sec-head h2.sec { font-size: 19px; padding: 10px 10px; }
 }
+
+/* ---- v6.2.2 ---- */
+/* TODAY'S SALES VPS (reseller-only): solid green box directly above
+   the EXPIRING IN 3 DAYS bar. Same green as FIND A SERVER
+   (var(--emerald) #00ff81) with dark text — the approved sample's
+   green. The bar is a .sec-head like the TOTAL bars (v6.1.13): the
+   count badge sits OUTSIDE the bar, in the bar's own colour. No
+   chevron (user: the arrow is not needed — everyone knows to tap).
+   The + / − round buttons live INSIDE the bar, pulled back from
+   its right edge. Title + "N servers on sale" sub-line stack on
+   the left; the bar is flex so nothing can push the buttons or the
+   badge off-screen at 360px. */
+h2.sec-sale { color: #0b1220; background: var(--emerald);
+  display: flex; align-items: center; gap: 8px; }
+.sales-titles { flex: 1 1 auto; min-width: 0; }
+.sales-title { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sales-sub { display: block; font-size: 12px; font-weight: 400;
+  letter-spacing: 0; text-transform: none; }
+.sales-actions { display: flex; gap: 6px; flex: none; margin-left: auto; }
+.sales-round { flex: none; width: 26px; height: 26px; border-radius: 50%;
+  border: 2px solid #0b1220; background: transparent; color: #0b1220;
+  font-size: 16px; font-weight: 800; line-height: 1; cursor: pointer; padding: 0; }
+.badge-sale { background: var(--emerald); color: #0b1220;
+  font-size: 13px; font-weight: 800;
+  border-radius: 12px; padding: 2px 9px; margin-left: auto; }
+/* expanded: the rows continue the SAME green box (no gap, square
+   bottom corners on the bar, square top corners on the list). */
+.sales-head.sales-open h2.sec-sale { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.sales-list { background: var(--emerald); border-radius: 0 0 10px 10px;
+  margin: -10px 0 10px; padding: 2px 0 8px; }
+.sales-row { display: flex; align-items: center; gap: 8px;
+  padding: 6px 14px; color: #0b1220; font-size: 15px; font-weight: 700; }
+.sales-row .sale-badge { margin-left: auto; }
+.sales-empty { padding: 8px 14px; color: rgba(11, 18, 32, 0.72); font-size: 14px; }
+/* the SALE badge — the SAME small dark pill with green text
+   everywhere it shows: the box rows, the dashboard server rows,
+   and the server-page header. A dark pill reads on both themes. */
+.sale-badge { background: #0b1220; color: var(--emerald);
+  font-size: 11px; font-weight: 800;
+  border-radius: 12px; padding: 2px 8px;
+  vertical-align: middle; margin-left: 6px; white-space: nowrap; }
+/* + / − picker rows inside the shared action modal. */
+.sales-pick-country { display: flex; align-items: center; gap: 8px;
+  margin: 14px 0 4px; font-size: 16px; }
+.sales-pick-country .gflag { width: 26px; height: 18px; flex: none; }
+.sales-pick-row { display: flex; align-items: center; gap: 10px;
+  padding: 10px 2px; border-bottom: 1px solid var(--border); cursor: pointer; }
+.sales-pick-row.is-disabled { opacity: .45; cursor: default; }
+.sales-pick-name { font-weight: 700; font-size: 15px; }
+.sales-pick-row .muted { margin-left: auto; text-align: right; }
