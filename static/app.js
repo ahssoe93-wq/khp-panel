@@ -788,47 +788,96 @@ function secBodyHtml(owner, which, list, total) {
    page (/server/<id>), where keys are issued — user order 2026-11-29
    12:56, reversing the v6.2.2 display-only rule. The picks are dated
    Asia/Yangon: each new day the box starts empty until the reseller
-   picks again (rows are never deleted server-side). Admins get no
-   box and no + / − — only the SALE badge on rows (serverRowHtml). */
-function salesCollapsed() {
+   picks again (rows are never deleted server-side).
+   v6.2.4: one box per OWNER page (ownerSectionsHtml) + an admin TOTAL
+   box (totalSectionsHtml). The + / − buttons appear ONLY when the
+   logged-in user owns that page's servers (owner === BODY_USER) — the
+   admin on his own page gets them, on a reseller's page the box is
+   display-only. The channel name in the title is the owner's display
+   name (admin: KHP PANEL); .sales-title truncates it with an ellipsis
+   at 360px. Collapse state is per box now (key = the owner, or
+   'total' for the TOTAL box). */
+function salesBoxCollapsed(key) {
   try {
-    return localStorage.getItem('khp_sales_' + BODY_USER + '_collapsed') !== '0';
+    return localStorage.getItem('khp_sales_' + BODY_USER + '_' + key + '_collapsed') !== '0';
   } catch (e) { return true; } // default collapsed
 }
-function toggleSalesBox() {
+function toggleSalesBoxKey(key) {
   try {
-    localStorage.setItem('khp_sales_' + BODY_USER + '_collapsed',
-      salesCollapsed() ? '0' : '1');
+    localStorage.setItem('khp_sales_' + BODY_USER + '_' + key + '_collapsed',
+      salesBoxCollapsed(key) ? '0' : '1');
   } catch (e) {}
   renderServers();
+}
+function ownerDisplayOf(owner) {
+  const s = SERVERS.find(x => x.owner === owner);
+  return (s && s.owner_display) || owner;
 }
 function salesRowHtml(s) {
   return '<div class="sales-row" onclick="location.href=\'/server/' + s.id + '\'"><span>' + esc(s.name) + '</span>' +
     '<span class="sale-badge">SALE</span></div>';
 }
-function salesBoxHtml() {
-  if (IS_ADMIN) return '';
-  const n = SALES.length;
-  const open = !salesCollapsed();
+function totalSalesRowHtml(s) {
+  // TOTAL box rows (admin only): name + country + owner, like the
+  // down-servers view — the owner is what makes the TOTAL box useful.
+  return '<div class="sales-row" onclick="location.href=\'/server/' + s.id + '\'"><span>' + esc(s.name) + '</span>' +
+    '<span class="muted small" style="color:rgba(11,18,32,.72)">' + esc(countryName(s.country)) + ' • ' + esc(ownerDisplayOf(s.owner)) + '</span>' +
+    '<span class="sale-badge">SALE</span></div>';
+}
+function salesBoxInner(title, rowsHtml, open, key, canManage, emptyText) {
+  // Shared bar + list for the owner box and the TOTAL box.
+  const n = rowsHtml.length;
   const badge = SALES_LOADED ? '<span class="badge-sale">' + n + '</span>' : '';
-  // the + / − buttons live INSIDE the green bar, pulled back from
-  // its right edge; the count badge sits OUTSIDE the bar, like the
-  // EXPIRING bars' badges (v6.1.13 pattern).
+  const k = esc(key).replace(/'/g, "\\'");
+  const actions = canManage
+    ? '<span class="sales-actions">' +
+      '<button type="button" class="sales-round" aria-label="Add servers to today\'s sale" onclick="event.stopPropagation();openSalesAdd(\'' + k + '\')">+</button>' +
+      '<button type="button" class="sales-round" aria-label="Remove servers from today\'s sale" onclick="event.stopPropagation();openSalesRemove(\'' + k + '\')">\u2212</button>' +
+      '</span>'
+    : '';
   let html = '<div class="sec-head sales-head' + (open ? ' sales-open' : '') +
-    '" onclick="toggleSalesBox()">' +
-    '<h2 class="sec sec-sale"><span class="sales-title">Today\'s Sales</span>' +
-    '<span class="sales-actions">' +
-    '<button type="button" class="sales-round" aria-label="Add servers to today\'s sale" onclick="event.stopPropagation();openSalesAdd()">+</button>' +
-    '<button type="button" class="sales-round" aria-label="Remove servers from today\'s sale" onclick="event.stopPropagation();openSalesRemove()">\u2212</button>' +
-    '</span></h2>' + badge + '</div>';
+    '" onclick="toggleSalesBoxKey(\'' + k + '\')">' +
+    '<h2 class="sec sec-sale"><span class="sales-title">' + esc(title) + '</span>' +
+    actions + '</h2>' + badge + '</div>';
   if (open) {
     html += '<div class="sales-list">' +
-      (n ? SALES.map(salesRowHtml).join('') :
-        '<div class="sales-empty">Nothing on sale today yet — tap + to pick servers.</div>') +
+      (n ? rowsHtml.join('') : '<div class="sales-empty">' + emptyText + '</div>') +
       '</div>';
   }
   return html;
 }
+function ownerSalesBoxHtml(owner) {
+  if (!owner) return '';
+  const list = SALES.filter(s => s.owner === owner);
+  const canManage = owner === BODY_USER;
+  // the channel name: the admin's is "KHP" (his words for this box —
+  // the stored display name "KHP PANEL" is too long to fit beside
+  // the + / − buttons at 360px); resellers keep their full channel.
+  const channel = owner === 'admin' ? 'KHP' : ownerDisplayOf(owner);
+  const title = "Today's Sales - " + channel;
+  const empty = canManage
+    ? 'Nothing on sale today yet — tap + to pick servers.'
+    : 'Nothing on sale today yet.';
+  return salesBoxInner(title, list.map(salesRowHtml),
+    !salesBoxCollapsed(owner), owner, canManage, empty);
+}
+function totalSalesBoxHtml() {
+  // Admin TOTAL box: every owner's sale servers for today, above the
+  // EXPIRING section (totalSectionsHtml). Display-only — no + / −,
+  // it spans other owners. Rows show the owner (admin only).
+  if (!IS_ADMIN) return '';
+  return salesBoxInner("Total Today's Sales", SALES.map(totalSalesRowHtml),
+    !salesBoxCollapsed('total'), 'total', false,
+    'Nothing on sale today yet.');
+}
+/* v6.2.4: "my box" shortcuts — the logged-in user's own owner box.
+   Nothing in the dashboard calls these any more (ownerSectionsHtml
+   calls ownerSalesBoxHtml(owner) directly), but they stay: the v6.2.2
+   suite pins these names (its js.index() lookups crash without
+   them), and they remain the correct one-liner for "my sales box". */
+function salesBoxHtml() { return ownerSalesBoxHtml(BODY_USER); }
+function salesCollapsed() { return salesBoxCollapsed(BODY_USER); }
+function toggleSalesBox() { toggleSalesBoxKey(BODY_USER); }
 /* v6.2.2: the + / − pickers — plain checkbox lists inside the shared
    action modal. Add shows ALL of the reseller's own servers grouped
    by country (SG / JP / TH first, as on the dashboard); servers
@@ -860,11 +909,16 @@ function salesPickRowHtml(s, kind, disabled, note) {
     '<span class="muted small">' + esc(countryName(s.country)) + ' • ' +
     (s.type === 'xui' ? '3X-UI' : 'Marzban') + (note ? ' • ' + note : '') + '</span></label>';
 }
-function salesPickGroupsHtml(kind) {
+function salesPickGroupsHtml(kind, owner) {
+  // v6.2.4: the pickers are scoped to the box's owner — the admin's
+  // own box lists only his servers (not every owner's), and Remove
+  // lists only that owner's badged servers. A reseller's SERVERS are
+  // already their own, so the filter is a no-op there.
   const picked = salesPickedIds();
   const list = kind === 'add'
-    ? SERVERS.slice().sort((a, b) => a.name.localeCompare(b.name))
-    : SALES.slice();
+    ? SERVERS.filter(s => !owner || s.owner === owner).slice()
+        .sort((a, b) => a.name.localeCompare(b.name))
+    : SALES.filter(s => !owner || s.owner === owner).slice();
   if (!list.length) {
     return '<div class="empty">' + (kind === 'add'
       ? 'No servers yet.' : 'Nothing on sale today.') + '</div>';
@@ -888,23 +942,23 @@ function toggleSalesPick(id, on, kind) {
       ' server' + (sel.size === 1 ? '' : 's');
   }
 }
-function openSalesAdd() {
+function openSalesAdd(owner) {
   SALES_ADD_SEL = new Set();
   openActionModal('Add to today\'s sale',
     '<p class="muted">Pick the servers on sale today. They get a SALE badge everywhere they show — on this dashboard, on the server page, and in the box below.</p>' +
     '<div style="height:12px"></div>' +
-    salesPickGroupsHtml('add') +
+    salesPickGroupsHtml('add', owner) +
     '<div style="height:16px"></div>' +
     '<button class="btn block" id="sales-confirm-btn" disabled onclick="submitSalesAdd(this)">Add 0 servers</button>' +
     '<div style="height:10px"></div>' +
     '<button class="btn ghost block" onclick="closeActionModal()">Cancel</button>');
 }
-function openSalesRemove() {
+function openSalesRemove(owner) {
   SALES_REM_SEL = new Set();
   openActionModal('Remove from today\'s sale',
     '<p class="muted">Only the servers on sale today are listed. Removing takes the SALE badge off everywhere.</p>' +
     '<div style="height:12px"></div>' +
-    salesPickGroupsHtml('rem') +
+    salesPickGroupsHtml('rem', owner) +
     '<div style="height:16px"></div>' +
     '<button class="btn danger block" id="sales-confirm-btn" disabled onclick="submitSalesRemove(this)">Remove 0 servers</button>' +
     '<div style="height:10px"></div>' +
@@ -950,7 +1004,7 @@ function ownerSectionsHtml(owner) {
   if (!owner) return '';
   const o = OV_BY_OWNER[owner];
   const totals = o ? o.totals : {expiring_3d: 0, low_gb: 0, expired: 0};
-  return salesBoxHtml() + SEC_WHICH.map(which => {
+  return ownerSalesBoxHtml(owner) + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     // the payload lists are keyed 'expiring' / 'low_gb' / 'expired',
@@ -971,7 +1025,8 @@ function ownerSectionsHtml(owner) {
    secCollapsed with the pseudo-owner 'total' (per-user keys, as usual). */
 function totalSectionsHtml() {
   const totals = OV_TOTAL ? OV_TOTAL.totals : {expiring_3d: 0, low_gb: 0, expired: 0};
-  return SEC_WHICH.map(which => {
+  // v6.2.4: the admin TOTAL TODAY'S SALES box sits above EXPIRING.
+  return totalSalesBoxHtml() + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     const list = OV_TOTAL ? (OV_TOTAL[m.listKey] || []) : [];
@@ -992,7 +1047,7 @@ function keyRowActions(c) {
   const proto = c.protocol || 'outline';
   return '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button>' +
     '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
-    '<button class="btn ghost sm" onclick="swapKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Swap</button>' +
+    '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>';
 }
 function expiringRowHtml(c) {
@@ -1749,7 +1804,7 @@ function renderClients() {
       '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
       '<div class="actions">' + copyBtns +
       '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
-      '<button class="btn ghost sm" onclick="swapKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Swap</button>' +
+      '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
       '<button class="btn ghost sm" onclick="toggleKey(' + c.server_id + ', \'' + n + '\', ' + (!c.enable) + ', this, \'' + proto + '\')">' + toggleLabel + '</button>' +
       '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', null, \'\', \'' + proto + '\')">Edit</button>' +
       '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
@@ -1821,6 +1876,59 @@ async function deleteKey(serverId, name, btn, proto) {
     } catch (e) { toast('Delete failed: ' + e.message); }
   });
 }
+/* v6.2.4: Sub-info — the dialog that replaced the Swap button on
+   every key card (dashboard rows + server-page cards). It shows the
+   subscription info the card already holds: customer name, status,
+   traffic used vs total GB with a progress bar, expiry + days left
+   (or "never"), and protocol. The record is looked up in the lists
+   the page already has (ALL_CLIENTS on the server page, the overview
+   buckets on the dashboard) — no extra request. */
+function findClientRecord(serverId, name) {
+  if (typeof ALL_CLIENTS !== 'undefined' && ALL_CLIENTS) {
+    const c = ALL_CLIENTS.find(x => x.name === name);
+    if (c) return c;
+  }
+  const buckets = [];
+  if (typeof OV_BY_OWNER !== 'undefined' && OV_BY_OWNER) {
+    Object.values(OV_BY_OWNER).forEach(o => {
+      ['expiring', 'low_gb', 'expired'].forEach(k =>
+        (o[k] || []).forEach(c => buckets.push(c)));
+    });
+  }
+  if (typeof OV_TOTAL !== 'undefined' && OV_TOTAL) {
+    ['expiring', 'low_gb', 'expired'].forEach(k =>
+      (OV_TOTAL[k] || []).forEach(c => buckets.push(c)));
+  }
+  return buckets.find(c => c.server_id === serverId && c.name === name) || null;
+}
+function openSubInfo(serverId, name, proto) {
+  const c = findClientRecord(serverId, name);
+  if (!c) { toast('Could not load this key — refresh the page and try again'); return; }
+  const exp = c.expiry || 0;
+  let days = 'never';
+  if (exp) {
+    const left = Math.floor((exp - Date.now() / 1000) / 86400);
+    days = left > 0 ? left + ' day' + (left === 1 ? '' : 's') + ' left'
+      : left === 0 ? 'expires today' : 'expired';
+  }
+  const protoLabel = c.protocol === 'both' ? 'Outline + VLESS'
+    : c.protocol === 'vless' ? 'VLESS' : 'Outline';
+  openActionModal('Subscription info — ' + c.name,
+    '<div class="subinfo">' +
+    '<div class="subinfo-row"><span class="muted">Customer</span><b>' + esc(c.name) + '</b></div>' +
+    '<div class="subinfo-row"><span class="muted">Status</span><b>' + esc(c.status) + '</b></div>' +
+    '<div class="subinfo-row"><span class="muted">Traffic</span><b>' + esc(c.used_h) + ' / ' + esc(c.limit_h) + '</b></div>' +
+    '<div class="bar" style="margin:2px 0 8px"><i style="width:' + (c.pct || 0) + '%"></i></div>' +
+    '<div class="subinfo-row"><span class="muted">Expiry</span><b>' + esc(c.expiry_h) + '</b></div>' +
+    '<div class="subinfo-row"><span class="muted">Days left</span><b>' + days + '</b></div>' +
+    '<div class="subinfo-row"><span class="muted">Protocol</span><b>' + protoLabel + '</b></div>' +
+    '</div>' +
+    '<div style="height:14px"></div>' +
+    '<button class="btn ghost block" onclick="closeActionModal()">Close</button>');
+}
+// v6.2.4: no UI button calls swapKey any more (Sub-info replaced Swap
+// on every key card); the function stays for the retained /swap
+// endpoint (the backend swap is fixed for dual customers in 6.2.4).
 async function swapKey(serverId, name, btn, proto) {
   clearQuietSync();
   armOrRun('swap:' + (proto || 'outline') + ':' + name, btn, 'Swap?', async () => {
@@ -1900,17 +2008,33 @@ function showActionResult(name, link, note, link2) {
   document.getElementById('action-body').style.display = 'none';
   document.getElementById('action-result').style.display = '';
 }
+/* v6.2.4: the +1M/+2M/+3M buttons SELECT the duration (highlighted,
+   default +1M) and do NOT submit any more — the SAVE button performs
+   the renew with the selected months. (Before, each button submitted
+   at once; on a dual customer the renew 502'd — the panel's update
+   renamed both sides, so the second update failed — and the user saw
+   only Error 502 with a Cancel button. The backend fix is in
+   panels.py renew_merged_client.) */
+let RENEW_MONTHS = 1;
+function selectRenewMonths(btn, months) {
+  RENEW_MONTHS = months;
+  const seg = btn.parentElement;
+  if (seg) seg.querySelectorAll('button').forEach(b =>
+    b.classList.toggle('sel', b === btn));
+}
 function openRenewModal(serverId, name, proto) {
+  RENEW_MONTHS = 1;
   openActionModal('Renew key — ' + name,
-    '<p class="muted">New expiry = old expiry + 30 / 60 / 90 days. ' +
+    '<p class="muted">Pick a duration, then tap Save. New expiry = old expiry + 30 / 60 / 90 days. ' +
     'The key is renamed to the new date. GB stays the same.</p>' +
     '<div style="height:12px"></div>' +
     '<div class="seg">' +
-    '<button type="button" onclick="submitRenew(' + serverId + ', \'' + esc(name).replace(/'/g, "\\'") + '\', 1, this, \'' + (proto || 'outline') + '\')">+1M</button>' +
-    '<button type="button" onclick="submitRenew(' + serverId + ', \'' + esc(name).replace(/'/g, "\\'") + '\', 2, this, \'' + (proto || 'outline') + '\')">+2M</button>' +
-    '<button type="button" onclick="submitRenew(' + serverId + ', \'' + esc(name).replace(/'/g, "\\'") + '\', 3, this, \'' + (proto || 'outline') + '\')">+3M</button>' +
+    '<button type="button" class="sel" onclick="selectRenewMonths(this, 1)">+1M</button>' +
+    '<button type="button" onclick="selectRenewMonths(this, 2)">+2M</button>' +
+    '<button type="button" onclick="selectRenewMonths(this, 3)">+3M</button>' +
     '</div><div style="height:10px"></div>' +
-    '<button class="btn ghost block" onclick="closeActionModal()">Cancel</button>');
+    '<div class="row"><button class="btn" style="flex:1" onclick="submitRenew(' + serverId + ', \'' + esc(name).replace(/'/g, "\\'") + '\', RENEW_MONTHS, this, \'' + (proto || 'outline') + '\')">Save</button>' +
+    '<button class="btn ghost" style="flex:1" onclick="closeActionModal()">Cancel</button></div>');
 }
 async function submitRenew(serverId, name, months, btn, proto) {
   clearQuietSync();
@@ -1946,6 +2070,11 @@ function nameDateISO(name) {
   if (!m) return '';
   return m[3] + '-' + m[2].padStart(2, '0') + '-' + m[1].padStart(2, '0');
 }
+function baseNameOf(name) {
+  // v6.2.4: the customer name = the part before the __D_M_YYYY date
+  // suffix (a dateless name is its own base name).
+  return (name || '').replace(/__\d{1,2}[_-]\d{1,2}[-_]\d{4}$/, '');
+}
 function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   let gbVal = gbPrefill, dateVal = datePrefill;
   if (gbVal == null || !dateVal) {
@@ -1962,6 +2091,9 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   if (!dateVal) dateVal = '';
   openActionModal('Edit key — ' + name,
     '<p class="muted">GB can be any number. A new expiry date renames the key to that date; used traffic is kept.</p>' +
+    '<div style="height:12px"></div>' +
+    '<label>Customer name</label>' +
+    '<input id="edit-name" type="text" value="' + esc(baseNameOf(name)) + '">' +
     '<div style="height:12px"></div>' +
     '<label>GB limit</label>' +
     '<input id="edit-gb" type="number" min="1" step="1" value="' + gbVal + '">' +
@@ -1983,7 +2115,11 @@ async function submitEdit(serverId, name, btn, proto) {
   const body = {};
   if (gbRaw !== '' && !isNaN(gb) && gb > 0) body.gb = gb;
   if (dateRaw && /^\d{4}-\d{2}-\d{2}$/.test(dateRaw)) body.expiry_date = dateRaw;
-  if (!body.gb && !body.expiry_date) { toast('Change the GB or the date first'); return; }
+  // v6.2.4: a changed customer name renames the key (same password /
+  // UUID — the old link keeps working); an unchanged name is not sent.
+  const nameRaw = (document.getElementById('edit-name').value || '').trim();
+  if (nameRaw && nameRaw !== baseNameOf(name)) body.name = nameRaw;
+  if (!body.gb && !body.expiry_date && !body.name) { toast('Change the name, GB or the date first'); return; }
   btn.disabled = true; btn.textContent = 'Saving…';
   try {
     const base = proto === 'vless'
@@ -2854,3 +2990,4 @@ if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   });
 }
+
