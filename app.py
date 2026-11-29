@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.11"
+APP_VERSION = "6.2.12"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -999,6 +999,13 @@ EXPIRING_CACHE = {}
 # v6.1: key-overview cache: owner_key -> [checked_at, payload] — same
 # one-pass scan, same 60s TTL, same per-owner keying.
 OVERVIEW_CACHE = {}
+# v6.2.12: how old a previous overview payload may be and still be
+# served when a fresh scan comes back partial (a server failed).
+# 10 minutes: long enough to ride out a transient backend hiccup
+# without the numbers plunging, short enough that a real prolonged
+# outage stops showing frozen numbers (the DOWN banner, from
+# /api/health, is what reports the outage).
+STALE_MAX_OVERVIEW = 600
 # last successful check per server (for "last seen" on down servers)
 LAST_SEEN = {}
 
@@ -1013,20 +1020,41 @@ def invalidate_overview():
     EXPIRING_CACHE.clear()
 
 
+def backend_key(server):
+    """v6.2.12: what identifies ONE panel backend. Several server
+    entries can point at the same backend — TH-XI / SBH-TH / WWW-TH /
+    X-TH are all the same Marzban instance (http://th-xi.giize.com:8001).
+    Fetching once per backend (not once per entry) stops the panel
+    hammering that backend 4x every refresh, and makes the 4 entries
+    succeed or fail together instead of flapping independently."""
+    return (server["type"], server["base_url"],
+            server.get("panel_path") or "")
+
+
 def server_health(server, force=False):
     now = time.time()
     cached = HEALTH_CACHE.get(server["id"])
     if cached and not force and now - cached[0] < HEALTH_TTL:
         return cached[1]
-    try:
-        client = make_client(server)
-        online, count, used, limit = client.health()
-        LAST_SEEN[server["id"]] = now
-        result = {"online": True, "clients": count, "used": used,
-                  "limit": limit, "error": ""}
-    except Exception as exc:  # noqa: BLE001 - surfaced to the UI
+    # v6.2.12: ONE retry before calling a server down. A single slow
+    # answer (backend busy, a Cloudflare hiccup) used to paint the
+    # server DOWN for 60s — the user saw "TH-XI is down" while the
+    # keys on it worked fine and the direct panel opened. A retry
+    # costs one more round-trip only on failure.
+    last_exc = None
+    for _ in range(2):
+        try:
+            client = make_client(server)
+            online, count, used, limit = client.health()
+            LAST_SEEN[server["id"]] = now
+            result = {"online": True, "clients": count, "used": used,
+                      "limit": limit, "error": ""}
+            break
+        except Exception as exc:  # noqa: BLE001 - surfaced to the UI
+            last_exc = exc
+    else:
         result = {"online": False, "clients": 0, "used": 0, "limit": 0,
-                  "error": str(exc)[:200]}
+                  "error": str(last_exc)[:200]}
     result["last_seen"] = LAST_SEEN.get(server["id"], 0)
     HEALTH_CACHE[server["id"]] = (now, result)
     return result
@@ -1248,11 +1276,29 @@ def api_health():
     # request context); only the network checks run in the pool.
     force = request.args.get("force") == "1"
     servers = [get_server(s["id"]) for s in list_servers()]
-    out = []
+    # v6.2.12: check each BACKEND once, not each entry — TH-XI /
+    # SBH-TH / WWW-TH / X-TH are one Marzban instance, so one slow
+    # answer used to paint all four DOWN at once (and hammer the
+    # backend 4x per refresh). The result is shared by the entries
+    # on that backend, and each entry keeps its own cache row +
+    # last-seen so a per-server force refresh still behaves.
+    groups = {}
+    for s in servers:
+        groups.setdefault(backend_key(s), []).append(s)
+    firsts = [g[0] for g in groups.values()]
+    results = {}
     with ThreadPoolExecutor(max_workers=10) as pool:
-        for full, h in zip(servers, pool.map(
-                lambda s: server_health(s, force=force), servers)):
-            out.append({"id": full["id"], "name": full["name"], **h})
+        for full, h in zip(firsts, pool.map(
+                lambda s: server_health(s, force=force), firsts)):
+            results[backend_key(full)] = h
+    now = time.time()
+    out = []
+    for full in servers:
+        h = results[backend_key(full)]
+        HEALTH_CACHE[full["id"]] = (now, h)
+        if h.get("online"):
+            LAST_SEEN[full["id"]] = now
+        out.append({"id": full["id"], "name": full["name"], **h})
     return jsonify({"ok": True, "health": out,
                     "checked_at": int(time.time())})
 
@@ -1962,11 +2008,10 @@ def api_key_overview():
     sold_all = []
 
     def scan(full):
-        # v6.1.3: one client per server — the client list plus, for
-        # 3X-UI, the currently-connected emails (one extra POST in the
-        # same worker thread; Marzban users already carry "online"
-        # from online_at). Feeds stats["online"] with no extra browser
-        # requests; the whole payload is cached 60s like before.
+        # v6.2.12: this runs once per BACKEND (see backends below),
+        # not once per server entry — TH-XI / SBH-TH / WWW-TH / X-TH
+        # are one Marzban instance, so four identical /api/users
+        # fetches used to hammer it every refresh.
         try:
             client = make_client(full)
             if full["type"] == "xui":
@@ -1994,101 +2039,119 @@ def api_key_overview():
     n_expiring = n_low = n_expired = 0
     per_server_online = {}
     buckets = {}
+    # v6.2.12: fetch each backend ONCE and share the client list
+    # across the entries on it (same 4x TH backend). The per-entry
+    # loop below still buckets by each entry's own owner/country/
+    # server id — only the network fetch is shared, and a backend
+    # that fails fails the same way for all its entries (no more
+    # two-of-four flapping). The shared list is only read here
+    # (public_client copies), never mutated.
+    backend_groups = {}
+    for s in servers:
+        backend_groups.setdefault(backend_key(s), []).append(s)
+    backend_firsts = [g[0] for g in backend_groups.values()]
+    scan_results = {}
     with ThreadPoolExecutor(max_workers=10) as pool:
-        for full, (clients, online, ok) in zip(
-                servers, pool.map(scan, servers)):
-            created = created_maps[full["id"]]
-            b = bucket(buckets, full["owner"])
-            n_server_online = 0
+        for full, res in zip(backend_firsts,
+                             pool.map(scan, backend_firsts)):
+            scan_results[backend_key(full)] = res
+    any_failed = False
+    for full, (clients, online, ok) in (
+            (s, scan_results[backend_key(s)]) for s in servers):
+        if not ok:
+            any_failed = True
+        created = created_maps[full["id"]]
+        b = bucket(buckets, full["owner"])
+        n_server_online = 0
+        for c in clients:
+            total += 1
+            if c.get("online") is True or (
+                    online is not None and c.get("name") in online):
+                n_online += 1
+                n_server_online += 1
+            exp = c.get("expiry") or 0
+            used = c.get("used") or 0
+            limit = c.get("limit") or 0
+            enable = c.get("enable", True)
+            is_expired = bool((exp and exp <= now) or
+                              (limit and used >= limit))
+            if is_expired:
+                n_expired += 1
+                b["n_expired"] += 1
+                pc = public_client(full["id"], c,
+                                   created.get(c["name"]))
+                pc["server_name"] = full["name"]
+                pc["expired_reason"] = ("date" if exp and exp <= now
+                                        else "gb")
+                b["expired"].append(pc)
+                continue
+            if enable and (not exp or exp > now) and \
+                    (not limit or used < limit):
+                active += 1
+            if exp and now < exp <= now + 3 * 86400:
+                n_expiring += 1
+                b["n_expiring"] += 1
+                pc = public_client(full["id"], c,
+                                   created.get(c["name"]))
+                pc["server_name"] = full["name"]
+                pc["days_left"] = max(0, int((exp - now) // 86400))
+                b["expiring"].append(pc)
+            if limit and 0 < (limit - used) <= LOW_GB_BYTES:
+                n_low += 1
+                b["n_low"] += 1
+                pc = public_client(full["id"], c,
+                                   created.get(c["name"]))
+                pc["server_name"] = full["name"]
+                pc["remaining"] = limit - used
+                pc["remaining_h"] = fmt_gb(limit - used)
+                b["low_gb"].append(pc)
+        # v6.1.4: per-server online count from the same scan; null
+        # when the scan failed (server down) — never a fake number.
+        per_server_online[full["id"]] = (
+            n_server_online if ok else None)
+        # v6.2.9: TODAY'S SOLD KEY — only the CALLER's own servers,
+        # only when this scan succeeded (a failed scan must never
+        # seed or stamp). A key counts as sold today when its
+        # creation date (Yangon) is today: panel sales from
+        # panel_keys (swaps excluded), Marzban's own created_at, or
+        # the first-sight stamp for keys this panel did not create.
+        # Keys with no expiry cannot be bucketed by duration.
+        if full["owner"] == me and ok:
+            sold_map = sold_maps[full["id"]]
+            swaps = swap_maps[full["id"]]
+            if full["type"] == "xui":
+                seen = ensure_first_seen(
+                    full["id"], [c["name"] for c in clients])
+            else:
+                seen = {}
             for c in clients:
-                total += 1
-                if c.get("online") is True or (
-                        online is not None and c.get("name") in online):
-                    n_online += 1
-                    n_server_online += 1
+                if c["name"] in swaps:
+                    continue  # v6.2.9: a swap is never a sale
+                created = (sold_map.get(c["name"])
+                           or c.get("created_at")
+                           or seen.get(c["name"]) or 0)
                 exp = c.get("expiry") or 0
-                used = c.get("used") or 0
-                limit = c.get("limit") or 0
-                enable = c.get("enable", True)
-                is_expired = bool((exp and exp <= now) or
-                                  (limit and used >= limit))
-                if is_expired:
-                    n_expired += 1
-                    b["n_expired"] += 1
-                    pc = public_client(full["id"], c,
-                                       created.get(c["name"]))
-                    pc["server_name"] = full["name"]
-                    pc["expired_reason"] = ("date" if exp and exp <= now
-                                            else "gb")
-                    b["expired"].append(pc)
+                if not created or not exp:
                     continue
-                if enable and (not exp or exp > now) and \
-                        (not limit or used < limit):
-                    active += 1
-                if exp and now < exp <= now + 3 * 86400:
-                    n_expiring += 1
-                    b["n_expiring"] += 1
-                    pc = public_client(full["id"], c,
-                                       created.get(c["name"]))
-                    pc["server_name"] = full["name"]
-                    pc["days_left"] = max(0, int((exp - now) // 86400))
-                    b["expiring"].append(pc)
-                if limit and 0 < (limit - used) <= LOW_GB_BYTES:
-                    n_low += 1
-                    b["n_low"] += 1
-                    pc = public_client(full["id"], c,
-                                       created.get(c["name"]))
-                    pc["server_name"] = full["name"]
-                    pc["remaining"] = limit - used
-                    pc["remaining_h"] = fmt_gb(limit - used)
-                    b["low_gb"].append(pc)
-            # v6.1.4: per-server online count from the same scan; null
-            # when the scan failed (server down) — never a fake number.
-            per_server_online[full["id"]] = (
-                n_server_online if ok else None)
-            # v6.2.9: TODAY'S SOLD KEY — only the CALLER's own servers,
-            # only when this scan succeeded (a failed scan must never
-            # seed or stamp). A key counts as sold today when its
-            # creation date (Yangon) is today: panel sales from
-            # panel_keys (swaps excluded), Marzban's own created_at, or
-            # the first-sight stamp for keys this panel did not create.
-            # Keys with no expiry cannot be bucketed by duration.
-            if full["owner"] == me and ok:
-                sold_map = sold_maps[full["id"]]
-                swaps = swap_maps[full["id"]]
-                if full["type"] == "xui":
-                    seen = ensure_first_seen(
-                        full["id"], [c["name"] for c in clients])
-                else:
-                    seen = {}
-                for c in clients:
-                    if c["name"] in swaps:
-                        continue  # v6.2.9: a swap is never a sale
-                    created = (sold_map.get(c["name"])
-                               or c.get("created_at")
-                               or seen.get(c["name"]) or 0)
-                    exp = c.get("expiry") or 0
-                    if not created or not exp:
-                        continue
-                    # v6.2.10 (item 2): keep every sale in the last
-                    # 30 days (Yangon dates), not just today's.
-                    cdate = datetime.fromtimestamp(created, MM).date()
-                    if cdate > today or (today - cdate).days > 29:
-                        continue
-                    months = months_for_duration(created, exp)
-                    if not months:
-                        continue
-                    sold_all.append({
-                        "name": strip_key_date(c["name"]),
-                        "months": months,
-                        "country": full["country"],
-                        "server": full["name"],
-                        # v6.2.10 (item 3): tapping a buyer jumps to
-                        # their key — the box needs the server id and
-                        # the FULL (unstripped) key name.
-                        "server_id": full["id"],
-                        "key": c["name"],
-                        "created_at": created})
+                # v6.2.10 (item 2): keep every sale in the last
+                # 30 days (Yangon dates), not just today's.
+                cdate = datetime.fromtimestamp(created, MM).date()
+                if cdate > today or (today - cdate).days > 29:
+                    continue
+                months = months_for_duration(created, exp)
+                if not months:
+                    continue
+                sold_all.append({
+                    "name": strip_key_date(c["name"]),
+                    "months": months,
+                    "country": full["country"],
+                    "server": full["name"],
+                    # v6.2.10 (item 3): tapping a buyer jumps to
+                    # their key — the box needs the server id and
+                    # the FULL (unstripped) key name.
+                    "server_id": full["id"],
+                    "key": c["name"],
+                    "created_at": created})
     by_owner = {}
     for owner, b in buckets.items():
         b["expiring"].sort(key=lambda r: r["expiry"])
@@ -2148,6 +2211,16 @@ def api_key_overview():
                # v6.2.10 (item 2): SOLD KEYS history — last 30 days.
                "sold_history": {"days": history_days,
                                 "total30": total30}}
+    # v6.2.12: stale-on-failure (see STALE_MAX_OVERVIEW above). A
+    # partial scan must never overwrite the last good numbers: one
+    # slow backend used to swing Active Keys 5,017 -> 4,409 and back
+    # on every refresh, because its four entries (TH-XI / SBH-TH /
+    # WWW-TH / X-TH, one Marzban instance) all counted 0 that round.
+    # Serve the previous payload instead; only with no usable previous
+    # payload do we cache the fresh partial.
+    prev = OVERVIEW_CACHE.get(owner_key())
+    if any_failed and prev and now - prev[0] <= STALE_MAX_OVERVIEW:
+        return jsonify(prev[1])
     OVERVIEW_CACHE[owner_key()] = [now, payload]
     return jsonify(payload)
 
