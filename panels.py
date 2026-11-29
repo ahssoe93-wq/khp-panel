@@ -372,6 +372,7 @@ class XuiClient:
         self.session = requests.Session()
         self.csrf = None
         self._inbounds_cache = None  # raw /panel/api/inbounds/list result
+        self._sub_settings_cache = None  # /panel/api/setting/defaultSettings
 
     def login(self):
         s = self.session
@@ -1151,6 +1152,58 @@ class XuiClient:
                 }
         raise PanelError("create: client not found on panel after add")
 
+    def _sub_settings(self):
+        """3X-UI subscription settings, cached per instance: the panel's
+        own subURI base + subEnable flag. v6.2.6: POST
+        /panel/api/setting/defaultSettings — the /panel/api/setting/all
+        route does not exist on panel 3.3.1 (verified live: 404)."""
+        if self._sub_settings_cache is None:
+            r = self._request("POST", "/panel/api/setting/defaultSettings",
+                              json={})
+            try:
+                obj = r.json().get("obj") or {}
+            except Exception:
+                obj = {}
+            if isinstance(obj, str):
+                try:
+                    obj = json.loads(obj)
+                except Exception:
+                    obj = {}
+            self._sub_settings_cache = obj
+        return self._sub_settings_cache
+
+    def _client_sub_id(self, email):
+        """The client's subId from the Outline inbound settings; falls
+        back to the VLESS inbound settings (a VLESS-only client has no
+        Outline record, but its VLESS entry carries a subId too)."""
+        raw = self._raw_client(email)
+        if raw and raw.get("subId"):
+            return raw.get("subId")
+        for ib in (self.detect_inbounds().get("vless") or []):
+            c = self._raw_vless_client(email, ib["id"])
+            if c and c.get("subId"):
+                return c.get("subId")
+        return None
+
+    def subscription_link(self, email):
+        """The client's SUBSCRIPTION URL (subURI + subId), or None when
+        subscriptions are off, the panel has no subURI, or the client
+        has no subId. subURI is authoritative — it carries the panel's
+        own subscription port and path (e.g. :2096/sub/), so nothing
+        here is guessed or hardcoded. Verified live 2026-11-29: GETting
+        the built URL returns that client's subscription (base64 body
+        carrying the client's ss:// link)."""
+        st = self._sub_settings()
+        if not st.get("subEnable"):
+            return None
+        sub_uri = (st.get("subURI") or "").strip()
+        if not sub_uri:
+            return None
+        sub_id = self._client_sub_id(email)
+        if not sub_id:
+            return None
+        return sub_uri.rstrip("/") + "/" + sub_id
+
     def _raw_client(self, email):
         """The raw client dict straight from the Outline inbound settings
         (keeps id, flow, limitIp, tgId, subId, comment, reset — everything
@@ -1440,6 +1493,24 @@ class MarzbanClient:
             "method": meth,
             "password": pw,
         }
+
+    def subscription_link(self, username):
+        """The user's SUBSCRIPTION URL (server origin + the user's
+        subscription_url path, e.g. /sub/<token>), or None when the
+        user has none. Verified live 2026-11-29: GETting the built URL
+        returns that user's subscription (base64 body carrying the
+        user's ss:// link)."""
+        r = self._request("GET", "/api/user/" + urllib.parse.quote(username))
+        if r.status_code == 404:
+            return None
+        try:
+            u = r.json()
+        except Exception:
+            return None
+        path = (u or {}).get("subscription_url") or ""
+        if not path:
+            return None
+        return self.url.rstrip("/") + path
 
     def create_user(self, name, total_gb_bytes, expire_unix, password=None):
         """Create + PUT explicit password (auto-generated passwords are NOT
