@@ -54,7 +54,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.1"
+APP_VERSION = "6.2.2"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -173,6 +173,16 @@ def init_db():
                       expiry INTEGER NOT NULL,
                       status TEXT NOT NULL,
                       detail TEXT NOT NULL DEFAULT '')""")
+    # v6.2.2: TODAY'S SALES VPS — one row per server a reseller picks
+    # for sale on a given day (Asia/Yangon date). Rows are NEVER
+    # deleted: the dashboard filters sale_date = today, so each new
+    # day starts empty until the reseller picks again. PK on
+    # (owner, server_id, sale_date) so re-adding is a no-op.
+    db.execute("""CREATE TABLE IF NOT EXISTS today_sales (
+                      owner TEXT NOT NULL,
+                      server_id INTEGER NOT NULL,
+                      sale_date TEXT NOT NULL,
+                      PRIMARY KEY (owner, server_id, sale_date))""")
     # v6.2.0: the backup token authenticates the nightly Drive-upload
     # job (no browser session). Generated once, stored in meta, shown
     # in Settings (admin only) — a restore brings the same token back
@@ -660,6 +670,10 @@ def server_page(server_id):
         if get_server(server_id):
             abort(403)
         abort(404)
+    # v6.2.2: SALE badge in the page header when this server is in
+    # its owner's picks for today.
+    server["sale_today"] = server["id"] in today_sale_server_ids(
+        server.get("owner"))
     return render_template("server.html", server=server)
 
 
@@ -832,6 +846,49 @@ def public_client(server_id, c, created=None):
 
 
 # ---------------------------------------------------------------- API
+# ---------------------------------------------------------------- today sales (v6.2.2)
+def today_mm_date():
+    """Today's date in Myanmar time (Asia/Yangon) — the sale list is
+    dated by this, so the box resets each morning."""
+    return datetime.now(MM).date()
+
+
+def today_sale_server_ids(owner=None):
+    """Server ids picked for sale TODAY. owner=None = every owner
+    (admin view); otherwise just that reseller's picks."""
+    if owner is None:
+        rows = get_db().execute(
+            "SELECT server_id FROM today_sales WHERE sale_date=?",
+            (today_mm_date().isoformat(),)).fetchall()
+    else:
+        rows = get_db().execute(
+            "SELECT server_id FROM today_sales WHERE owner=? AND sale_date=?",
+            (owner, today_mm_date().isoformat())).fetchall()
+    return {r["server_id"] for r in rows}
+
+
+def today_sales_list(owner=None):
+    """Today's picked servers with name/country (for the box + the
+    badge set). Servers that no longer exist — or no longer belong
+    to the owner — are left out, never shown as ghosts."""
+    if owner is None:
+        rows = get_db().execute(
+            "SELECT s.id, s.name, s.country, s.owner FROM today_sales t "
+            "JOIN servers s ON s.id = t.server_id "
+            "WHERE t.sale_date=? AND t.owner = s.owner "
+            "ORDER BY s.country, s.name",
+            (today_mm_date().isoformat(),)).fetchall()
+    else:
+        rows = get_db().execute(
+            "SELECT s.id, s.name, s.country, s.owner FROM today_sales t "
+            "JOIN servers s ON s.id = t.server_id "
+            "WHERE t.owner=? AND t.sale_date=? AND s.owner=? "
+            "ORDER BY s.country, s.name",
+            (owner, today_mm_date().isoformat(), owner)).fetchall()
+    return [{"id": r["id"], "name": r["name"], "country": r["country"],
+             "owner": r["owner"]} for r in rows]
+
+
 @app.route("/api/servers")
 @login_required
 def api_servers():
@@ -839,6 +896,99 @@ def api_servers():
     # vs country-grouping (reseller).
     return jsonify({"ok": True, "role": current_user()["role"],
                     "servers": list_servers()})
+
+
+@app.route("/api/today-sales")
+@login_required
+def api_today_sales():
+    # v6.2.2: today's picks — a reseller sees only their own; the
+    # admin sees every owner's (the frontend needs the full set so
+    # SALE badges render on reseller rows in the OTHERS' view too).
+    u = current_user()
+    owner = None if u["role"] == "admin" else u["username"]
+    return jsonify({"ok": True, "date": today_mm_date().isoformat(),
+                    "servers": today_sales_list(owner)})
+
+
+def _today_sales_ids_from(data):
+    """Validated server ids from a POST body: ints only, deduped,
+    capped at 100 (a reseller owns at most 14 servers today)."""
+    raw = data.get("server_ids")
+    if not isinstance(raw, list):
+        return None
+    ids = []
+    for v in raw:
+        try:
+            i = int(v)
+        except (TypeError, ValueError):
+            continue
+        if i > 0 and i not in ids:
+            ids.append(i)
+    return ids[:100]
+
+
+@app.route("/api/today-sales/add", methods=["POST"])
+@login_required
+def api_today_sales_add():
+    # v6.2.2: reseller-only management — the admin gets no sales box
+    # and no + / − controls, so the endpoint refuses admin outright.
+    u = current_user()
+    if u["role"] == "admin":
+        return jsonify({"ok": False,
+                        "error": "resellers only"}), 403
+    data = request.get_json(force=True, silent=True) or {}
+    ids = _today_sales_ids_from(data)
+    if ids is None:
+        return jsonify({"ok": False,
+                        "error": "server_ids must be a list"}), 400
+    db = get_db()
+    today = today_mm_date().isoformat()
+    added = []
+    for sid in ids:
+        s = get_server(sid)
+        if not s or s.get("owner") != u["username"]:
+            # not theirs (or gone) — skip silently, never leak which
+            # server ids exist for other owners.
+            continue
+        cur = db.execute("INSERT OR IGNORE INTO today_sales "
+                   "(owner, server_id, sale_date) VALUES (?, ?, ?)",
+                   (u["username"], sid, today))
+        if cur.rowcount:
+            added.append(sid)
+    db.commit()
+    return jsonify({"ok": True, "date": today,
+                    "servers": today_sales_list(u["username"]),
+                    "added": added})
+
+
+@app.route("/api/today-sales/remove", methods=["POST"])
+@login_required
+def api_today_sales_remove():
+    u = current_user()
+    if u["role"] == "admin":
+        return jsonify({"ok": False,
+                        "error": "resellers only"}), 403
+    data = request.get_json(force=True, silent=True) or {}
+    ids = _today_sales_ids_from(data)
+    if ids is None:
+        return jsonify({"ok": False,
+                        "error": "server_ids must be a list"}), 400
+    db = get_db()
+    today = today_mm_date().isoformat()
+    removed = []
+    for sid in ids:
+        s = get_server(sid)
+        if not s or s.get("owner") != u["username"]:
+            continue
+        cur = db.execute("DELETE FROM today_sales WHERE owner=? AND "
+                         "server_id=? AND sale_date=?",
+                         (u["username"], sid, today))
+        if cur.rowcount:
+            removed.append(sid)
+    db.commit()
+    return jsonify({"ok": True, "date": today,
+                    "servers": today_sales_list(u["username"]),
+                    "removed": removed})
 
 
 @app.route("/api/health")
