@@ -120,6 +120,43 @@ def rename_to_date(name, new_date):
                              new_date.year)
 
 
+def rename_to_new_base(name, new_base, new_date=None):
+    """Target name when the CUSTOMER name changes (v6.2.4 Edit): the
+    new base + the date suffix — the new date when one is given, else
+    the date the old name already carried. A dateless name stays
+    dateless (no date is invented for it). The old name's separator
+    is kept (triple ___ is the house convention — a double-underscore
+    name stays double); a dateless name renamed with a new date gets
+    the triple separator."""
+    _b, old_date = parse_name_date(name)
+    d = new_date if new_date is not None else old_date
+    if d is None:
+        return new_base
+    if old_date is not None:
+        sep = "___" if _b.endswith("_") else "__"
+    else:
+        sep = "___"
+    return "%s%s%d_%d_%d" % (new_base, sep, d.day, d.month, d.year)
+
+
+def _old_date_for_renew(cur, email, marzban=False):
+    """The date a renew/edit starts from: the name's date, else the
+    stored expiry (minus a day on 3X-UI, where expiryTime is named
+    date + 1 day 00:00; as-is on Marzban, where expire is named date
+    23:59), else TODAY. A key with a dateless name AND expiryTime=0
+    has no old date — renewing it used to 502 ('renew: no expiry
+    date'); it now renews from today (v6.2.4, H2 of the 502
+    diagnosis)."""
+    _base, old_date = parse_name_date(email)
+    if old_date is None:
+        if cur.get("expiry"):
+            d = datetime.fromtimestamp(cur["expiry"], MM).date()
+            old_date = d if marzban else d - timedelta(days=1)
+        else:
+            old_date = datetime.now(MM).date()
+    return old_date
+
+
 def xui_expiry_ms(new_date):
     """3X-UI expiryTime for a named date: +1 day 00:00 Myanmar, ms."""
     return int((datetime(new_date.year, new_date.month, new_date.day,
@@ -552,145 +589,163 @@ class XuiClient:
             raise PanelError("client not found: %s" % email)
         return cur, bool(cur.get("outline")), bool(cur.get("vless"))
 
-    def _apply_both(self, email, outline_fn, vless_fn, what):
-        """v6.1.5: run a dual action on both sides that exist. Each
-        side is attempted; a side that fails but whose record is GONE
-        anyway (e.g. the panel's delete already removed both) counts
-        as done. Anything still present after a failure raises, naming
-        the side — the row then visibly splits (old name on the failed
-        side), never silently half-done."""
-        cur, has_ol, has_vl = self._merged_sides(email)
-        errors = []
+    def _update_inbound_client(self, inbound_id, email, changes):
+        """Edit ONE inbound's copy of a client via the inbound-update
+        endpoint: GET the inbound, change just that settings entry,
+        POST the whole inbound back. Returns the changed raw record,
+        or None when this inbound holds no such client. This is the
+        ONLY safe way to touch a dual customer — the
+        /panel/api/clients/update endpoint replaces the client on
+        EVERY inbound holding that email with the ONE posted object,
+        so a dual's Outline update overwrote its VLESS side with an
+        Outline-shaped record (UUID gone, id became the Outline
+        numeric id) and vice versa — verified live 2026-11-29 (the
+        v6.2.3 renew 502: the second update then failed with
+        'client not found' because the first had already renamed
+        both sides). The inbound's other clients are untouched
+        (read-modify-write of the exact object)."""
+        r = self._request("GET", "/panel/api/inbounds/get/%s" % inbound_id)
+        try:
+            obj = r.json().get("obj", {})
+        except Exception:
+            raise PanelError("inbound update: bad response from panel")
+        settings = _as_dict(obj.get("settings"))
+        target = None
+        for c in settings.get("clients", []) or []:
+            if c.get("email") == email:
+                target = c
+                break
+        if target is None:
+            return None
+        target.update(changes)
+        obj["settings"] = json.dumps(settings)
+        r2 = self._request("POST", "/panel/api/inbounds/update/%s" % inbound_id,
+                           json=obj,
+                           headers={"Content-Type": "application/json"})
+        try:
+            res = r2.json()
+        except Exception:
+            raise PanelError("inbound update: bad response from panel")
+        if not res.get("success"):
+            raise PanelError("inbound update failed: %s"
+                             % res.get("msg", r2.text[:200]))
+        self._inbounds_cache = None
+        return dict(target)
+
+    def update_merged_client(self, old_email, **changes):
+        """Update a merged customer (one or both sides) by editing
+        EACH inbound's copy in place — never via
+        /panel/api/clients/update (see _update_inbound_client: that
+        endpoint replaces the client on every inbound with one object
+        and corrupts the other side of a dual). The Outline side is
+        edited on its inbound, the VLESS side on every VLESS inbound
+        holding the email; a rename renames each copy to the same new
+        name. Verifies the merged record under the new name (when
+        renamed). The first parameter is `old_email` (not `email`) so
+        a rename change (email=new_name) lands in **changes instead
+        of colliding with it — the same convention as update_client."""
+        cur, has_ol, has_vl = self._merged_sides(old_email)
+        new_email = changes.get("email", old_email)
         if has_ol:
-            try:
-                outline_fn()
-            except Exception as exc:  # noqa: BLE001
-                if self.get_client(email) is not None:
-                    errors.append("outline: %s" % exc)
+            ol = self.detect_inbounds()["outline"]
+            if ol is not None and self._update_inbound_client(
+                    ol["id"], old_email, changes) is None:
+                raise PanelError("update merged: outline side not found: %s"
+                                 % old_email)
         if has_vl:
-            try:
-                vless_fn()
-            except Exception as exc:  # noqa: BLE001
-                if self.get_vless_client(email) is not None:
-                    errors.append("vless: %s" % exc)
-        if errors:
-            raise PanelError("%s partially failed for %s — %s"
-                             % (what, email, "; ".join(errors)))
-        got = self.get_merged_client(email)
+            for inb_id in (cur.get("vless") or {}).get("inbounds", []):
+                if self._update_inbound_client(inb_id, old_email,
+                                               changes) is None:
+                    raise PanelError("update merged: vless side not found "
+                                     "on inbound %s" % inb_id)
+        got = verify_with_retry(lambda: self.get_merged_client(new_email))
+        if not got:
+            raise PanelError("update merged: client not found on panel "
+                             "after update")
         return got
 
     def renew_merged_client(self, email, months):
         """v6.1.5: renew BOTH sides (same new name + expiry, computed
         once so the two records can never diverge). GB unchanged.
-        Returns (merged_record, new_name)."""
+        v6.2.4: ONE safe per-inbound update — the old two-call path
+        502'd on every dual customer (the Outline update renamed and
+        corrupted the VLESS side, so the VLESS update then failed with
+        'client not found'; the key was left correctly renamed but
+        with a destroyed VLESS UUID). A no-expiry key renews from
+        today. Returns (merged_record, new_name)."""
         cur, has_ol, has_vl = self._merged_sides(email)
-        _base, old_date = parse_name_date(email)
-        if old_date is None:
-            if not cur.get("expiry"):
-                raise PanelError("renew: no expiry date on %s" % email)
-            old_date = (datetime.fromtimestamp(cur["expiry"], MM)
-                        - timedelta(days=1)).date()
+        old_date = _old_date_for_renew(cur, email)
         new_name, new_date = renew_name_and_date(email, old_date, months)
-        new_exp_ms = int((datetime(new_date.year, new_date.month,
-                                   new_date.day, tzinfo=MM)
-                          + timedelta(days=1)).timestamp() * 1000)
-        if has_ol:
-            self.update_client(email, email=new_name,
-                               expiryTime=new_exp_ms)
-        if has_vl:
-            self.update_vless_client(email, email=new_name,
-                                     expiryTime=new_exp_ms)
-        got = self.get_merged_client(new_name)
-        if not got:
-            raise PanelError("renew: client not found on panel after "
-                             "update")
+        new_exp_ms = xui_expiry_ms(new_date)
+        got = self.update_merged_client(email, email=new_name,
+                                        expiryTime=new_exp_ms)
         return got, new_name
 
     def swap_merged_client(self, email):
         """v6.1.5: swap BOTH sides — fresh Outline password + fresh
-        VLESS UUID, same name / expiry / GB. Returns the merged
-        record."""
+        VLESS UUID, same name / expiry / GB. v6.2.4: in place via the
+        safe per-inbound update — the old delete+create path destroyed
+        the VLESS side of a dual (delete removes the email from every
+        inbound, then the VLESS create failed 'email already in use').
+        Used traffic is KEPT (the record is never deleted), unlike the
+        single-side swap, which recreates the client and resets it.
+        Returns the merged record."""
         cur, has_ol, has_vl = self._merged_sides(email)
-        errors = []
         if has_ol:
-            try:
-                self.swap_client(email)
-            except Exception as exc:  # noqa: BLE001
-                errors.append("outline: %s" % exc)
+            ol = self.detect_inbounds()["outline"]
+            if ol is not None:
+                self._update_inbound_client(
+                    ol["id"], email,
+                    {"password": secrets.token_hex(16)})
         if has_vl:
-            try:
-                self.swap_vless_client(email)
-            except Exception as exc:  # noqa: BLE001
-                errors.append("vless: %s" % exc)
-        if errors:
-            raise PanelError("swap partially failed for %s — %s"
-                             % (email, "; ".join(errors)))
+            new_uuid = str(uuid.uuid4())
+            for inb_id in (cur.get("vless") or {}).get("inbounds", []):
+                if self._update_inbound_client(inb_id, email,
+                                               {"id": new_uuid}) is None:
+                    raise PanelError("swap: vless side not found on "
+                                     "inbound %s" % inb_id)
         got = self.get_merged_client(email)
         if not got:
             raise PanelError("swap: client not found on panel after swap")
         return got
 
     def toggle_merged_client(self, email, enable):
-        """v6.1.5: enable/disable BOTH sides."""
-        self._apply_both(
-            email,
-            lambda: self.update_client(email, enable=bool(enable)),
-            lambda: self.update_vless_client(email, enable=bool(enable)),
-            "toggle")
-        return self.get_merged_client(email)
+        """v6.1.5: enable/disable BOTH sides. v6.2.4: via the safe
+        per-inbound update — the old update_client/update_vless_client
+        calls replaced the other side's record (UUID/password lost)."""
+        return self.update_merged_client(email, enable=bool(enable))
 
     def set_gb_merged_client(self, email, total_gb_bytes):
-        """v6.1.5: set the GB limit on BOTH sides."""
-        self._apply_both(
-            email,
-            lambda: self.update_client(email,
-                                       totalGB=int(total_gb_bytes)),
-            lambda: self.update_vless_client(email,
-                                             totalGB=int(total_gb_bytes)),
-            "set GB")
-        return self.get_merged_client(email)
+        """v6.1.5: set the GB limit on BOTH sides (v6.2.4: safe update)."""
+        return self.update_merged_client(email, totalGB=int(total_gb_bytes))
 
-    def edit_merged_client(self, email, gb_bytes=None, new_date=None):
+    def edit_merged_client(self, email, gb_bytes=None, new_date=None,
+                           new_name=None):
         """v6.1.5: edit GB and/or expiry on BOTH sides (a date change
-        RENAMES both records to the same new date). Returns
-        (merged_record, new_name)."""
+        RENAMES both records to the same new date). v6.2.4: a customer
+        NAME change renames both sides too (same UUID/password kept —
+        the link keeps working); an unchanged name behaves exactly as
+        before. Returns (merged_record, new_name)."""
         cur, has_ol, has_vl = self._merged_sides(email)
         changes = {}
-        new_name = email
-        if new_date is not None:
-            _base, old_date = parse_name_date(email)
-            if old_date is None:
-                if not cur.get("expiry"):
-                    raise PanelError("edit: no expiry date on %s" % email)
-                old_date = (datetime.fromtimestamp(cur["expiry"], MM)
-                            - timedelta(days=1)).date()
-            if new_date != old_date:
-                new_name = rename_to_date(email, new_date)
-                changes["email"] = new_name
+        target = email
+        if new_name is not None:
+            target = rename_to_new_base(email, new_name, new_date)
+            if new_date is not None:
                 changes["expiryTime"] = xui_expiry_ms(new_date)
+        elif new_date is not None:
+            old_date = _old_date_for_renew(cur, email)
+            if new_date != old_date:
+                target = rename_to_date(email, new_date)
+                changes["expiryTime"] = xui_expiry_ms(new_date)
+        if target != email:
+            changes["email"] = target
         if gb_bytes is not None:
             changes["totalGB"] = int(gb_bytes)
         if not changes:
             return cur, email
-        errors = []
-        if has_ol:
-            try:
-                self.update_client(email, **changes)
-            except Exception as exc:  # noqa: BLE001
-                errors.append("outline: %s" % exc)
-        if has_vl:
-            try:
-                self.update_vless_client(email, **changes)
-            except Exception as exc:  # noqa: BLE001
-                errors.append("vless: %s" % exc)
-        if errors:
-            raise PanelError("edit partially failed for %s — %s"
-                             % (email, "; ".join(errors)))
-        got = self.get_merged_client(new_name)
-        if not got:
-            raise PanelError("edit: client not found on panel after "
-                             "update")
-        return got, new_name
+        got = self.update_merged_client(email, **changes)
+        return got, target
 
     def delete_merged_client(self, email):
         """v6.1.5: delete BOTH sides. The panel's /clients/del/{email}
@@ -828,21 +883,15 @@ class XuiClient:
     def renew_vless_client(self, email, months):
         """Renew: new expiry = old expiry + 30/60/90 days; the client is
         RENAMED to the new date (same name convention as Outline) on
-        every vless inbound. GB is unchanged. Returns
+        every vless inbound. GB is unchanged. v6.2.4: a no-expiry key
+        renews from today instead of 502ing. Returns
         (new_record, new_name)."""
         cur = self.get_vless_client(email)
         if not cur:
             raise PanelError("renew vless: client not found: %s" % email)
-        _base, old_date = parse_name_date(email)
-        if old_date is None:
-            if not cur.get("expiry"):
-                raise PanelError("renew vless: no expiry date on %s" % email)
-            old_date = (datetime.fromtimestamp(cur["expiry"], MM)
-                        - timedelta(days=1)).date()
+        old_date = _old_date_for_renew(cur, email)
         new_name, new_date = renew_name_and_date(email, old_date, months)
-        new_exp_ms = int((datetime(new_date.year, new_date.month,
-                                   new_date.day, tzinfo=MM)
-                          + timedelta(days=1)).timestamp() * 1000)
+        new_exp_ms = xui_expiry_ms(new_date)
         rec = self.update_vless_client(email, email=new_name,
                                        expiryTime=new_exp_ms)
         return rec, new_name
@@ -874,33 +923,34 @@ class XuiClient:
     def set_gb_vless_client(self, email, total_gb_bytes):
         return self.update_vless_client(email, totalGB=int(total_gb_bytes))
 
-    def edit_vless_client(self, email, gb_bytes=None, new_date=None):
+    def edit_vless_client(self, email, gb_bytes=None, new_date=None,
+                          new_name=None):
         """Edit GB limit and/or expiry date (v3 pattern). A date change
         RENAMES the key to the new date on every vless inbound.
+        v6.2.4: a customer NAME change renames too (same UUID kept).
         Returns (new_record, new_name)."""
         cur = self.get_vless_client(email)
         if not cur:
             raise PanelError("edit vless: client not found: %s" % email)
         changes = {}
-        new_name = email
-        if new_date is not None:
-            _base, old_date = parse_name_date(email)
-            if old_date is None:
-                if not cur.get("expiry"):
-                    raise PanelError("edit vless: no expiry date on %s"
-                                     % email)
-                old_date = (datetime.fromtimestamp(cur["expiry"], MM)
-                            - timedelta(days=1)).date()
-            if new_date != old_date:
-                new_name = rename_to_date(email, new_date)
-                changes["email"] = new_name
+        target = email
+        if new_name is not None:
+            target = rename_to_new_base(email, new_name, new_date)
+            if new_date is not None:
                 changes["expiryTime"] = xui_expiry_ms(new_date)
+        elif new_date is not None:
+            old_date = _old_date_for_renew(cur, email)
+            if new_date != old_date:
+                target = rename_to_date(email, new_date)
+                changes["expiryTime"] = xui_expiry_ms(new_date)
+        if target != email:
+            changes["email"] = target
         if gb_bytes is not None:
             changes["totalGB"] = int(gb_bytes)
         if not changes:
             return cur, email
         rec = self.update_vless_client(email, **changes)
-        return rec, new_name
+        return rec, target
 
     def delete_vless_client(self, email):
         """Delete by email (the panel removes it from every inbound),
@@ -973,7 +1023,15 @@ class XuiClient:
         return out
 
     def get_client(self, email):
-        """True record incl. usedTraffic, or None if not found."""
+        """True record incl. usedTraffic, or None if not found.
+        QUIRK (verified live 2026-11-29): after a settings-path rename
+        (_update_inbound_client), /panel/api/clients/get keeps
+        returning a stale phantom record for the OLD email even though
+        the inbound settings and the merged list hold only the new
+        name. The list view (get_merged_client) is the source of truth
+        for "does this name exist"; delete_client clears the phantom.
+        Do not use get_client to assert an old name is gone after a
+        rename — use get_merged_client."""
         r = self._request("GET", "/panel/api/clients/get/" +
                           urllib.parse.quote(email))
         try:
@@ -1107,21 +1165,14 @@ class XuiClient:
         """Renew: new expiry = old expiry + 30/60/90 days; the client is
         RENAMED to the new date (the name encodes the expiry) and the
         expiryTime moves in the same update call. GB is unchanged.
+        v6.2.4: a no-expiry key renews from today instead of 502ing.
         Returns (new_record, new_name)."""
         cur = self.get_client(email)
         if not cur:
             raise PanelError("renew: client not found: %s" % email)
-        _base, old_date = parse_name_date(email)
-        if old_date is None:
-            # fall back to the stored expiryTime (named date + 1 day 00:00 MM)
-            if not cur.get("expiry"):
-                raise PanelError("renew: no expiry date on %s" % email)
-            old_date = (datetime.fromtimestamp(cur["expiry"], MM)
-                        - timedelta(days=1)).date()
+        old_date = _old_date_for_renew(cur, email)
         new_name, new_date = renew_name_and_date(email, old_date, months)
-        new_exp_ms = int((datetime(new_date.year, new_date.month,
-                                   new_date.day, tzinfo=MM)
-                          + timedelta(days=1)).timestamp() * 1000)
+        new_exp_ms = xui_expiry_ms(new_date)
         rec = self.update_client(email, email=new_name, expiryTime=new_exp_ms)
         return rec, new_name
 
@@ -1150,33 +1201,35 @@ class XuiClient:
     def set_gb_client(self, email, total_gb_bytes):
         return self.update_client(email, totalGB=int(total_gb_bytes))
 
-    def edit_client(self, email, gb_bytes=None, new_date=None):
+    def edit_client(self, email, gb_bytes=None, new_date=None,
+                    new_name=None):
         """Edit GB limit and/or expiry date (v3). A date change RENAMES
         the key to the new date (the name encodes the expiry) in the SAME
         update call as the expiry move; a GB-only change does not rename.
-        Returns (new_record, new_name)."""
+        v6.2.4: a customer NAME change renames too (same password kept —
+        the link keeps working). Returns (new_record, new_name)."""
         cur = self.get_client(email)
         if not cur:
             raise PanelError("edit: client not found: %s" % email)
         changes = {}
-        new_name = email
-        if new_date is not None:
-            _base, old_date = parse_name_date(email)
-            if old_date is None:
-                if not cur.get("expiry"):
-                    raise PanelError("edit: no expiry date on %s" % email)
-                old_date = (datetime.fromtimestamp(cur["expiry"], MM)
-                            - timedelta(days=1)).date()
-            if new_date != old_date:
-                new_name = rename_to_date(email, new_date)
-                changes["email"] = new_name
+        target = email
+        if new_name is not None:
+            target = rename_to_new_base(email, new_name, new_date)
+            if new_date is not None:
                 changes["expiryTime"] = xui_expiry_ms(new_date)
+        elif new_date is not None:
+            old_date = _old_date_for_renew(cur, email)
+            if new_date != old_date:
+                target = rename_to_date(email, new_date)
+                changes["expiryTime"] = xui_expiry_ms(new_date)
+        if target != email:
+            changes["email"] = target
         if gb_bytes is not None:
             changes["totalGB"] = int(gb_bytes)
         if not changes:
             return cur, email
         rec = self.update_client(email, **changes)
-        return rec, new_name
+        return rec, target
 
     def delete_client(self, email):
         r = self._request("POST", "/panel/api/clients/del/" +
@@ -1344,11 +1397,14 @@ class MarzbanClient:
             "password": pw,
         }
 
-    def create_user(self, name, total_gb_bytes, expire_unix):
+    def create_user(self, name, total_gb_bytes, expire_unix, password=None):
         """Create + PUT explicit password (auto-generated passwords are NOT
-        applied to the running Xray core) + GET back for the stored password."""
+        applied to the running Xray core) + GET back for the stored password.
+        v6.2.4: an explicit password may be passed (an Edit rename keeps
+        the old password so the old link still connects); otherwise a
+        fresh 16-char password is generated."""
         alphabet = string.ascii_lowercase + string.digits
-        user_pw = "".join(secrets.choice(alphabet) for _ in range(16))
+        user_pw = password or "".join(secrets.choice(alphabet) for _ in range(16))
         payload = {"username": name,
                    "proxies": {"shadowsocks": {"password": user_pw}},
                    "inbounds": {"shadowsocks": ["Shadowsocks TCP"]},
@@ -1399,11 +1455,7 @@ class MarzbanClient:
         cur = self.get_user(username)
         if not cur:
             raise PanelError("renew: user not found: %s" % username)
-        _base, old_date = parse_name_date(username)
-        if old_date is None:
-            if not cur.get("expiry"):
-                raise PanelError("renew: no expiry date on %s" % username)
-            old_date = datetime.fromtimestamp(cur["expiry"], MM).date()
+        old_date = _old_date_for_renew(cur, username, marzban=True)
         new_name, new_date = renew_name_and_date(username, old_date, months)
         new_exp = int(datetime(new_date.year, new_date.month, new_date.day,
                                23, 59, tzinfo=MM).timestamp())
@@ -1445,39 +1497,47 @@ class MarzbanClient:
     def set_gb_user(self, username, total_gb_bytes):
         return self.update_user(username, data_limit=int(total_gb_bytes))
 
-    def edit_user(self, username, gb_bytes=None, new_date=None):
+    def edit_user(self, username, gb_bytes=None, new_date=None,
+                  new_name=None):
         """Edit GB limit and/or expiry date (v3). A date change RENAMES
         the user — Marzban PUT ignores username, so rename = DELETE +
         RECREATE with the new name (same pattern as renew_user; the fresh
         user starts with used=0). A GB-only change is a plain PUT and
-        keeps the name, password and used traffic. Returns
-        (new_record, new_name)."""
+        keeps the name, password and used traffic. v6.2.4: a customer
+        NAME change renames too — with the SAME password, so the old
+        link still connects; a date-only rename keeps the old behaviour
+        (fresh password — the panel shows the new link, as before).
+        Returns (new_record, new_name)."""
         cur = self.get_user(username)
         if not cur:
             raise PanelError("edit: user not found: %s" % username)
-        new_name = username
-        if new_date is not None:
-            _base, old_date = parse_name_date(username)
-            if old_date is None:
-                if not cur.get("expiry"):
-                    raise PanelError("edit: no expiry date on %s" % username)
-                old_date = datetime.fromtimestamp(cur["expiry"], MM).date()
+        _base, _parsed_date = parse_name_date(username)
+        target = username
+        base_changed = False
+        if new_name is not None:
+            target = rename_to_new_base(username, new_name, new_date)
+            base_changed = (new_name.strip() != _base)
+        elif new_date is not None:
+            old_date = _old_date_for_renew(cur, username, marzban=True)
             if new_date != old_date:
-                new_name = rename_to_date(username, new_date)
-        if new_name != username:
-            new_exp = marzban_expiry_s(new_date)
+                target = rename_to_date(username, new_date)
+        if target != username:
+            new_exp = (marzban_expiry_s(new_date) if new_date is not None
+                       else (cur["expiry"] or 0))
             new_limit = (int(gb_bytes) if gb_bytes is not None
                          else (cur["limit"] or 0))
             was_enabled = bool(cur.get("enable", True))
+            keep_pw = cur.get("password") if base_changed else None
             self.delete_user(username)
             try:
-                rec = self.create_user(new_name, new_limit, new_exp)
+                rec = self.create_user(target, new_limit, new_exp,
+                                       password=keep_pw)
             except Exception:
                 raise PanelError("edit: old key deleted but recreate failed — "
-                                 "recreate %s manually on the panel" % new_name)
+                                 "recreate %s manually on the panel" % target)
             if not was_enabled:
-                rec = self.update_user(new_name, status="disabled")
-            return rec, new_name
+                rec = self.update_user(target, status="disabled")
+            return rec, target
         if gb_bytes is not None:
             rec = self.update_user(username, data_limit=int(gb_bytes))
             return rec, username
