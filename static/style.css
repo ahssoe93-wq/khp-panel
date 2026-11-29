@@ -266,7 +266,17 @@ main { max-width: 720px; margin: 0 auto; padding: 16px 16px 110px; }
 /* v6.1.8: key name in gold (#fbbf24 = var(--amber), user-picked) so it
    stands out from the white action-button text below it. Color only —
    size/weight/wrapping unchanged. */
-.client .name { font-weight: 700; font-size: 17px; word-break: break-all; color: var(--amber); }
+/* v6.2.5 (item 4): key names a touch smaller so long names fit on
+   one line — the text ellipsises instead of wrapping. */
+.client .name { font-weight: 700; font-size: 15px; color: var(--amber); display: flex; align-items: center; gap: 6px; }
+.client .name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 auto; }
+/* v6.2.5 (item 2): the searched key flashes once when the server
+   page opens on it — a soft emerald glow that fades out. */
+.card.client.flash { animation: flashbg 2.4s ease-out 1; }
+@keyframes flashbg {
+  0% { box-shadow: 0 0 0 3px var(--emerald); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
 .status { font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 12px; }
 .status.active { background: rgba(0,255,129,.15); color: var(--emerald-ink); }
 .status.expired { background: rgba(239,68,68,.15); color: var(--red); }
@@ -531,6 +541,7 @@ h2.sec-exp { color: #0b1220; background: #f59e0b; }
   font-size: 11px; font-weight: 800;
   border-radius: 12px; padding: 2px 8px;
   vertical-align: middle; margin-left: 8px;
+  flex: none;
 }
 .client.is-new { border-color: var(--emerald); }
 /* slimmer usage bar on key cards */
