@@ -2,96 +2,130 @@
 {% set nav='settings' %}
 {% block title %}Settings — KHP Panel{% endblock %}
 {% block content %}
-<h2 class="sec sec-servers">Servers</h2>
-<div id="settings-list"><div class="spin">Loading…</div></div>
-
-<h2 class="sec" id="form-title">Add a server</h2>
-<div class="card">
-  <div id="form-error"></div>
-  <label>Display name *</label>
-  <input id="f-name" placeholder="e.g. PRE8S">
-  <label>Country</label>
-  <input id="f-country" placeholder="e.g. Singapore">
-  <label>Owner</label>
-  <select id="f-owner">
-    <option value="admin">admin (me)</option>
-  </select>
-  <label>Type *</label>
-  <select id="f-type">
-    <option value="xui">3X-UI</option>
-    <option value="marzban">Marzban</option>
-  </select>
-  <label>Panel base URL *</label>
-  <input id="f-base" placeholder="https://…:2053  or  http://th-xi.giize.com:8001">
-  <label>Panel path (3X-UI only)</label>
-  <input id="f-path" placeholder="/Oir7bFnl67vdhMuIgz/">
-  <label>Admin username</label>
-  <input id="f-user" value="kohein">
-  <label>Admin password *</label>
-  <input id="f-pw" type="password" placeholder="Panel admin password" autocomplete="new-password">
-  <label>Share host (for key links) *</label>
-  <input id="f-host" placeholder="sg-….premiumx.giize.com">
-  <label>Share port *</label>
-  <input id="f-port" type="number" value="1080">
-  <div class="row" style="margin-top:14px">
-    <label style="margin:0"><input type="checkbox" id="f-free" style="width:auto"> FREE server</label>
-    <label style="margin:0"><input type="checkbox" id="f-sales" style="width:auto"> Sales server</label>
+{# v6.2.10 (item 6): Settings opens on BUTTONS first — the page was
+   every form at once (messy). Tap a button to open its section;
+   the Back arrow on every section returns to this menu. #}
+<div id="settings-menu">
+  <h2 class="sec">Settings</h2>
+  <div class="set-menu">
+    <button type="button" class="set-menu-btn set-m-servers" onclick="openSettingsSection('servers')">SERVERS <span>›</span></button>
+    <button type="button" class="set-menu-btn set-m-add" onclick="openSettingsSection('add-server')">ADD A SERVER <span>›</span></button>
+    <button type="button" class="set-menu-btn set-m-users" onclick="openSettingsSection('users')">USERS <span>›</span></button>
+    <button type="button" class="set-menu-btn set-m-adduser" onclick="openSettingsSection('add-reseller')">ADD A RESELLER <span>›</span></button>
+    <button type="button" class="set-menu-btn set-m-backup" onclick="openSettingsSection('backup')">BACKUP AND CLEAN UP <span>›</span></button>
+    <button type="button" class="set-menu-btn set-m-import" onclick="openSettingsSection('import')">IMPORT SERVER IN BULK <span>›</span></button>
   </div>
-  <div style="height:16px"></div>
-  <button class="btn block" id="save-btn" onclick="addServer()">Save server</button>
-  <button class="btn ghost" id="cancel-edit" style="display:none;margin-top:8px" onclick="cancelEdit()">Cancel edit</button>
-  <p class="muted small" style="margin-top:10px">Passwords are stored encrypted on this panel only.
-  Use "Test connection" on a server to check the login works.</p>
+</div>
+
+<div id="set-sec-servers" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec sec-servers">Servers</h2>
+  <div id="settings-list"><div class="spin">Loading…</div></div>
+</div>
+
+<div id="set-sec-add-server" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec" id="form-title">Add a server</h2>
+  <div class="card">
+    <div id="form-error"></div>
+    <label>Display name *</label>
+    <input id="f-name" placeholder="e.g. PRE8S">
+    <label>Country</label>
+    <input id="f-country" placeholder="e.g. Singapore">
+    <label>Owner</label>
+    <select id="f-owner">
+      <option value="admin">admin (me)</option>
+    </select>
+    <label>Type *</label>
+    <select id="f-type">
+      <option value="xui">3X-UI</option>
+      <option value="marzban">Marzban</option>
+    </select>
+    <label>Panel base URL *</label>
+    <input id="f-base" placeholder="https://…:2053  or  http://th-xi.giize.com:8001">
+    <label>Panel path (3X-UI only)</label>
+    <input id="f-path" placeholder="/Oir7bFnl67vdhMuIgz/">
+    <label>Admin username</label>
+    <input id="f-user" value="kohein">
+    <label>Admin password *</label>
+    <input id="f-pw" type="password" placeholder="Panel admin password" autocomplete="new-password">
+    <label>Share host (for key links) *</label>
+    <input id="f-host" placeholder="sg-….premiumx.giize.com">
+    <label>Share port *</label>
+    <input id="f-port" type="number" value="1080">
+    <div class="row" style="margin-top:14px">
+      <label style="margin:0"><input type="checkbox" id="f-free" style="width:auto"> FREE server</label>
+      <label style="margin:0"><input type="checkbox" id="f-sales" style="width:auto"> Sales server</label>
+    </div>
+    <div style="height:16px"></div>
+    <button class="btn block" id="save-btn" onclick="addServer()">Save server</button>
+    <button class="btn ghost" id="cancel-edit" style="display:none;margin-top:8px" onclick="cancelEdit()">Cancel edit</button>
+    <p class="muted small" style="margin-top:10px">Passwords are stored encrypted on this panel only.
+    Use "Test connection" on a server to check the login works.</p>
+  </div>
 </div>
 
 {# v6: reseller accounts — Super Admin only. A reseller logs in with
    their own username + password and sees only their own servers. #}
-<h2 class="sec sec-find">Users</h2>
-<div id="users-list"><div class="spin">Loading…</div></div>
-<div class="card">
-  <h3 style="margin-bottom:4px">Add a reseller</h3>
-  <p class="muted small">The reseller's panel header will show their channel name (display name).</p>
-  <div id="user-form-error"></div>
-  <label>Username *</label>
-  <input id="u-name" placeholder="e.g. reseller1" autocomplete="off">
-  <label>Display name (channel name) *</label>
-  <input id="u-display" placeholder="e.g. STH - PREMIUM - KEY" autocomplete="off">
-  <label>Password *</label>
-  <input id="u-pw" type="password" placeholder="At least 6 characters" autocomplete="new-password">
-  <div style="height:16px"></div>
-  <button class="btn block" onclick="addUser()">Add reseller</button>
+<div id="set-sec-users" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec sec-find">Users</h2>
+  <div id="users-list"><div class="spin">Loading…</div></div>
+</div>
+
+<div id="set-sec-add-reseller" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <div class="card">
+    <h3 style="margin-bottom:4px">Add a reseller</h3>
+    <p class="muted small">The reseller's panel header will show their channel name (display name).</p>
+    <div id="user-form-error"></div>
+    <label>Username *</label>
+    <input id="u-name" placeholder="e.g. reseller1" autocomplete="off">
+    <label>Display name (channel name) *</label>
+    <input id="u-display" placeholder="e.g. STH - PREMIUM - KEY" autocomplete="off">
+    <label>Password *</label>
+    <input id="u-pw" type="password" placeholder="At least 6 characters" autocomplete="new-password">
+    <div style="height:16px"></div>
+    <button class="btn block" onclick="addUser()">Add reseller</button>
+  </div>
 </div>
 
 {# v6.2.0: nightly backup + auto cleanup — Super Admin only (whole page is admin-only). #}
-<h2 class="sec">Backup &amp; cleanup</h2>
-<div class="card">
-  <p class="muted small">Every night at 03:00 the panel backs up its database on this server, then deletes keys expired more than 30 days ago (only after a good backup). The backup holds everything needed to rebuild the panel: servers, users, presets and the encryption key for the panel passwords. A daily job also copies the latest backup to Google Drive ("KHP Panel Backups").</p>
-  <div id="backup-status"><div class="spin">Loading…</div></div>
-  <div class="row" style="margin-top:12px">
-    <button class="btn" onclick="runBackupNow(this)">Back up now</button>
-    <button class="btn ghost" onclick="previewCleanup(this)">Preview cleanup</button>
-    <button class="btn ghost" onclick="runCleanupNow(this)">Run cleanup now</button>
-  </div>
-  <div id="backup-result" style="margin-top:10px"></div>
-  <div id="cleanup-log" style="margin-top:10px"></div>
-  <div style="height:12px"></div>
-  <label>Backup token (for the nightly Drive upload — keep it private)</label>
-  <div class="row">
-    <input id="backup-token" readonly style="flex:1">
-    <button class="btn ghost" onclick="copyText(document.getElementById('backup-token').value, 'Token copied')">Copy</button>
-    <button class="btn ghost" onclick="regenBackupToken(this)">New token</button>
+<div id="set-sec-backup" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec">Backup &amp; cleanup</h2>
+  <div class="card">
+    <p class="muted small">Every night at 03:00 the panel backs up its database on this server, then deletes keys expired more than 30 days ago (only after a good backup). The backup holds everything needed to rebuild the panel: servers, users, presets and the encryption key for the panel passwords. A daily job also copies the latest backup to Google Drive ("KHP Panel Backups").</p>
+    <div id="backup-status"><div class="spin">Loading…</div></div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn" onclick="runBackupNow(this)">Back up now</button>
+      <button class="btn ghost" onclick="previewCleanup(this)">Preview cleanup</button>
+      <button class="btn ghost" onclick="runCleanupNow(this)">Run cleanup now</button>
+    </div>
+    <div id="backup-result" style="margin-top:10px"></div>
+    <div id="cleanup-log" style="margin-top:10px"></div>
+    <div style="height:12px"></div>
+    <label>Backup token (for the nightly Drive upload — keep it private)</label>
+    <div class="row">
+      <input id="backup-token" readonly style="flex:1">
+      <button class="btn ghost" onclick="copyText(document.getElementById('backup-token').value, 'Token copied')">Copy</button>
+      <button class="btn ghost" onclick="regenBackupToken(this)">New token</button>
+    </div>
   </div>
 </div>
 
 {# v6: bulk server import — paste a JSON array of servers. #}
-<h2 class="sec">Bulk import servers</h2>
-<div class="card">
-  <p class="muted small">Paste a JSON array of servers (same fields as one server above).
-  Duplicates (same panel URL + path) are skipped. Passwords are never shown back.</p>
-  <textarea id="import-json" rows="6" placeholder='[{"name":"EXAMPLE1","country":"TH","type":"xui","base_url":"https://…:2053","panel_path":"/…/","admin_user":"kohein","admin_pw":"…","share_host":"…","share_port":1080,"owner":"reseller1","is_free":0,"is_sales":0}]'></textarea>
-  <div style="height:12px"></div>
-  <button class="btn block" onclick="importServers()">Import servers</button>
-  <div id="import-result" style="margin-top:10px"></div>
+<div id="set-sec-import" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec">Bulk import servers</h2>
+  <div class="card">
+    <p class="muted small">Paste a JSON array of servers (same fields as one server above).
+    Duplicates (same panel URL + path) are skipped. Passwords are never shown back.</p>
+    <textarea id="import-json" rows="6" placeholder='[{"name":"EXAMPLE1","country":"TH","type":"xui","base_url":"https://…:2053","panel_path":"/…/","admin_user":"kohein","admin_pw":"…","share_host":"…","share_port":1080,"owner":"reseller1","is_free":0,"is_sales":0}]'></textarea>
+    <div style="height:12px"></div>
+    <button class="btn block" onclick="importServers()">Import servers</button>
+    <div id="import-result" style="margin-top:10px"></div>
+  </div>
 </div>
 {% endblock %}
 {% block scripts %}
