@@ -1105,3 +1105,62 @@ html[data-theme="light"] .sold-total .sold-name { color: #b45309; }
 .sales-pick-row.is-disabled { opacity: .45; cursor: default; }
 .sales-pick-name { font-weight: 700; font-size: 15px; }
 .sales-pick-row .muted { margin-left: auto; text-align: right; }
+
+/* ---- v6.2.10 ---- */
+/* ITEM 4 — header brand is a reload button (logo + channel name).
+   ITEM 8 — version beside the channel name, BRIGHT WHITE in dark
+   mode; dark ink on light mode (white would vanish on the light
+   header). The version shrinks with the name (fitHeaderTitle). */
+.hdr-brand { display: flex; align-items: center; gap: 10px; min-width: 0; cursor: pointer; }
+.hdr-ver { color: #fff; font-size: .85em; font-weight: 700; }
+html[data-theme="light"] .hdr-ver { color: #0b1220; }
+/* ITEM 5 — the bottom nav is now ONE floating circular Settings
+   button (admin only). The old pill rules (nav-servers / nav-search /
+   nav-settings) no longer match anything and stay as dead CSS. */
+nav.bottom a.nav-circle { flex: none; width: 64px; height: 64px;
+  margin: 6px auto; padding: 0; border-radius: 50%;
+  background: #22C55E; display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .45); }
+/* ITEM 2 — sold-history date navigator in the orange bar (‹ ›) and
+   the Last-30-days rows. The nav buttons are flex-none siblings of
+   the flexing h2; .off dims the dead end (30 days back / today). */
+.sold-nav { flex: none; background: none; border: 0; color: #431407;
+  font-size: 26px; font-weight: 800; line-height: 1; padding: 4px 6px;
+  cursor: pointer; }
+.sold-nav.off { opacity: .3; cursor: default; }
+.sold-row.tappable { cursor: pointer; }
+.sold-chev { color: var(--muted); flex: none; font-size: 18px; }
+.sold-day { cursor: pointer; }
+.sold-day.is-viewing { border-color: #F97316; }
+/* ITEM 6 — Settings buttons-first menu: six solid bars, one per
+   section; the sections hide until opened, Back returns to the menu. */
+.set-menu { display: flex; flex-direction: column; gap: 12px; }
+.set-menu-btn { display: flex; align-items: center; justify-content: space-between;
+  width: 100%; border: 0; border-radius: 14px; padding: 16px 20px;
+  font-size: 19px; font-weight: 800; letter-spacing: .5px;
+  cursor: pointer; text-align: left; }
+.set-menu-btn span { font-size: 22px; }
+.set-m-servers { background: #00E5FF; color: #082F49; }
+.set-m-add { background: #22C55E; color: #052E16; }
+.set-m-users { background: #C084FC; color: #431407; }
+.set-m-adduser { background: #F59E0B; color: #431407; }
+.set-m-backup { background: #3B82F6; color: #fff; }
+.set-m-import { background: #F97316; color: #431407; }
+.set-back { margin-bottom: 4px; }
+/* ITEM 6 — owner groups inside SERVERS, per-reseller rows inside
+   USERS. KHP (admin) starts open, the rest collapsed; a chevron
+   rotates when its group is open. */
+.set-owner-head, .set-user-head { display: flex; align-items: center; gap: 10px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px 14px; margin-bottom: 8px;
+  cursor: pointer; font-size: 17px; font-weight: 700; }
+.set-owner-name, .set-user-name { flex: none; }
+.set-owner-count { margin-left: auto; color: var(--cyan); font-size: 15px; }
+.set-user-disp { flex: 1 1 auto; min-width: 0; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.set-owner-chev { color: var(--muted); flex: none; font-size: 20px;
+  transition: transform .15s ease; }
+.is-open .set-owner-chev { transform: rotate(90deg); }
+.set-owner-servers .card, .set-user-body { margin-bottom: 8px; }
+.set-user-body { background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px 14px; margin-bottom: 8px; }
