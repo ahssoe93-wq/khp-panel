@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.9"
+APP_VERSION = "6.2.10"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -120,6 +120,43 @@ def ensure_schema():
             if cols and "source" not in cols:
                 db.execute("ALTER TABLE panel_keys ADD COLUMN source TEXT "
                            "NOT NULL DEFAULT 'add'")
+            # v6.2.10: one-time Nov 29 backfill (user order 2026-11-30
+            # 01:48 "အကုန်ထည့်") — the two JP keys sold on PRE7J on
+            # 2026-11-29 (KiKiKaung + HTOOAUNGLWIN) have no creation
+            # record on the server (3X-UI stores none), so the
+            # sold-history box would show Nov 29 as 3 keys instead
+            # of 5. Stamp them with Nov 29 midday Yangon (1795930200)
+            # in BOTH tables, so every date source agrees. Runs here
+            # (ensure_schema runs first on get_db) BEFORE any
+            # ensure_created_stamps call, and INSERT OR IGNORE +
+            # first_seen=0 guard mean it never overwrites a real
+            # stamp. PRE7J is looked up by name — never hardcode its
+            # panel id.
+            if not db.execute(
+                    "SELECT value FROM meta WHERE key="
+                    "'soldkey_backfill_nov29'").fetchone():
+                pre7j = db.execute(
+                    "SELECT id FROM servers WHERE name='PRE7J'"
+                    ).fetchone()
+                if pre7j:
+                    for _n in ("KiKiKaung__29_12_2026",
+                               "HTOOAUNGLWIN__29_12_2026"):
+                        db.execute(
+                            "INSERT OR IGNORE INTO panel_keys"
+                            "(server_id, name, created_at, source) "
+                            "VALUES(?, ?, 1795930200, 'add')",
+                            (pre7j[0], _n))
+                        db.execute(
+                            "INSERT OR IGNORE INTO key_first_seen"
+                            "(server_id, name, first_seen) "
+                            "VALUES(?, ?, 1795930200)",
+                            (pre7j[0], _n))
+                        db.execute(
+                            "UPDATE key_first_seen SET first_seen="
+                            "1795930200 WHERE server_id=? AND name=? "
+                            "AND first_seen=0", (pre7j[0], _n))
+                db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                           "VALUES('soldkey_backfill_nov29', '1')")
             db.commit()
         finally:
             db.close()
@@ -435,6 +472,38 @@ def ensure_first_seen(server_id, live_names):
                        "WHERE server_id=? AND name=?", (server_id, n))
     db.commit()
     return first_seen_map(server_id)
+
+
+def ensure_created_stamps(server_id, live_names):
+    """v6.2.10 (item 1): first-sight creation stamps for 3X-UI keys in
+    panel_keys, so the server page's Newest sort has a real time for
+    every live key — not just keys created through this panel. For
+    each live name with no panel_keys row, INSERT created_at=now
+    (INSERT OR IGNORE — a panel-created key's true time is never
+    overwritten). Rows for names no longer live are pruned, so a
+    direct-panel rename re-stamps as newest on the next load
+    ("re-issued" view) and a deleted + recreated name is fresh.
+    Marzban servers NEVER call this — their users carry a real
+    created_at, and a stamp here would override it (api_clients
+    prefers the panel value). Called only from api_clients, after a
+    successful fetch — the comparator lives only on the server page,
+    so the dashboard/search paths need no stamps."""
+    db = get_db()
+    now = int(time.time())
+    live = set(live_names)
+    existing = {r["name"] for r in db.execute(
+        "SELECT name FROM panel_keys WHERE server_id=?",
+        (server_id,)).fetchall()}
+    for n in live:
+        if n not in existing:
+            db.execute("INSERT OR IGNORE INTO panel_keys"
+                       "(server_id, name, created_at, source) "
+                       "VALUES(?, ?, ?, 'add')", (server_id, n, now))
+    for n in existing:
+        if n not in live:
+            db.execute("DELETE FROM panel_keys "
+                       "WHERE server_id=? AND name=?", (server_id, n))
+    db.commit()
 
 
 def sold_payload(buyers, today):
@@ -1214,6 +1283,12 @@ def api_clients(server_id):
             # section and the Outline/VLESS switch in the Add Key modal.
             vless_info = [{"network": v["network"], "port": v["port"]}
                           for v in client.detect_inbounds()["vless"]]
+            # v6.2.10 (item 1): stamp first-sight creation times for
+            # every live key on this 3X-UI server, so the Newest sort
+            # has a real time for keys created outside this panel too.
+            # Runs only after a successful fetch (the list is complete).
+            ensure_created_stamps(server_id,
+                                  [c["name"] for c in clients])
         else:
             clients = client.list_users()
             vless_info = []
@@ -1878,11 +1953,13 @@ def api_key_overview():
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
     # v6.2.9: TODAY'S SOLD KEY — panel sales only (swaps excluded);
     # the box shows the CALLER's own servers only (admin: his own).
+    # v6.2.10 (item 2): the same scan also feeds SOLD KEYS history —
+    # every sale in the last 30 days, bucketed by Yangon date.
     today = today_mm_date()
     me = current_user()["username"]
     sold_maps = {s["id"]: sold_created_map(s["id"]) for s in servers}
     swap_maps = {s["id"]: swap_names(s["id"]) for s in servers}
-    sold_buyers = []
+    sold_all = []
 
     def scan(full):
         # v6.1.3: one client per server — the client list plus, for
@@ -1993,16 +2070,24 @@ def api_key_overview():
                     exp = c.get("expiry") or 0
                     if not created or not exp:
                         continue
-                    if datetime.fromtimestamp(created, MM).date() != today:
+                    # v6.2.10 (item 2): keep every sale in the last
+                    # 30 days (Yangon dates), not just today's.
+                    cdate = datetime.fromtimestamp(created, MM).date()
+                    if cdate > today or (today - cdate).days > 29:
                         continue
                     months = months_for_duration(created, exp)
                     if not months:
                         continue
-                    sold_buyers.append({
+                    sold_all.append({
                         "name": strip_key_date(c["name"]),
                         "months": months,
                         "country": full["country"],
                         "server": full["name"],
+                        # v6.2.10 (item 3): tapping a buyer jumps to
+                        # their key — the box needs the server id and
+                        # the FULL (unstripped) key name.
+                        "server_id": full["id"],
+                        "key": c["name"],
                         "created_at": created})
     by_owner = {}
     for owner, b in buckets.items():
@@ -2032,6 +2117,21 @@ def api_key_overview():
             (pc for b in buckets.values() for pc in b["expired"]),
             key=lambda r: r["expiry"],
             reverse=True)[:OVERVIEW_LIST_CAP]}
+    # v6.2.10 (item 2): bucket the 30-day sales by Yangon date —
+    # newest day first, only days with sales; the 30-day total is the
+    # TRUE count across those days (each day's payload caps its buyer
+    # list at 200, its total stays true).
+    sold_by_date = {}
+    for b in sold_all:
+        sold_by_date.setdefault(
+            datetime.fromtimestamp(b["created_at"], MM).date(),
+            []).append(b)
+    history_days = []
+    total30 = 0
+    for d in sorted(sold_by_date, reverse=True):
+        day_payload = sold_payload(sold_by_date[d], d)
+        history_days.append(day_payload)
+        total30 += day_payload["total"]
     payload = {"ok": True,
                "stats": {"total": total, "active": active,
                          "expiring_3d": n_expiring, "low_gb": n_low,
@@ -2044,7 +2144,10 @@ def api_key_overview():
                # only, newest sale first; summary counts by duration
                # (only durations actually sold today); total is the
                # TRUE count even when the buyers list is capped.
-               "sold": sold_payload(sold_buyers, today)}
+               "sold": sold_payload(sold_by_date.get(today, []), today),
+               # v6.2.10 (item 2): SOLD KEYS history — last 30 days.
+               "sold_history": {"days": history_days,
+                                "total30": total30}}
     OVERVIEW_CACHE[owner_key()] = [now, payload]
     return jsonify(payload)
 
