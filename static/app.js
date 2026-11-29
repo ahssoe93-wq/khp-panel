@@ -60,23 +60,47 @@ applyTheme(currentTheme());
 /* v6.1.19: header title fit — the channel name must stay on ONE line
    (the v6.1.18 side-by-side pills squeezed "Dolly VPN KEY" to 2
    lines). The h1 is nowrap + overflow hidden (see style.css); this
-   steps its size down from 21px until it fits its box (floor 17px).
+   steps its size down from 21px until it fits its box (floor 15px —
+   v6.2.12 lowered it from 17px so "STH - PREMIUM - KEY" fits whole
+   now that the version no longer sits beside it).
    Pure measurement, no timers; re-run on resize (rotation). */
 function fitHeaderTitle() {
-  // v6.2.11: shrink the NAME span only — the version span is
-  // flex:none, so it can never be cut to "v6..." on long names.
-  var n = document.querySelector('header h1 .hdr-name');
-  if (!n) return;
   var h = document.querySelector('header h1');
+  if (!h) return;
   var size = 21;
   h.style.fontSize = size + 'px';
-  while (size > 17 && n.scrollWidth > n.clientWidth) {
+  while (size > 15 && h.scrollWidth > h.clientWidth) {
     size -= 1;
     h.style.fontSize = size + 'px';
   }
 }
 fitHeaderTitle();
-window.addEventListener('resize', debounce(fitHeaderTitle, 150));
+
+/* v6.2.12: key names shrink to fit — a key name starts at 15px and
+   steps down to a 10px floor until the whole name fits its row on
+   ONE line, never "…". The longest real names (32 chars) fit at
+   11px; most stay 13–15px. Runs after every render that produces
+   .name-text rows (server page, dashboard sections, search cards)
+   and on resize. Hidden rows (clientWidth 0, e.g. collapsed
+   sections) are skipped — they are re-fit when their section
+   renders on expand. */
+function fitKeyNames() {
+  var els = document.querySelectorAll('.name-text');
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    if (!el.clientWidth) continue;
+    var size = 15;
+    el.style.fontSize = size + 'px';
+    while (size > 10 && el.scrollWidth > el.clientWidth) {
+      size -= 1;
+      el.style.fontSize = size + 'px';
+    }
+  }
+}
+window.addEventListener('resize', debounce(function () {
+  fitHeaderTitle();
+  fitKeyNames();
+}, 150));
 
 /* ---------------- dashboard ---------------- */
 let SERVERS = [], HEALTH = {};
@@ -589,6 +613,7 @@ function renderServers() {
   // v4: only touch the DOM when the HTML actually changed — replacing
   // identical markup every 60s is what made the list visibly flicker.
   if (lastServersHtml !== html) { el.innerHTML = html; lastServersHtml = html; }
+  fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
 }
 /* v6.1.1: admin owner grouping — nested drill-down.
    MY SERVERS (his 12) expanded by default; OTHERS' (the 42 reseller
@@ -614,6 +639,7 @@ function renderServersByOwner(el, list, f) {
   // same three lists aggregated across ALL visible servers.
   html += totalSectionsHtml();
   if (lastServersHtml !== html) { el.innerHTML = html; lastServersHtml = html; }
+  fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
 }
 /* Country groups inside one owner/channel: SG / JP / TH first, then
    the rest. keyPrefix is 'owner:admin', 'owner:sth28' (channel) or ''
@@ -1512,6 +1538,7 @@ function renderSearchResults() {
       // VLESS purple (pill-proto-outline / pill-proto-vless).
       '<button class="pill-proto ' + (proto === 'vless' ? 'pill-proto-vless' : 'pill-proto-outline') + '" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>';
     }).join('');
+  fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
 }
 async function globalSearch() {
   const q = document.getElementById('q').value.trim();
@@ -1996,11 +2023,11 @@ function filteredClients() {
   }
   return list;
 }
-function isNewKey(c) {
-  // v4: NEW badge for keys created through this panel in the last 24h.
-  const ca = c.created_at || 0;
-  return ca > 0 && (Date.now() / 1000 - ca) < 24 * 3600;
-}
+/* v6.2.12: the NEW badge is GONE (user order 2026-11-30 — it took
+   space, confused everyone, and showed on keys that were not
+   today's, because the v6.2.10 first-sight stamps made old keys look
+   new for 24h). isNewKey + the badge are removed, not just hidden.
+   If a badge ever comes back, it goes ONLY on today's sold keys. */
 /* v6.2.8: frame rule — RED only when the key is EXPIRED (date passed
    or GB used up, the panel's own expired set); GOLD when it expires
    within 3 days. The old isExpiringToday (24h) painted still-valid
@@ -2026,7 +2053,6 @@ function renderClients() {
     el.innerHTML = list.slice(0, SHOWN).map(c => {
       const n = esc(c.name).replace(/'/g, "\\'");
       const toggleLabel = c.enable ? 'Disable' : 'Enable';
-      const isNew = isNewKey(c);
       // v6.1.5: one row per customer — the row's protocol is
       // 'both' (Outline + VLESS), 'outline' or 'vless'; the checkbox
       // and every action carry it, so bulk delete/renew and the
@@ -2052,10 +2078,10 @@ function renderClients() {
           ? '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'ws\', this)">Vless-WS</button>' +
             '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>'
           : '');
-      return '<div class="card client' + frameClass(c) + (isNew ? ' is-new' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">' +
+      return '<div class="card client' + frameClass(c) + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">' +
       '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
       '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
-      (isNew ? '<span class="badge-new">NEW</span>' : '') + '</div></div>' +
+      '</div></div>' +
       '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
       onlinePillHtml(c) + '</div></div>' +
       '<div class="muted small" style="margin-top:4px">' + esc(c.used_h) + ' / ' + esc(c.limit_h) + ' • exp ' + esc(c.expiry_h) + '</div>' +
@@ -2084,6 +2110,7 @@ function renderClients() {
   document.getElementById('load-more').style.display =
     (SHOWN < list.length) ? '' : 'none';
   updateSelBar();
+  fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
 }
 function loadMoreClients() { SHOWN += PAGE_SIZE; renderClients(); }
 function filterClients() { SHOWN = PAGE_SIZE; renderClients(); }
