@@ -223,6 +223,8 @@ async function loadDashboard(force) {
       h.health.forEach(x => HEALTH[x.id] = x);
       CHECKED_AT = h.checked_at || 0;
       renderDownBanner(h.health);
+      renderDownStrip();
+      renderDownView();
       const online = h.health.filter(x => x.online).length;
       const statEl = document.getElementById('stat-servers');
       statEl.textContent = online + ' / ' + h.health.length;
@@ -255,6 +257,8 @@ async function refreshDashboardQuiet() {
       h.health.forEach(x => HEALTH[x.id] = x);
       CHECKED_AT = h.checked_at || 0;
       renderDownBanner(h.health);
+      renderDownStrip();
+      renderDownView();
       const online = h.health.filter(x => x.online).length;
       const statEl = document.getElementById('stat-servers');
       statEl.textContent = online + ' / ' + h.health.length;
@@ -329,6 +333,68 @@ async function retryServer(id, btn) {
   }
   btn.disabled = false; btn.textContent = 'Retry';
   loadDashboard(true);
+}
+/* v6.2.1: Down Servers — the red box beside the online strip opens a
+   down-only view; each row navigates to that server's page, exactly
+   like tapping an up server row. The count comes from the same
+   /api/health payload as the down banner (already scoped to visible
+   servers, so resellers see only their own). The banner itself is
+   untouched. */
+function downServers() {
+  return SERVERS.filter(s => HEALTH[s.id] && !HEALTH[s.id].online);
+}
+function renderDownStrip() {
+  const el = document.getElementById('stat-down');
+  if (!el) return;
+  const n = downServers().length;
+  el.textContent = n;
+  const badge = document.getElementById('down-view-count');
+  if (badge) badge.textContent = n;
+}
+function downRowHtml(s) {
+  const h = HEALTH[s.id] || {};
+  const seen = h.last_seen ? 'last seen ' + fmtTime(h.last_seen) : 'never seen';
+  const type = s.type === 'xui' ? '3X-UI' : 'Marzban';
+  // Owner shown in the admin view only — a reseller's down list holds
+  // their own servers, so the owner there is always themselves.
+  const owner = IS_ADMIN ? ' • ' + esc(s.owner_display || s.owner || '') : '';
+  return '<div class="server down down-row" onclick="location.href=\'/server/' + s.id + '\'">' +
+    '<div class="flag">' + flagFor(s.country) + '</div>' +
+    '<div class="grow"><b style="font-size:15px">' + esc(s.name) + '</b>' +
+    '<div class="muted small">' + type + ' • ' + esc(countryName(s.country)) + owner + '</div>' +
+    '<div class="muted small down-seen">' + seen + '</div></div>' +
+    '<span class="chev chev-l3">›</span></div>';
+}
+function renderDownView() {
+  const list = document.getElementById('down-list');
+  if (!list) return;
+  if (!Object.keys(HEALTH).length) {
+    list.innerHTML = '<div class="muted" style="padding:14px 4px">Checking servers…</div>';
+    return;
+  }
+  const down = downServers();
+  if (!down.length) {
+    list.innerHTML = '<div class="muted" style="padding:14px 4px">No servers down — all ' + SERVERS.length + ' servers online.</div>';
+    return;
+  }
+  list.innerHTML = down.map(downRowHtml).join('');
+}
+function openDownView() {
+  const main = document.getElementById('dash-view');
+  const view = document.getElementById('down-view');
+  if (!main || !view) return;
+  renderDownStrip();
+  renderDownView();
+  main.hidden = true;
+  view.hidden = false;
+  window.scrollTo(0, 0);
+}
+function closeDownView() {
+  const main = document.getElementById('dash-view');
+  const view = document.getElementById('down-view');
+  if (!main || !view) return;
+  view.hidden = true;
+  main.hidden = false;
 }
 /* v6.1: one server row, shared by the country grouping (resellers)
    and the owner grouping (admin). */
