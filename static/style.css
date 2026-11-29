@@ -40,9 +40,7 @@ html[data-theme="light"] {
    colours that go unreadable on white cards, so they get darker
    values in light mode only. */
 html[data-theme="light"] .client .name { color: #b45309; }
-html[data-theme="light"] .status.over-limit { color: #b45309; }
 html[data-theme="light"] .server .srv-online .n { color: #16a34a; }
-html[data-theme="light"] .pill-online { color: #15803d; }
 html[data-theme="light"] .alert-banner .sub { color: #991b1b; }
 html[data-theme="light"] .alert-banner .retry { color: #b91c1c; }
 html[data-theme="light"] .error { color: #991b1b; }
@@ -125,9 +123,12 @@ html[data-theme="light"] .theme-toggle .theme-moon { display: none; }
    (Dark on top, Logout below). Header padding/gap tightened so the
    longest name ("STH - PREMIUM - KEY", 201px at 19px) fits at 360px:
    360 - 12 - 44 - 10 - 76 - 12 = 206px available. */
-.hdr-actions { display: flex; flex-direction: column; gap: 6px; width: 76px; flex: none; }
+/* v6.2.8 (item 3): Logout is CENTRED in its column, lining up with
+   the Dark pill above it. The chip is an <a> with no text-align, so
+   "Logout" sat left while the Dark pill's content is centred. */
+.hdr-actions { display: flex; flex-direction: column; gap: 6px; width: 76px; flex: none; align-items: center; }
 .hdr-actions .theme-toggle,
-.hdr-actions .chip { width: 100%; justify-content: center; font-size: 12px; line-height: 1.2; padding: 6px 8px; }
+.hdr-actions .chip { width: 100%; justify-content: center; text-align: center; font-size: 12px; line-height: 1.2; padding: 6px 8px; }
 /* Dark pill keeps its green frame (sample); in light mode the frame
    is gold to match the sun icon. */
 .hdr-actions .theme-toggle { border-color: var(--emerald); }
@@ -281,9 +282,13 @@ main { max-width: 720px; margin: 0 auto; padding: 16px 16px 110px; }
 /* v6.2.7: "Active" is SOLID cyan neon #00E5FF with dark text, everywhere
    it appears (user order 2026-11-29 — the old translucent green is gone). */
 .status.active { background: #00E5FF; color: #0b1220; }
-.status.expired { background: rgba(239,68,68,.15); color: var(--red); }
-.status.disabled { background: rgba(148,163,184,.15); color: var(--muted); }
-.status.over-limit { background: rgba(251,191,36,.15); color: var(--amber); }
+/* v6.2.8: EVERY status pill is a DIFFERENT solid colour (user order
+   2026-11-29 — the old translucent tints are gone, like Active's solid
+   cyan in v6.2.7). Disabled is a darker slate than Offline's grey so
+   the two never read as the same pill. */
+.status.expired { background: #EF4444; color: #fff; }
+.status.disabled { background: #475569; color: #fff; }
+.status.over-limit { background: #F59E0B; color: #0b1220; }
 
 /* buttons */
 .btn {
@@ -492,7 +497,6 @@ nav.bottom a.on { color: var(--emerald); font-weight: 700; }
 @media (max-width: 560px) { .actions .btn { font-size: 12px; } }
 .btn.sm { padding: 7px 14px; font-size: 14px; border-radius: 18px; }
 .btn.sm.red { color: var(--red); border-color: rgba(239,68,68,.5); }
-.client.expiring-today { border-color: var(--red); }
 .client .name-row { display: flex; align-items: center; gap: 8px; }
 
 /* ---- v4 ---- */
@@ -586,7 +590,13 @@ nav.bottom a.on.nav-settings { background: #f59e0b; color: var(--bg); }
   margin-bottom: 14px;
   box-shadow: 0 0 10px rgba(0, 255, 129, 0.18);
 }
-.card.client.expiring-today { border-color: var(--red); }
+/* v6.2.8: frame rule — RED only when the key is EXPIRED; GOLD when it
+   expires within 3 days (the "Expiring in 3 days" gold #F59E0B). The
+   old 24h-red rule (expiring-today) painted still-valid keys red —
+   e.g. Nov29-TEST-KEY, exp 30 Nov 2026, showed a red frame while it
+   was still valid. frameClass() in app.js assigns these classes. */
+.card.client.frame-expired { border-color: #EF4444; }
+.card.client.frame-expiring { border-color: #F59E0B; }
 
 /* ---- v6 ---- */
 /* login page (approved sample): hero shield + neon card + glowing button */
@@ -731,22 +741,24 @@ h2.sec-expired { color: #fff; background: var(--red); }
   font-size: 11px; line-height: 1.2; padding: 1px 8px;
 }
 /* protocol pill on search cards — a copy button shaped like the other
-   pills (dark fill, grey frame); same copyLink behaviour as the old
-   "Outline" button it replaces. */
+   pills; same copyLink behaviour as the old "Outline" button it
+   replaces. v6.2.8: solid colours, one per protocol — Outline blue,
+   VLESS purple (the dark fill + grey frame are gone). */
 .pill-proto {
   font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 12px;
-  background: #1e293b; color: #e2e8f0; border: 1px solid #475569;
-  white-space: nowrap; cursor: pointer; font-family: inherit;
+  border: none; white-space: nowrap; cursor: pointer; font-family: inherit;
 }
+.pill-proto-outline { background: #3B82F6; color: #fff; }
+.pill-proto-vless { background: #A855F7; color: #fff; }
+/* v6.2.8: Online / Offline are solid boxes too — Online solid green
+   with a dark-green dot, Offline solid grey with a white dot. */
 .pill-online {
   font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 12px;
-  background: rgba(34, 197, 94, .15); color: #4ade80;
-  border: 1px solid rgba(34, 197, 94, .55); white-space: nowrap;
+  background: #22C55E; color: #052e16; border: none; white-space: nowrap;
 }
 .pill-offline {
   font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 12px;
-  background: rgba(249, 115, 22, .15); color: #fb923c;
-  border: 1px solid rgba(249, 115, 22, .6); white-space: nowrap;
+  background: #64748B; color: #fff; border: none; white-space: nowrap;
 }
 /* bottom nav (v6.1): all three tabs solid-filled pills; Settings is
    PURPLE so it never reads as the orange LOW GB bar. The active tab
