@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.6"
+APP_VERSION = "6.2.7"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1007,7 +1007,7 @@ def api_health():
     force = request.args.get("force") == "1"
     servers = [get_server(s["id"]) for s in list_servers()]
     out = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         for full, h in zip(servers, pool.map(
                 lambda s: server_health(s, force=force), servers)):
             out.append({"id": full["id"], "name": full["name"], **h})
@@ -1548,8 +1548,15 @@ def api_search():
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
 
     def scan(full):
+        # v6.2.7: ONE client per server for the list AND the onlines
+        # read — the old code built a second fresh client just for
+        # online_emails(), paying a whole second login per server.
         try:
-            clients = server_all_clients(full)
+            client = make_client(full)
+            if full["type"] == "xui":
+                clients = client.list_merged_clients()
+            else:
+                clients = client.list_users()
         except Exception:  # noqa: BLE001 - one down server must not break search
             return []
         created = created_maps[full["id"]]
@@ -1559,7 +1566,7 @@ def api_search():
         online = None
         if full["type"] == "xui":
             try:
-                online = set(make_client(full).online_emails())
+                online = set(client.online_emails())
             except Exception:  # noqa: BLE001
                 online = None
         out = []
@@ -1585,7 +1592,7 @@ def api_search():
         return out
 
     results = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         for part in pool.map(scan, servers):
             results.extend(part)
     results.sort(key=lambda r: r["name"].lower())
@@ -1627,7 +1634,7 @@ def api_expiring():
         return out
 
     results = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         for part in pool.map(scan, servers):
             results.extend(part)
     results.sort(key=lambda r: r["expiry"])
@@ -1721,7 +1728,7 @@ def api_key_overview():
     n_expiring = n_low = n_expired = 0
     per_server_online = {}
     buckets = {}
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         for full, (clients, online, ok) in zip(
                 servers, pool.map(scan, servers)):
             created = created_maps[full["id"]]
@@ -2992,7 +2999,7 @@ def run_cleanup(dry_run=False):
             except Exception:  # noqa: BLE001
                 return full, None
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:
             scans = list(pool.map(scan, servers))
         checked = deleted = failed = 0
         log_rows = []
