@@ -1059,6 +1059,43 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
   font-size: 11px; font-weight: 800;
   border-radius: 12px; padding: 2px 8px;
   vertical-align: middle; margin-left: 6px; white-space: nowrap; }
+/* v6.2.9: TODAY'S SOLD KEY — the orange box that replaced FIND A
+   SERVER. Same bar shape as TODAY'S SALES (one line, 19px label,
+   count badge at the far right edge); the expanded list is a card
+   with an orange frame (not a solid fill — the rows need to read
+   as a list, like the sample). The bar is the SAME fixed orange in
+   both themes; the list rows use theme surfaces so they read in
+   light mode too. */
+h2.sec-sold { color: #431407; background: #F97316;
+  display: flex; align-items: center; gap: 8px; }
+.badge-sold { background: #431407; color: #fff;
+  font-size: 13px; font-weight: 800;
+  border-radius: 12px; padding: 2px 9px; margin-left: auto; }
+.sold-head.sold-open h2.sec-sold { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.sold-list { background: var(--surface); border: 2px solid #F97316;
+  border-top: 0; border-radius: 0 0 10px 10px;
+  margin: -10px 0 10px; padding: 10px 12px 12px; }
+.sold-label { color: var(--muted); font-size: 14px; font-weight: 700;
+  padding: 2px 2px 6px; }
+.sold-row { display: flex; align-items: center; gap: 8px;
+  background: var(--surface2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 8px 12px; margin-bottom: 6px;
+  font-size: 15px; font-weight: 700; }
+.sold-num { color: var(--muted); flex: none; }
+.sold-name { flex: 1 1 auto; min-width: 0; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.sold-dur { color: var(--gold); flex: none; }
+.sold-country { color: var(--cyan); flex: none; }
+.sold-count { margin-left: auto; flex: none; }
+.sold-divider { height: 2px; background: #F97316; margin: 10px 2px; border-radius: 1px; }
+.sold-more { color: var(--muted); font-size: 14px; padding: 2px 2px 4px; }
+.sold-empty { color: var(--muted); font-size: 14px; padding: 6px 2px; }
+.sold-total { background: rgba(245, 158, 11, 0.14); border-color: #F97316; }
+.sold-total .sold-name { color: var(--gold); }
+/* light theme: the neon cyan/gold need darker inks on white. */
+html[data-theme="light"] .sold-dur { color: #b45309; }
+html[data-theme="light"] .sold-country { color: #0284c7; }
+html[data-theme="light"] .sold-total .sold-name { color: #b45309; }
 /* + / − picker rows inside the shared action modal. */
 .sales-pick-country { display: flex; align-items: center; gap: 8px;
   margin: 14px 0 4px; font-size: 16px; }
