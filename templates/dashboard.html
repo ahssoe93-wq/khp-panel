@@ -8,10 +8,17 @@
   <div class="stat stat-yellow"><b class="stat-yellow" id="stat-expiring3">–</b><span>Expiring in 3 days</span></div>
   <div class="stat stat-red"><b class="stat-red" id="stat-expired">–</b><span>Expired keys</span></div>
 </div>
-{# v6.1.3: total users online RIGHT NOW (admin: all 54 servers;
-   reseller: own servers only — the overview payload is already
-   scoped). Full-width strip under the 4 cards, same card style. #}
-<div class="online-strip"><span class="dot on"></span><b id="stat-online">–</b><span>users online now</span></div>
+{# v6.2.1: the online strip is TWO half-width boxes — users online
+   now (left, unchanged look) + Down Servers (right, red frame,
+   tappable — opens the down-only view). Both stack number over label
+   so they fit a 360px phone. The down count comes from the same
+   /api/health payload as the down banner (already scoped to visible
+   servers, so resellers see only their own down servers). #}
+<div id="dash-view">
+<div class="online-row" id="online-row">
+  <div class="online-strip"><span class="os-top"><span class="dot on"></span><b id="stat-online">–</b></span><span class="os-label">users online now</span></div>
+  <button type="button" class="down-strip" id="down-strip" onclick="openDownView()" aria-label="Show down servers"><span class="os-top"><span class="dot off"></span><b id="stat-down">–</b><span class="os-chev">›</span></span><span class="os-label">Down Servers</span></button>
+</div>
 <div id="down-banner"></div>
 <div class="muted small" id="last-checked" style="margin-bottom:4px"></div>
 
@@ -38,6 +45,20 @@
   </div>
 </div>
 <div id="server-list"><div class="spin">Loading servers…</div></div>
+</div>
+{# v6.2.1: down-only view — opened by tapping the red Down Servers
+   box; hidden otherwise. Rows are rendered by app.js
+   renderDownView() from the /api/health payload; tapping a row opens
+   that server's page (same as an up server row). #}
+<div id="down-view" hidden>
+  <div class="down-view-head">
+    <button type="button" class="down-back" onclick="closeDownView()" aria-label="Back to dashboard">‹</button>
+    <h2>Down Servers</h2>
+    <span class="down-count-badge" id="down-view-count">0</span>
+  </div>
+  <div class="muted small" style="margin-bottom:10px">Tap a server to open its page</div>
+  <div id="down-list"></div>
+</div>
 
 {# v6.1.1: the three per-owner key sections (EXPIRING IN 3 DAYS /
    LOW GB / EXPIRED KEYS) no longer live at the dashboard bottom.
