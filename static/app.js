@@ -321,8 +321,10 @@ function applyOverview(j) {
   OV_TOTAL = j.total || null;
   // v6.2.9: TODAY'S SOLD KEY rides this payload (caller's own
   // servers only — the server scopes it, the client just renders).
+  // v6.2.10 (item 2): the 30-day history rides along too.
   SOLD = j.sold || null;
   SOLD_LOADED = !!j.sold;
+  SOLD_HIST = j.sold_history || null;
   // v6.1.4: per-server online counts (same scan as the strip).
   OV_PER_SERVER_ONLINE = j.per_server_online || null;
   EXP_COUNTS = {};
@@ -895,6 +897,8 @@ function totalSalesBoxHtml() {
    Collapse state is per device + user, like the sales box. */
 let SOLD = null;
 let SOLD_LOADED = false;
+let SOLD_HIST = null; // v6.2.10 (item 2): {days: [...], total30}
+let SOLD_DATE = null; // v6.2.10 (item 2): ISO date being viewed; null = today
 function soldKeyCollapsed() {
   try {
     return localStorage.getItem('khp_soldkey_' + BODY_USER + '_collapsed') !== '0';
@@ -907,35 +911,104 @@ function toggleSoldKeyBox() {
   } catch (e) {}
   renderSoldKeyBox();
 }
+function fmtSoldDate(iso) {
+  // "2026-11-29" -> "Nov 29" (English short month, as the panel
+  // shows dates everywhere else).
+  const m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const p = (iso || '').split('-');
+  if (p.length !== 3) return iso || '';
+  return m[parseInt(p[1], 10) - 1] + ' ' + parseInt(p[2], 10);
+}
+function soldShiftDay(iso, delta) {
+  // One calendar day from an ISO date, via noon UTC so no timezone
+  // can push it to the wrong day.
+  const d = new Date(iso + 'T12:00:00Z');
+  d.setUTCDate(d.getUTCDate() + delta);
+  return d.toISOString().slice(0, 10);
+}
+function soldDayPayload(iso) {
+  // The day being viewed: today comes from SOLD, any other day from
+  // the history. A day with no sales is null (empty state).
+  if (!iso || (SOLD && iso === SOLD.date)) return SOLD;
+  const days = (SOLD_HIST && SOLD_HIST.days) || [];
+  return days.find(x => x.date === iso) || null;
+}
+function viewSoldDate(iso, ev) {
+  // v6.2.10 (item 2): jump the sold box to one day — clamped to the
+  // last 30 days and never past today. The click is stopped so the
+  // day change never also collapses the box.
+  if (ev) ev.stopPropagation();
+  const todayIso = SOLD ? SOLD.date : '';
+  if (!iso || !todayIso) return;
+  const earliest = soldShiftDay(todayIso, -29);
+  if (iso < earliest) iso = earliest;
+  if (iso > todayIso) iso = todayIso;
+  SOLD_DATE = iso;
+  renderSoldKeyBox();
+}
+function goSoldKey(serverId, key, ev) {
+  // v6.2.10 (item 3): a buyer name tap jumps straight to that key —
+  // the server page's ?key= pin + flash (v6.2.5) does the rest.
+  if (ev) ev.stopPropagation();
+  location.href = '/server/' + serverId + '?key=' + encodeURIComponent(key);
+}
 function soldBuyerRowHtml(b, i) {
-  return '<div class="sold-row"><span class="sold-num">' + (i + 1) + '.</span>' +
+  // v6.2.10 (item 3): the name is a live link to the key when the
+  // payload carries its server + full name; old payloads (no ids)
+  // render exactly as before.
+  let cls = 'sold-row', extra = '', chev = '';
+  if (b.server_id && b.key) {
+    cls += ' tappable';
+    extra = ' onclick="goSoldKey(' + b.server_id + ', \'' +
+      esc(b.key).replace(/'/g, "\\'") + '\', event)"';
+    chev = '<span class="sold-chev">›</span>';
+  }
+  return '<div class="' + cls + '"' + extra + '><span class="sold-num">' + (i + 1) + '.</span>' +
     '<span class="sold-name">' + esc(b.name) + '</span>' +
     '<span class="sold-dur">' + b.months + 'M</span>' +
-    '<span class="sold-country">' + esc((b.country || '').toUpperCase()) + '</span></div>';
+    '<span class="sold-country">' + esc((b.country || '').toUpperCase()) + '</span>' + chev + '</div>';
 }
 function renderSoldKeyBox() {
   const el = document.getElementById('sold-key-box');
   if (!el) return;
-  const total = SOLD ? (SOLD.total || 0) : 0;
+  const todayIso = SOLD ? SOLD.date : '';
+  const viewIso = SOLD_DATE || todayIso;
+  const day = soldDayPayload(viewIso);
+  const total = day ? (day.total || 0) : 0;
   const badge = SOLD_LOADED ? '<span class="badge-sold">' + total + '</span>' : '';
   const open = !soldKeyCollapsed();
+  const isToday = !viewIso || viewIso === todayIso;
+  // v6.2.10 (item 2): date navigator in the bar — ‹ › move one day,
+  // up to 30 days back, never past today. The arrows stop the click
+  // so they change the day instead of collapsing the box.
+  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
+  const canPrev = !!viewIso && viewIso > earliest;
+  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEYS · ' + fmtSoldDate(viewIso);
   let html = '<div class="sec-head sold-head' + (open ? ' sold-open' : '') +
     '" onclick="toggleSoldKeyBox()">' +
-    '<h2 class="sec sec-sold"><span class="sales-title">TODAY\'S SOLD KEY</span></h2>' +
+    '<button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
+    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">‹</button>' +
+    '<h2 class="sec sec-sold"><span class="sales-title">' + title + '</span></h2>' +
+    '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
+    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">›</button>' +
     badge + '</div>';
   if (open) {
-    const buyers = SOLD ? (SOLD.buyers || []) : [];
-    const summary = SOLD ? (SOLD.summary || []) : [];
+    const buyers = day ? (day.buyers || []) : [];
+    const summary = day ? (day.summary || []) : [];
     let inner = '';
     if (!SOLD_LOADED) {
       inner = '<div class="sold-empty">Loading today\'s sales…</div>';
     } else if (!buyers.length) {
-      inner = '<div class="sold-empty">Nothing sold yet today.</div>';
+      inner = '<div class="sold-empty">' + (isToday ? 'Nothing sold yet today.'
+        : 'Nothing sold on ' + fmtSoldDate(viewIso) + '.') + '</div>';
     } else {
-      inner = '<div class="sold-label">Today\'s buyers</div>' +
+      inner = '<div class="sold-label">' + (isToday ? "Today's buyers"
+          : fmtSoldDate(viewIso) + ' buyers') + '</div>' +
         buyers.map(soldBuyerRowHtml).join('') +
         (total > buyers.length
-          ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers today</div>'
+          ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers ' +
+            (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
           : '') +
         '<div class="sold-divider"></div>' +
         '<div class="sold-label">Summary</div>' +
@@ -944,6 +1017,23 @@ function renderSoldKeyBox() {
           ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('') +
         '<div class="sold-row sold-total"><span class="sold-name">Total Keys</span>' +
         '<span class="sold-count">' + total + ' key' + (total === 1 ? '' : 's') +
+        '</span></div>';
+    }
+    // v6.2.10 (item 2): Last 30 days — one row per day with sales
+    // (tap to jump to that day) plus the gold 30-day total.
+    const days = (SOLD_HIST && SOLD_HIST.days) || [];
+    const total30 = (SOLD_HIST && SOLD_HIST.total30) || 0;
+    if (SOLD_LOADED && days.length) {
+      inner += '<div class="sold-divider"></div>' +
+        '<div class="sold-label">Last 30 days</div>' +
+        days.map(dy => '<div class="sold-row sold-day' +
+          (dy.date === viewIso ? ' is-viewing' : '') +
+          '" onclick="viewSoldDate(\'' + dy.date + '\', event)">' +
+          '<span class="sold-name">' + fmtSoldDate(dy.date) + '</span>' +
+          '<span class="sold-count">' + dy.total +
+          ' key' + (dy.total === 1 ? '' : 's') + '</span></div>').join('') +
+        '<div class="sold-row sold-total"><span class="sold-name">30 days total</span>' +
+        '<span class="sold-count">' + total30 + ' key' + (total30 === 1 ? '' : 's') +
         '</span></div>';
     }
     html += '<div class="sold-list">' + inner + '</div>';
@@ -1874,11 +1964,16 @@ function filteredClients() {
     // first — so they run newest-first by their position in the list.
     // The old expiry-ascending fallback scattered them: a key made at
     // 8:03 with a late expiry sorted BELOW a key made at 8:01.
+    // v6.2.10 (item 1): the server stamps first-sight times into
+    // panel_keys (api_clients), so almost every key now HAS a time —
+    // but a whole migration batch shares one second. Equal timestamps
+    // fall back to reversed raw position, so the batch still reads
+    // newest-first instead of landing in arbitrary order.
     const pos = new Map();
     ALL_CLIENTS.forEach((c, i) => pos.set(c, i));
     list.sort((a, b) => {
       const ca = a.created_at || 0, cb = b.created_at || 0;
-      if (ca > 0 && cb > 0) return cb - ca;
+      if (ca > 0 && cb > 0) return (cb - ca) || (pos.get(b) - pos.get(a));
       if (ca > 0) return -1;
       if (cb > 0) return 1;
       return (pos.get(b) || 0) - (pos.get(a) || 0);
@@ -2665,13 +2760,71 @@ window.addEventListener('popstate', () => {
   }
 });
 
+/* v6.2.10 (item 6): Settings opens on BUTTONS first — six menu
+   buttons, one section at a time; the Back arrow on every section
+   returns to the menu. */
+const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import'];
+function showSettingsMenu() {
+  SET_SECTIONS.forEach(n => {
+    const s = document.getElementById('set-sec-' + n);
+    if (s) s.style.display = 'none';
+  });
+  const m = document.getElementById('settings-menu');
+  if (m) m.style.display = '';
+  window.scrollTo({top: 0});
+}
+function openSettingsSection(name) {
+  const m = document.getElementById('settings-menu');
+  if (m) m.style.display = 'none';
+  SET_SECTIONS.forEach(n => {
+    const s = document.getElementById('set-sec-' + n);
+    if (s) s.style.display = (n === name ? '' : 'none');
+  });
+  window.scrollTo({top: 0});
+}
+/* v6.2.10 (item 6): short owner labels for the SERVERS groups — the
+   user's own words (KHP / STH / SBH / WWW / DOLLY / MT / X). A
+   future reseller falls back to their username. */
+const OWNER_SHORT = {admin: 'KHP', sth28: 'STH', sbh04: 'SBH', www93: 'WWW', mk10: 'DOLLY', mt95: 'MT', xxx09: 'X'};
+function ownerShort(owner) {
+  return OWNER_SHORT[owner] || (owner || 'admin').toUpperCase();
+}
+function toggleSettingsOwner(owner, head) {
+  const body = document.getElementById('set-owner-' + owner);
+  if (!body) return;
+  const open = body.style.display === 'none';
+  body.style.display = open ? '' : 'none';
+  if (head) head.classList.toggle('is-open', open);
+}
+function toggleSettingsUser(username, head) {
+  const body = document.getElementById('set-user-' + username);
+  if (!body) return;
+  const open = body.style.display === 'none';
+  body.style.display = open ? '' : 'none';
+  if (head) head.classList.toggle('is-open', open);
+}
+
 /* ---------------- settings ---------------- */
 /* v4.2: settings row HTML, shared by loadSettings() and the tab-switch
    pre-render in swapMain() (the dashboard already holds SERVERS, so the
    first Settings switch shows real rows instantly instead of "Loading…"). */
 function settingsListHtml(servers) {
   if (!servers.length) return '<div class="empty">No servers yet.</div>';
-  return servers.map(s =>
+  // v6.2.10 (item 6): SERVERS is grouped by owner — KHP first
+  // (open), then each reseller (collapsed). Tap a group to open it.
+  const groups = {};
+  const order = [];
+  servers.forEach(s => {
+    const o = s.owner || 'admin';
+    if (!groups[o]) { groups[o] = []; order.push(o); }
+    groups[o].push(s);
+  });
+  order.sort((a, b) => {
+    if (a === 'admin') return -1;
+    if (b === 'admin') return 1;
+    return ownerShort(a).localeCompare(ownerShort(b));
+  });
+  const serverCard = s =>
     // v4: flag tile + FREE/SALES badges on every row, cleaner layout
     '<div class="card"><div class="row">' +
     '<span class="flag-sm">' + flagSVG(s.country) + '</span>' +
@@ -2686,8 +2839,20 @@ function settingsListHtml(servers) {
     '<button class="btn ghost" onclick="editServer(' + s.id + ')">Edit</button>' +
     '<button class="btn ghost" onclick="testServer(' + s.id + ', this)">Test connection</button>' +
     '<button class="btn ghost" style="color:var(--red);border-color:rgba(239,68,68,.5)" onclick="removeServer(' + s.id + ', \'' + esc(s.name) + '\', this)">Remove</button>' +
-    '</div><div class="muted small" id="test-' + s.id + '" style="margin-top:8px"></div></div>'
-  ).join('');
+    '</div><div class="muted small" id="test-' + s.id + '" style="margin-top:8px"></div></div>';
+  return order.map(o => {
+    const items = groups[o];
+    const open = o === 'admin';
+    return '<div class="set-owner-group">' +
+      '<div class="set-owner-head' + (open ? ' is-open' : '') +
+      '" onclick="toggleSettingsOwner(\'' + esc(o).replace(/'/g, "\\'") + '\', this)">' +
+      '<span class="set-owner-name">' + esc(ownerShort(o)) + ' Servers</span>' +
+      '<span class="set-owner-count">' + items.length + ' server' + (items.length === 1 ? '' : 's') + '</span>' +
+      '<span class="set-owner-chev">›</span></div>' +
+      '<div class="set-owner-servers" id="set-owner-' + esc(o) + '"' +
+      (open ? '' : ' style="display:none"') + '>' +
+      items.map(serverCard).join('') + '</div></div>';
+  }).join('');
 }
 async function loadSettings() {
   try {
@@ -2764,6 +2929,8 @@ function addServerFromGroup(country) {
   goTab('/settings').then(() => {
     const f = document.getElementById('f-country');
     if (!f) return;
+    // v6.2.10 (item 6): the form lives in its own section now.
+    openSettingsSection('add-server');
     cancelEdit();
     f.value = country;
     window.scrollTo({top: document.getElementById('form-title').offsetTop - 10, behavior: 'smooth'});
@@ -2783,6 +2950,8 @@ function addServerForOwner(owner) {
   goTab('/settings').then(() => {
     const f = document.getElementById('f-owner');
     if (!f) return;
+    // v6.2.10 (item 6): the form lives in its own section now.
+    openSettingsSection('add-server');
     cancelEdit();
     ensureOwnerOption(owner);
     f.value = owner;
@@ -2819,6 +2988,9 @@ function ensureOwnerOption(username) {
 function editServer(id) {
   const s = SERVERS.find(x => x.id === id);
   if (!s) return;
+  // v6.2.10 (item 6): the form lives in its own section now — open
+  // it first, or the filled form stays hidden behind the menu.
+  openSettingsSection('add-server');
   EDITING_ID = id;
   document.getElementById('f-name').value = s.name || '';
   document.getElementById('f-country').value = s.country || '';
@@ -2899,30 +3071,37 @@ async function addServer() {
 let USERS = [];
 function usersListHtml(users) {
   if (!users.length) return '<div class="empty">No resellers yet.</div>';
+  // v6.2.10 (item 6): USERS is one row per reseller — tap a row to
+  // open that reseller's template (display name / password / presets
+  // / delete). All start collapsed.
   return users.map(u => {
     const n = esc(u.username).replace(/'/g, "\\'");
     const isAdmin = u.role === 'admin';
-    return '<div class="card"><div class="row"><div class="grow">' +
-      '<b style="font-size:17px">' + esc(u.username) + '</b> ' +
-      '<span class="badge-' + (isAdmin ? 'outline' : 'vless') + '">' +
-      (isAdmin ? 'ADMIN' : 'RESELLER') + '</span>' +
-      '<div class="muted small">' + esc(u.display_name || '') +
-      (u.created_at ? ' • since ' + esc(u.created_at) : '') + '</div></div></div>' +
-      (isAdmin ? '<div class="muted small" style="margin-top:8px">The Super Admin can never be deleted.</div>' +
+    const body = isAdmin
+      ? '<div class="muted small" style="margin-top:8px">The Super Admin can never be deleted.</div>' +
         '<div style="margin-top:10px"><button class="btn ghost" onclick="togglePresetsEditor(\'' + n + '\', this)">Presets</button></div>' +
         '<div id="presets-ed-' + esc(u.username) + '"></div>'
-        : '<div style="margin-top:10px">' +
-          '<label>Display name (channel name)</label>' +
-          '<input id="u-disp-' + esc(u.username) + '" value="' + esc(u.display_name || '') + '">' +
-          '<label>New password (blank = keep current)</label>' +
-          '<input id="u-pw-' + esc(u.username) + '" type="password" placeholder="At least 6 characters" autocomplete="new-password">' +
-          '<div class="row" style="margin-top:10px">' +
-          '<button class="btn ghost" onclick="saveUser(\'' + n + '\', this)">Save</button>' +
-          '<button class="btn ghost" onclick="togglePresetsEditor(\'' + n + '\', this)">Presets</button>' +
-          '<button class="btn ghost" style="color:var(--red);border-color:rgba(239,68,68,.5)" onclick="deleteUser(\'' + n + '\', this)">Delete</button>' +
-          '</div></div>' +
-          '<div id="presets-ed-' + esc(u.username) + '"></div>') +
-      '</div>';
+      : '<div style="margin-top:10px">' +
+        '<label>Display name (channel name)</label>' +
+        '<input id="u-disp-' + esc(u.username) + '" value="' + esc(u.display_name || '') + '">' +
+        '<label>New password (blank = keep current)</label>' +
+        '<input id="u-pw-' + esc(u.username) + '" type="password" placeholder="At least 6 characters" autocomplete="new-password">' +
+        '<div class="row" style="margin-top:10px">' +
+        '<button class="btn ghost" onclick="saveUser(\'' + n + '\', this)">Save</button>' +
+        '<button class="btn ghost" onclick="togglePresetsEditor(\'' + n + '\', this)">Presets</button>' +
+        '<button class="btn ghost" style="color:var(--red);border-color:rgba(239,68,68,.5)" onclick="deleteUser(\'' + n + '\', this)">Delete</button>' +
+        '</div></div>' +
+        '<div id="presets-ed-' + esc(u.username) + '"></div>';
+    return '<div class="set-user-group">' +
+      '<div class="set-user-head" onclick="toggleSettingsUser(\'' + n + '\', this)">' +
+      '<span class="set-user-name">' + esc(u.username) + '</span> ' +
+      '<span class="badge-' + (isAdmin ? 'outline' : 'vless') + '">' +
+      (isAdmin ? 'ADMIN' : 'RESELLER') + '</span>' +
+      '<span class="muted small set-user-disp">' + esc(u.display_name || '') +
+      (u.created_at ? ' • since ' + esc(u.created_at) : '') + '</span>' +
+      '<span class="set-owner-chev">›</span></div>' +
+      '<div class="set-user-body" id="set-user-' + esc(u.username) +
+      '" style="display:none">' + body + '</div></div>';
   }).join('');
 }
 function populateOwnerDropdown(users) {
