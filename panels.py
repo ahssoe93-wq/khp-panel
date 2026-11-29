@@ -157,16 +157,75 @@ def _old_date_for_renew(cur, email, marzban=False):
     return old_date
 
 
-def xui_expiry_ms(new_date):
-    """3X-UI expiryTime for a named date: +1 day 00:00 Myanmar, ms."""
+def xui_expiry_ms(new_date, at_time=None):
+    """3X-UI expiryTime for a named date: +1 day 00:00 Myanmar, ms —
+    unless at_time (a datetime.time) is given, when the expiry is that
+    exact hour on the named date itself (v6.2.5 manual create / edit)."""
+    if at_time is not None:
+        return int(datetime(new_date.year, new_date.month, new_date.day,
+                           at_time.hour, at_time.minute,
+                           tzinfo=MM).timestamp() * 1000)
     return int((datetime(new_date.year, new_date.month, new_date.day,
                          tzinfo=MM) + timedelta(days=1)).timestamp() * 1000)
 
 
-def marzban_expiry_s(new_date):
-    """Marzban expire for a named date: 23:59 Myanmar, unix seconds."""
+def marzban_expiry_s(new_date, at_time=None):
+    """Marzban expire for a named date: 23:59 Myanmar, unix seconds —
+    unless at_time (a datetime.time) is given, when the expiry is that
+    exact hour on the named date itself (v6.2.5 manual create / edit)."""
+    if at_time is not None:
+        return int(datetime(new_date.year, new_date.month, new_date.day,
+                           at_time.hour, at_time.minute,
+                           tzinfo=MM).timestamp())
     return int(datetime(new_date.year, new_date.month, new_date.day,
                        23, 59, tzinfo=MM).timestamp())
+
+
+def _edit_target_and_expiry(cur, email, new_date=None, new_name=None,
+                            new_time=None, new_full_name=None,
+                            marzban=False):
+    """v6.2.5: work out (target_name, new_expiry, expiry_changed) for an
+    edit. new_expiry is in the panel's native unit (ms for 3X-UI, unix
+    seconds for Marzban) and is None when the edit carries no date/time
+    at all; expiry_changed is True only when it actually moves.
+
+    Rules: the typed full name (new_full_name, the Edit box) wins
+    verbatim — its own date suffix, if any, is the new date. A new
+    base name keeps the old date unless a new date is given. A date
+    change renames to that date; a time-only change moves the expiry
+    without renaming. A preset/manual key with no time keeps the
+    panel default (xui: named date +1 day 00:00; marzban: 23:59)."""
+    exp_fn = marzban_expiry_s if marzban else xui_expiry_ms
+    cur_exp = cur.get("expiry") or 0  # seconds, everywhere
+    cur_native = cur_exp if marzban else int(cur_exp * 1000)
+    target = email
+    new_expiry = None
+    if new_full_name is not None:
+        target = new_full_name
+        if new_date is not None:
+            new_expiry = exp_fn(new_date, new_time)
+        elif new_time is not None:
+            new_expiry = exp_fn(_old_date_for_renew(cur, email, marzban),
+                                new_time)
+    elif new_name is not None:
+        target = rename_to_new_base(email, new_name, new_date)
+        if new_date is not None:
+            new_expiry = exp_fn(new_date, new_time)
+        elif new_time is not None:
+            new_expiry = exp_fn(_old_date_for_renew(cur, email, marzban),
+                                new_time)
+    elif new_date is not None:
+        old_date = _old_date_for_renew(cur, email, marzban)
+        if new_date != old_date:
+            target = rename_to_date(email, new_date)
+            new_expiry = exp_fn(new_date, new_time)
+        elif new_time is not None:
+            new_expiry = exp_fn(new_date, new_time)
+    elif new_time is not None:
+        new_expiry = exp_fn(_old_date_for_renew(cur, email, marzban),
+                            new_time)
+    changed = new_expiry is not None and new_expiry != cur_native
+    return target, new_expiry, changed
 
 
 def expiry_for(months, today=None):
@@ -720,26 +779,23 @@ class XuiClient:
         return self.update_merged_client(email, totalGB=int(total_gb_bytes))
 
     def edit_merged_client(self, email, gb_bytes=None, new_date=None,
-                           new_name=None):
+                           new_name=None, new_time=None, new_full_name=None):
         """v6.1.5: edit GB and/or expiry on BOTH sides (a date change
         RENAMES both records to the same new date). v6.2.4: a customer
-        NAME change renames both sides too (same UUID/password kept —
-        the link keeps working); an unchanged name behaves exactly as
-        before. Returns (merged_record, new_name)."""
+        NAME change renames both sides too (same UUID/password kept — the
+        link keeps working); an unchanged name behaves exactly as before.
+        v6.2.5: new_time sets the exact expiry hour (a time-only change
+        moves the expiry without renaming); new_full_name — the Edit
+        box's typed full name — wins verbatim. Returns
+        (merged_record, new_name)."""
         cur, has_ol, has_vl = self._merged_sides(email)
+        target, new_expiry, changed = _edit_target_and_expiry(
+            cur, email, new_date, new_name, new_time, new_full_name)
         changes = {}
-        target = email
-        if new_name is not None:
-            target = rename_to_new_base(email, new_name, new_date)
-            if new_date is not None:
-                changes["expiryTime"] = xui_expiry_ms(new_date)
-        elif new_date is not None:
-            old_date = _old_date_for_renew(cur, email)
-            if new_date != old_date:
-                target = rename_to_date(email, new_date)
-                changes["expiryTime"] = xui_expiry_ms(new_date)
         if target != email:
             changes["email"] = target
+        if changed:
+            changes["expiryTime"] = new_expiry
         if gb_bytes is not None:
             changes["totalGB"] = int(gb_bytes)
         if not changes:
@@ -924,7 +980,7 @@ class XuiClient:
         return self.update_vless_client(email, totalGB=int(total_gb_bytes))
 
     def edit_vless_client(self, email, gb_bytes=None, new_date=None,
-                          new_name=None):
+                          new_name=None, new_time=None, new_full_name=None):
         """Edit GB limit and/or expiry date (v3 pattern). A date change
         RENAMES the key to the new date on every vless inbound.
         v6.2.4: a customer NAME change renames too (same UUID kept).
@@ -932,19 +988,13 @@ class XuiClient:
         cur = self.get_vless_client(email)
         if not cur:
             raise PanelError("edit vless: client not found: %s" % email)
+        target, new_expiry, changed = _edit_target_and_expiry(
+            cur, email, new_date, new_name, new_time, new_full_name)
         changes = {}
-        target = email
-        if new_name is not None:
-            target = rename_to_new_base(email, new_name, new_date)
-            if new_date is not None:
-                changes["expiryTime"] = xui_expiry_ms(new_date)
-        elif new_date is not None:
-            old_date = _old_date_for_renew(cur, email)
-            if new_date != old_date:
-                target = rename_to_date(email, new_date)
-                changes["expiryTime"] = xui_expiry_ms(new_date)
         if target != email:
             changes["email"] = target
+        if changed:
+            changes["expiryTime"] = new_expiry
         if gb_bytes is not None:
             changes["totalGB"] = int(gb_bytes)
         if not changes:
@@ -1202,7 +1252,7 @@ class XuiClient:
         return self.update_client(email, totalGB=int(total_gb_bytes))
 
     def edit_client(self, email, gb_bytes=None, new_date=None,
-                    new_name=None):
+                    new_name=None, new_time=None, new_full_name=None):
         """Edit GB limit and/or expiry date (v3). A date change RENAMES
         the key to the new date (the name encodes the expiry) in the SAME
         update call as the expiry move; a GB-only change does not rename.
@@ -1211,19 +1261,13 @@ class XuiClient:
         cur = self.get_client(email)
         if not cur:
             raise PanelError("edit: client not found: %s" % email)
+        target, new_expiry, changed = _edit_target_and_expiry(
+            cur, email, new_date, new_name, new_time, new_full_name)
         changes = {}
-        target = email
-        if new_name is not None:
-            target = rename_to_new_base(email, new_name, new_date)
-            if new_date is not None:
-                changes["expiryTime"] = xui_expiry_ms(new_date)
-        elif new_date is not None:
-            old_date = _old_date_for_renew(cur, email)
-            if new_date != old_date:
-                target = rename_to_date(email, new_date)
-                changes["expiryTime"] = xui_expiry_ms(new_date)
         if target != email:
             changes["email"] = target
+        if changed:
+            changes["expiryTime"] = new_expiry
         if gb_bytes is not None:
             changes["totalGB"] = int(gb_bytes)
         if not changes:
@@ -1498,7 +1542,7 @@ class MarzbanClient:
         return self.update_user(username, data_limit=int(total_gb_bytes))
 
     def edit_user(self, username, gb_bytes=None, new_date=None,
-                  new_name=None):
+                  new_name=None, new_time=None, new_full_name=None):
         """Edit GB limit and/or expiry date (v3). A date change RENAMES
         the user — Marzban PUT ignores username, so rename = DELETE +
         RECREATE with the new name (same pattern as renew_user; the fresh
@@ -1512,17 +1556,20 @@ class MarzbanClient:
         if not cur:
             raise PanelError("edit: user not found: %s" % username)
         _base, _parsed_date = parse_name_date(username)
-        target = username
-        base_changed = False
-        if new_name is not None:
-            target = rename_to_new_base(username, new_name, new_date)
+        target, new_expiry, changed = _edit_target_and_expiry(
+            cur, username, new_date, new_name, new_time, new_full_name,
+            marzban=True)
+        # v6.2.4: a customer NAME change renames with the SAME password
+        # (the old link still connects); a date-only rename keeps the
+        # old behaviour (fresh password — the panel shows the new link).
+        if new_full_name is not None:
+            base_changed = (parse_name_date(new_full_name)[0] != _base)
+        elif new_name is not None:
             base_changed = (new_name.strip() != _base)
-        elif new_date is not None:
-            old_date = _old_date_for_renew(cur, username, marzban=True)
-            if new_date != old_date:
-                target = rename_to_date(username, new_date)
+        else:
+            base_changed = False
         if target != username:
-            new_exp = (marzban_expiry_s(new_date) if new_date is not None
+            new_exp = (new_expiry if new_expiry is not None
                        else (cur["expiry"] or 0))
             new_limit = (int(gb_bytes) if gb_bytes is not None
                          else (cur["limit"] or 0))
@@ -1538,8 +1585,13 @@ class MarzbanClient:
             if not was_enabled:
                 rec = self.update_user(target, status="disabled")
             return rec, target
+        put = {}
         if gb_bytes is not None:
-            rec = self.update_user(username, data_limit=int(gb_bytes))
+            put["data_limit"] = int(gb_bytes)
+        if changed:
+            put["expire"] = new_expiry
+        if put:
+            rec = self.update_user(username, **put)
             return rec, username
         return cur, username
 
