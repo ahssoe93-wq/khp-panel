@@ -960,23 +960,24 @@ body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bott
   .sec-head h2.sec { font-size: 19px; padding: 10px 10px; }
 }
 
-/* ---- v6.2.2 ---- */
-/* TODAY'S SALES VPS (reseller-only): solid green box directly above
+/* ---- v6.2.3 ---- */
+/* TODAY'S SALES (reseller-only): solid green box directly above
    the EXPIRING IN 3 DAYS bar. Same green as FIND A SERVER
    (var(--emerald) #00ff81) with dark text — the approved sample's
    green. The bar is a .sec-head like the TOTAL bars (v6.1.13): the
    count badge sits OUTSIDE the bar, in the bar's own colour. No
    chevron (user: the arrow is not needed — everyone knows to tap).
    The + / − round buttons live INSIDE the bar, pulled back from
-   its right edge. Title + "N servers on sale" sub-line stack on
-   the left; the bar is flex so nothing can push the buttons or the
-   badge off-screen at 360px. */
+   its right edge. v6.2.3: ONE line only — the "N servers on sale"
+   sub-line is gone (the count badge already shows the number), so
+   the bar is exactly the TOTAL bars' height: same h2.sec padding +
+   19px label, body line-height 1.45 (27.6px line) — taller than
+   the 26px round buttons, so the buttons can never stretch it.
+   The bar is flex so nothing can push the buttons or the badge
+   off-screen at 360px. Rows navigate to /server/<id> (v6.2.3). */
 h2.sec-sale { color: #0b1220; background: var(--emerald);
   display: flex; align-items: center; gap: 8px; }
-.sales-titles { flex: 1 1 auto; min-width: 0; }
-.sales-title { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sales-sub { display: block; font-size: 12px; font-weight: 400;
-  letter-spacing: 0; text-transform: none; }
+.sales-title { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sales-actions { display: flex; gap: 6px; flex: none; margin-left: auto; }
 .sales-round { flex: none; width: 26px; height: 26px; border-radius: 50%;
   border: 2px solid #0b1220; background: transparent; color: #0b1220;
@@ -990,13 +991,20 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
 .sales-list { background: var(--emerald); border-radius: 0 0 10px 10px;
   margin: -10px 0 10px; padding: 2px 0 8px; }
 .sales-row { display: flex; align-items: center; gap: 8px;
-  padding: 6px 14px; color: #0b1220; font-size: 15px; font-weight: 700; }
+  padding: 6px 14px; color: #0b1220; font-size: 15px; font-weight: 700;
+  cursor: pointer; }
+/* v6.2.3: rows navigate to the server page (tap = open /server/<id>),
+   so the row is a pointer — the SALE pill stays put at the right. */
 .sales-row .sale-badge { margin-left: auto; }
 .sales-empty { padding: 8px 14px; color: rgba(11, 18, 32, 0.72); font-size: 14px; }
-/* the SALE badge — the SAME small dark pill with green text
+/* the SALE badge — the SAME small SOLID GOLD pill with dark text
    everywhere it shows: the box rows, the dashboard server rows,
-   and the server-page header. A dark pill reads on both themes. */
-.sale-badge { background: #0b1220; color: var(--emerald);
+   and the server-page header. User pick A (2026-11-29 13:03):
+   solid gold reads on the dark server rows AND on the bright
+   green box. The style lives ONLY in this one .sale-badge rule,
+   so a future restyle swaps in here and restyles everywhere at
+   once. Do not restyle the badge anywhere else. */
+.sale-badge { background: #F59E0B; color: #111827;
   font-size: 11px; font-weight: 800;
   border-radius: 12px; padding: 2px 8px;
   vertical-align: middle; margin-left: 6px; white-space: nowrap; }
