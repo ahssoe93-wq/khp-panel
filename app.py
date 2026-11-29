@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.5"
+APP_VERSION = "6.2.6"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1949,6 +1949,29 @@ def api_vless_link(server_id, name):
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     return jsonify({"ok": True, "name": name, "links": links,
                     "link": links["primary"]})
+
+
+@app.route("/api/server/<int:server_id>/subscription-link/<path:name>")
+@login_required
+def api_subscription_link(server_id, name):
+    """v6.2.6: the client's SUBSCRIPTION link — what 3xui shows in its
+    Sub-info dialog — not the ss:///vless:// key links, which already
+    have their own copy buttons on the key card. 3X-UI: the panel's own
+    subURI + the client's subId; Marzban: server origin + the user's
+    subscription_url. Returns {"ok": True, "url": ...} or 404 when the
+    server has no subscription link for this key (never a guessed link)."""
+    server, err = _owned_server(server_id)
+    if err:
+        return err
+    try:
+        client = make_client(server)
+        url = client.subscription_link(name)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    if not url:
+        return jsonify({"ok": False,
+                        "error": "No subscription link for this key"}), 404
+    return jsonify({"ok": True, "name": name, "url": url})
 
 
 @app.route("/api/server/<int:server_id>/add-vless-key", methods=["POST"])
