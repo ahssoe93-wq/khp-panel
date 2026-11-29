@@ -8,7 +8,7 @@
   <div class="row">
     <div class="flag">{{ flag(server.country) }}</div>
     <div class="grow">
-      <h2>{{ server.name }}{% if server.is_free %}<span class="badge-free">FREE</span>{% endif %}{% if server.is_sales %}<span class="badge-sales">SALES</span>{% endif %}</h2>
+      <h2>{{ server.name }}{% if server.is_free %}<span class="badge-free">FREE</span>{% endif %}{% if server.is_sales %}<span class="badge-sales">SALES</span>{% endif %}{% if server.sale_today %}<span class="sale-badge">SALE</span>{% endif %}</h2>
       <div class="muted small">{{ server.country }} • {{ '3X-UI' if server.type=='xui' else 'Marzban' }} • <span id="srv-status">checking…</span></div>
     </div>
     <span class="dot" id="srv-dot"></span>
