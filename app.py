@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.13"
+APP_VERSION = "6.2.14"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -429,6 +429,40 @@ def sold_created_map(server_id):
         "SELECT name, created_at FROM panel_keys WHERE server_id=? "
         "AND source='add'", (server_id,)).fetchall()
     return {r["name"]: r["created_at"] for r in rows}
+
+
+def panel_add_owners():
+    """v6.2.14: name -> {server_ids} with a panel_keys 'add' row.
+
+    One query for the whole overview scan. A name this panel created
+    on one entry of a SHARED backend (TH-XI / SBH-TH / WWW-TH / X-TH
+    are one Marzban instance) must count as a sale ONLY for that
+    entry's owner — Hoddify rule, each seller's own record. Without
+    this, SBH selling a TH key through the panel counted for
+    admin/WWW/X too, because all four entries read the same Marzban
+    user with the same created_at.
+    """
+    owners = {}
+    for r in get_db().execute(
+            "SELECT name, server_id FROM panel_keys WHERE source='add'"):
+        owners.setdefault(r["name"], set()).add(r["server_id"])
+    return owners
+
+
+def backend_entry_ids():
+    """v6.2.14: backend_key -> {server ids} across ALL servers in the
+    DB, not just the ones the caller may see. A reseller's overview
+    only loads their own servers (list_servers enforces ownership),
+    so a visible-only grouping made a shared backend look like a
+    single entry — SBH's scan could not see that TH-XI (admin) is
+    the same backend, and a key admin sold through the panel counted
+    for SBH too. Only ids are exposed here, never passwords.
+    """
+    groups = {}
+    for r in get_db().execute(
+            "SELECT id, type, base_url, panel_path FROM servers"):
+        groups.setdefault(backend_key(dict(r)), set()).add(r["id"])
+    return groups
 
 
 # v6.2.9: buyer-list names strip the date customers see in the
@@ -2059,6 +2093,11 @@ def api_key_overview():
     me = current_user()["username"]
     sold_maps = {s["id"]: sold_created_map(s["id"]) for s in servers}
     swap_maps = {s["id"]: swap_names(s["id"]) for s in servers}
+    # v6.2.14: shared-backend attribution — which entry created each
+    # panel sale (see panel_add_owners), and which entries share each
+    # backend (see backend_entry_ids).
+    add_owners = panel_add_owners()
+    all_backend_ids = backend_entry_ids()
     sold_all = []
 
     def scan(full):
@@ -2178,9 +2217,26 @@ def api_key_overview():
                     full["id"], [c["name"] for c in clients])
             else:
                 seen = {}
+            # v6.2.14: entries sharing one backend (the 4 TH entries).
+            # From ALL servers, not the visible ones: a reseller's
+            # overview only loads their own servers, so the visible
+            # grouping made a shared backend look like one entry.
+            same_backend_ids = all_backend_ids[backend_key(full)]
             for c in clients:
                 if c["name"] in swaps:
                     continue  # v6.2.9: a swap is never a sale
+                # v6.2.14: shared-backend attribution (Hoddify rule).
+                # This panel created this name on ANOTHER entry of
+                # the same backend, and not on this entry — it is
+                # that entry's owner's sale, not mine. Keys nobody
+                # created through the panel (direct-Marzban
+                # creations like 'AungWin') have no 'add' row
+                # anywhere, so they still count for every entry on
+                # the backend; the panel cannot tell whose they are.
+                if c["name"] not in sold_map and any(
+                        sid != full["id"] and sid in same_backend_ids
+                        for sid in add_owners.get(c["name"]) or ()):
+                    continue
                 created = (sold_map.get(c["name"])
                            or c.get("created_at")
                            or seen.get(c["name"]) or 0)
