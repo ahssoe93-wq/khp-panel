@@ -44,7 +44,7 @@ from flask import (Flask, Response, abort, g, jsonify, redirect,
 
 from panels import (GB_BYTES, MM, MONTHS_GB, PanelError, add_months,
                     client_status, expiry_for, fmt_gb, make_client,
-                    parse_name_date)
+                    marzban_expiry_s, parse_name_date, xui_expiry_ms)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "khp_panel.db")
@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.4"
+APP_VERSION = "6.2.5"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1074,6 +1074,18 @@ def api_link(server_id, name):
     return jsonify({"ok": True, "name": name, "link": link})
 
 
+def _parse_expiry_time(data):
+    """v6.2.5: 'HH:MM' -> datetime.time, or None when absent. A time
+    only ever applies WITH a custom date (manual create / edit) —
+    preset keys keep the midnight default. Returns (time, error)."""
+    raw = data.get("expiry_time")
+    if raw is None or str(raw).strip() == "":
+        return None, None
+    if not re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", str(raw).strip()):
+        return None, "expiry_time must be HH:MM (24-hour, e.g. 15:30)"
+    return datetime.strptime(str(raw).strip(), "%H:%M").time(), None
+
+
 @app.route("/api/server/<int:server_id>/add-key", methods=["POST"])
 @login_required
 def api_add_key(server_id):
@@ -1099,6 +1111,13 @@ def api_add_key(server_id):
         except ValueError:
             return jsonify({"ok": False,
                             "error": "expiry_date must be YYYY-MM-DD"}), 400
+    # v6.2.5: an exact hour applies ONLY with a custom date (manual
+    # create) — a preset key keeps the midnight default.
+    custom_time, terr = _parse_expiry_time(data)
+    if terr:
+        return jsonify({"ok": False, "error": terr}), 400
+    if custom_time is not None and custom_date is None:
+        custom_time = None
     try:
         months = int(data.get("months") or 1)
     except (TypeError, ValueError):
@@ -1142,13 +1161,11 @@ def api_add_key(server_id):
     try:
         client = make_client(server)
         if server["type"] == "xui":
-            exp_ms = int((datetime(exp_date.year, exp_date.month, exp_date.day,
-                                   tzinfo=MM) + timedelta(days=1)).timestamp() * 1000)
+            exp_ms = xui_expiry_ms(exp_date, custom_time)
             created = client.create_client(name, total_bytes, exp_ms)
             exp_ts = exp_ms // 1000
         else:
-            exp_s = int(datetime(exp_date.year, exp_date.month, exp_date.day,
-                                 23, 59, tzinfo=MM).timestamp())
+            exp_s = marzban_expiry_s(exp_date, custom_time)
             created = client.create_user(name, total_bytes, exp_s)
             exp_ts = exp_s
         link = client.build_link(created)
@@ -1394,6 +1411,11 @@ def api_edit_key(server_id, name):
         except ValueError:
             return jsonify({"ok": False,
                             "error": "expiry_date must be YYYY-MM-DD"}), 400
+    # v6.2.5: an exact hour (HH:MM) — a time-only change moves the
+    # expiry without renaming.
+    new_time, terr = _parse_expiry_time(data)
+    if terr:
+        return jsonify({"ok": False, "error": terr}), 400
     # v6.2.4: optional customer-name change — same alnum/_- rule as
     # Add Key; only a base name DIFFERENT from the current one counts
     # as a change (an unchanged name is not a rename).
@@ -1406,7 +1428,24 @@ def api_edit_key(server_id, name):
                             "error": "customer name needed"}), 400
         if raw != parse_name_date(name)[0]:
             new_name_base = raw
-    if gb is None and new_date is None and new_name_base is None:
+    # v6.2.5 (item 7): the Edit box holds the FULL name — the typed
+    # name wins verbatim. When it carries a date suffix, that date
+    # wins over the expiry field (never silently mangle the typed
+    # name); a dateless typed name leaves the expiry to the field.
+    new_full_name = None
+    if data.get("full_name") is not None:
+        raw_full = "".join(ch for ch in str(data.get("full_name")).strip()
+                           if ch.isalnum() or ch in "_-")
+        if not raw_full:
+            return jsonify({"ok": False,
+                            "error": "customer name needed"}), 400
+        if raw_full != name:
+            new_full_name = raw_full
+            _fb, _fd = parse_name_date(raw_full)
+            if _fd is not None:
+                new_date = _fd
+    if (gb is None and new_date is None and new_name_base is None
+            and new_time is None and new_full_name is None):
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
@@ -1416,11 +1455,14 @@ def api_edit_key(server_id, name):
             # change renames both records to the same new date).
             rec, new_name = client.edit_merged_client(name, gb_bytes,
                                                       new_date,
-                                                      new_name_base)
+                                                      new_name_base,
+                                                      new_time,
+                                                      new_full_name)
             link, links = _merged_links(client, rec)
         else:
             rec, new_name = client.edit_user(name, gb_bytes, new_date,
-                                             new_name_base)
+                                             new_name_base, new_time,
+                                             new_full_name)
             link = client.build_link(rec)
             links = None
     except Exception as exc:  # noqa: BLE001
@@ -1511,6 +1553,15 @@ def api_search():
         except Exception:  # noqa: BLE001 - one down server must not break search
             return []
         created = created_maps[full["id"]]
+        # v6.2.5: stamp Online/Offline on each hit (the server page
+        # does the same extra call). A failure here only omits the
+        # pill — the search itself never breaks.
+        online = None
+        if full["type"] == "xui":
+            try:
+                online = set(make_client(full).online_emails())
+            except Exception:  # noqa: BLE001
+                online = None
         out = []
         for c in clients:
             if (link_name is not None or link_pw is not None
@@ -1525,6 +1576,8 @@ def api_search():
             else:
                 hit = q in c["name"].lower()
             if hit:
+                if online is not None:
+                    c["online"] = c["name"] in online
                 pc = public_client(full["id"], c, created.get(c["name"]))
                 pc["server_name"] = full["name"]
                 pc["server_type"] = full["type"]
@@ -1926,6 +1979,13 @@ def api_add_vless_key(server_id):
         except ValueError:
             return jsonify({"ok": False,
                             "error": "expiry_date must be YYYY-MM-DD"}), 400
+    # v6.2.5: an exact hour applies ONLY with a custom date (manual
+    # create) — a preset key keeps the midnight default.
+    custom_time, terr = _parse_expiry_time(data)
+    if terr:
+        return jsonify({"ok": False, "error": terr}), 400
+    if custom_time is not None and custom_date is None:
+        custom_time = None
     try:
         months = int(data.get("months") or 1)
     except (TypeError, ValueError):
@@ -1964,8 +2024,7 @@ def api_add_vless_key(server_id):
         name = "%s__%s" % (raw, suffix)
     try:
         client = make_client(server)
-        exp_ms = int((datetime(exp_date.year, exp_date.month, exp_date.day,
-                               tzinfo=MM) + timedelta(days=1)).timestamp() * 1000)
+        exp_ms = xui_expiry_ms(exp_date, custom_time)
         created = client.create_vless_client(name, total_bytes, exp_ms)
         links = client.build_vless_links(created)
         exp_ts = exp_ms // 1000
@@ -2041,6 +2100,13 @@ def api_bulk_add_key(server_id):
         except ValueError:
             return jsonify({"ok": False,
                             "error": "expiry_date must be YYYY-MM-DD"}), 400
+    # v6.2.5: an exact hour applies ONLY with a custom date (manual
+    # create) — a preset key keeps the midnight default.
+    custom_time, terr = _parse_expiry_time(data)
+    if terr:
+        return jsonify({"ok": False, "error": terr}), 400
+    if custom_time is not None and custom_date is None:
+        custom_time = None
     try:
         months = int(data.get("months") or 1)
     except (TypeError, ValueError):
@@ -2071,9 +2137,7 @@ def api_bulk_add_key(server_id):
         name = "%s-%d__%s" % (base, i, suffix)
         try:
             if server["type"] == "xui":
-                exp_ms = int((datetime(exp_date.year, exp_date.month,
-                                       exp_date.day, tzinfo=MM)
-                              + timedelta(days=1)).timestamp() * 1000)
+                exp_ms = xui_expiry_ms(exp_date, custom_time)
                 if protocol == "vless":
                     rec = client.create_vless_client(name, total_bytes,
                                                      exp_ms)
@@ -2083,9 +2147,7 @@ def api_bulk_add_key(server_id):
                     rec = client.create_client(name, total_bytes, exp_ms)
                     link = client.build_link(rec)
             else:
-                exp_s = int(datetime(exp_date.year, exp_date.month,
-                                     exp_date.day, 23, 59,
-                                     tzinfo=MM).timestamp())
+                exp_s = marzban_expiry_s(exp_date, custom_time)
                 rec = client.create_user(name, total_bytes, exp_s)
                 link = client.build_link(rec)
         except Exception as exc:  # noqa: BLE001 - stop at first failure
@@ -2434,6 +2496,11 @@ def api_edit_vless_key(server_id, name):
         except ValueError:
             return jsonify({"ok": False,
                             "error": "expiry_date must be YYYY-MM-DD"}), 400
+    # v6.2.5: an exact hour (HH:MM) — a time-only change moves the
+    # expiry without renaming.
+    new_time, terr = _parse_expiry_time(data)
+    if terr:
+        return jsonify({"ok": False, "error": terr}), 400
     # v6.2.4: optional customer-name change (same rule as the Outline
     # edit endpoint — a base name different from the current one).
     new_name_base = None
@@ -2445,13 +2512,30 @@ def api_edit_vless_key(server_id, name):
                             "error": "customer name needed"}), 400
         if raw != parse_name_date(name)[0]:
             new_name_base = raw
-    if gb is None and new_date is None and new_name_base is None:
+    # v6.2.5 (item 7): the Edit box holds the FULL name — the typed
+    # name wins verbatim; its date suffix, if any, wins over the
+    # expiry field.
+    new_full_name = None
+    if data.get("full_name") is not None:
+        raw_full = "".join(ch for ch in str(data.get("full_name")).strip()
+                           if ch.isalnum() or ch in "_-")
+        if not raw_full:
+            return jsonify({"ok": False,
+                            "error": "customer name needed"}), 400
+        if raw_full != name:
+            new_full_name = raw_full
+            _fb, _fd = parse_name_date(raw_full)
+            if _fd is not None:
+                new_date = _fd
+    if (gb is None and new_date is None and new_name_base is None
+            and new_time is None and new_full_name is None):
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
         gb_bytes = int(gb * 1073741824) if gb is not None else None
         rec, new_name = client.edit_vless_client(name, gb_bytes, new_date,
-                                                 new_name_base)
+                                                 new_name_base, new_time,
+                                                 new_full_name)
         links = client.build_vless_links(rec)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
