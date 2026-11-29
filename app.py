@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.8"
+APP_VERSION = "6.2.9"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -93,7 +93,41 @@ def decrypt_pw(enc):
 
 
 # ---------------------------------------------------------------- database
+_SCHEMA_HEALED = set()
+_SCHEMA_LOCK = threading.Lock()
+
+
+def ensure_schema():
+    """v6.2.9: the app self-heals its schema on first use of a DB file.
+    A restored/older backup DB gets the new tables/columns instead of
+    500ing on add-key (note_key_created needs panel_keys.source, the
+    sold-key box needs key_first_seen). Runs once per DB_PATH per
+    process; init_db() at startup does the same for the live DB."""
+    if DB_PATH in _SCHEMA_HEALED:
+        return
+    with _SCHEMA_LOCK:
+        if DB_PATH in _SCHEMA_HEALED:
+            return
+        db = sqlite3.connect(DB_PATH)
+        try:
+            db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
+                              server_id INTEGER NOT NULL,
+                              name TEXT NOT NULL,
+                              first_seen INTEGER NOT NULL,
+                              PRIMARY KEY (server_id, name))""")
+            cols = [r[1] for r in
+                    db.execute("PRAGMA table_info(panel_keys)")]
+            if cols and "source" not in cols:
+                db.execute("ALTER TABLE panel_keys ADD COLUMN source TEXT "
+                           "NOT NULL DEFAULT 'add'")
+            db.commit()
+        finally:
+            db.close()
+        _SCHEMA_HEALED.add(DB_PATH)
+
+
 def get_db():
+    ensure_schema()
     if "db" not in g:
         g.db = sqlite3.connect(DB_PATH)
         g.db.row_factory = sqlite3.Row
@@ -162,6 +196,23 @@ def init_db():
                       server_id INTEGER NOT NULL,
                       name TEXT NOT NULL,
                       created_at INTEGER NOT NULL,
+                      PRIMARY KEY (server_id, name))""")
+    # v6.2.9: panel_keys.source — 'add' (a sale) vs 'swap' (a replacement
+    # key for an existing customer, NOT a sale). The sold-key box
+    # ignores swaps, so a swapped key never counts as a sale.
+    pk_cols = [r[1] for r in db.execute("PRAGMA table_info(panel_keys)")]
+    if "source" not in pk_cols:
+        db.execute("ALTER TABLE panel_keys ADD COLUMN source TEXT "
+                   "NOT NULL DEFAULT 'add'")
+    # v6.2.9: first-sight stamps for keys this panel did NOT create
+    # (TG loop / direct panel) — the sold-key box needs a creation date
+    # for every live key, but these must NOT live in panel_keys: the
+    # v6.2.8 "Newest" comparator reads panel_keys, and the order fix is
+    # parked — a stamp there would silently re-sort the list.
+    db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
+                      server_id INTEGER NOT NULL,
+                      name TEXT NOT NULL,
+                      first_seen INTEGER NOT NULL,
                       PRIMARY KEY (server_id, name))""")
     # v6.2.0: one row per key the nightly cleanup touches (deleted or
     # failed), so the Settings page can show what happened each night.
@@ -240,12 +291,13 @@ def meta_set(key, value):
 
 
 # ---------------------------------------------------------------- panel_keys (v4)
-def note_key_created(server_id, name, created_at=None):
+def note_key_created(server_id, name, created_at=None, source="add"):
     db = get_db()
-    db.execute("INSERT INTO panel_keys(server_id, name, created_at) "
-               "VALUES(?, ?, ?) ON CONFLICT(server_id, name) "
-               "DO UPDATE SET created_at=excluded.created_at",
-               (server_id, name, int(created_at or time.time())))
+    db.execute("INSERT INTO panel_keys(server_id, name, created_at, source) "
+               "VALUES(?, ?, ?, ?) ON CONFLICT(server_id, name) "
+               "DO UPDATE SET created_at=excluded.created_at, "
+               "source=excluded.source",
+               (server_id, name, int(created_at or time.time()), source))
     db.commit()
 
 
@@ -259,7 +311,7 @@ def note_key_deleted(server_id, name):
 def note_key_renamed(server_id, old_name, new_name):
     """Keep the original created_at when a key is renamed (renew / edit)."""
     db = get_db()
-    row = db.execute("SELECT created_at FROM panel_keys "
+    row = db.execute("SELECT created_at, source FROM panel_keys "
                      "WHERE server_id=? AND name=?",
                      (server_id, old_name)).fetchone()
     if row:
@@ -269,10 +321,12 @@ def note_key_renamed(server_id, old_name, new_name):
         # key with the same name, or a direct panel delete that bypassed
         # note_key_deleted); a plain INSERT would 500 the request even
         # though the panel rename already succeeded.
-        db.execute("INSERT INTO panel_keys(server_id, name, created_at) "
-                   "VALUES(?, ?, ?) ON CONFLICT(server_id, name) "
-                   "DO UPDATE SET created_at=excluded.created_at",
-                   (server_id, new_name, row[0]))
+        db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
+                   "source) VALUES(?, ?, ?, ?) "
+                   "ON CONFLICT(server_id, name) "
+                   "DO UPDATE SET created_at=excluded.created_at, "
+                   "source=excluded.source",
+                   (server_id, new_name, row[0], row[1] or "add"))
         db.commit()
 
 
@@ -281,6 +335,123 @@ def created_map(server_id):
     rows = get_db().execute("SELECT name, created_at FROM panel_keys "
                             "WHERE server_id=?", (server_id,)).fetchall()
     return {r["name"]: r["created_at"] for r in rows}
+
+
+def swap_names(server_id):
+    """Names this panel recorded as swap replacements (source='swap').
+    v6.2.9: the sold-key box must skip them BEFORE any fallback —
+    a swapped key also carries a first-sight stamp (panel-created keys
+    are stamped on first sight too) and a Marzban swap carries a fresh
+    created_at, so excluding them only from sold_created_map is not
+    enough; a swap is never a sale, by any of the three date sources."""
+    rows = get_db().execute(
+        "SELECT name FROM panel_keys WHERE server_id=? "
+        "AND source='swap'", (server_id,)).fetchall()
+    return {r["name"] for r in rows}
+
+
+def sold_created_map(server_id):
+    """name -> created_at (unix) for keys this panel created as SALES.
+    Swap replacements (source='swap') are left out — a swap is a new
+    key for an existing customer, not a sale."""
+    rows = get_db().execute(
+        "SELECT name, created_at FROM panel_keys WHERE server_id=? "
+        "AND source <> 'swap'", (server_id,)).fetchall()
+    return {r["name"]: r["created_at"] for r in rows}
+
+
+# v6.2.9: buyer-list names strip the date customers see in the
+# Customer Name field — AungAung_1_12_2026 -> AungAung,
+# 14-12-2026end-EP2m -> EP2m. Names without a date pass through
+# untouched; the result is never empty.
+_DATE_SUFFIX_RE = re.compile(r"[_\-]+\d{1,2}[_\-]\d{1,2}[_\-]\d{4}(end)?$")
+_DATE_PREFIX_RE = re.compile(r"^\d{1,2}[_\-]\d{1,2}[_\-]\d{4}(end)?[_\-]*")
+
+
+def strip_key_date(name):
+    s = _DATE_SUFFIX_RE.sub("", name or "")
+    s = _DATE_PREFIX_RE.sub("", s)
+    return s or name
+
+
+def months_for_duration(created, expiry):
+    """Whole months between creation and expiry, rounded half-up on
+    days/30 — the panel's custom durations map the way the user counts
+    them: 35d -> 1M, 70d -> 2M, 100d -> 3M. 0 = cannot be bucketed."""
+    if not created or not expiry or expiry <= created:
+        return 0
+    days = (expiry - created) / 86400.0
+    return max(1, int(days / 30.0 + 0.5))
+
+
+def first_seen_map(server_id):
+    rows = get_db().execute(
+        "SELECT name, first_seen FROM key_first_seen WHERE server_id=?",
+        (server_id,)).fetchall()
+    return {r["name"]: r["first_seen"] for r in rows}
+
+
+def ensure_first_seen(server_id, live_names):
+    """First-sight stamping for 3X-UI keys this panel did NOT create
+    (TG loop / direct panel). The FIRST scan after v6.2.9 seeds every
+    live name with first_seen=0 (unknown — never counts as sold today),
+    so the migration batch can never flood today's list; names first
+    seen after that get first_seen=now. Rows for deleted keys are
+    pruned, so a deleted + recreated name is stamped fresh. Marzban
+    servers never call this — their users carry a real created_at.
+    Returns the name -> first_seen map for the server."""
+    db = get_db()
+    meta_key = "soldkey_seeded_%d" % server_id
+    seeded = db.execute("SELECT value FROM meta WHERE key=?",
+                        (meta_key,)).fetchone()
+    now = int(time.time())
+    live = set(live_names)
+    # v6.2.9: first_seen is ONLY for keys this panel did NOT create —
+    # panel-created keys are tracked in panel_keys (incl. swaps, which
+    # the sold box must never count), so stamping them here would let a
+    # swap leak back into today's list through the fallback chain.
+    panel_names = {r["name"] for r in db.execute(
+        "SELECT name FROM panel_keys WHERE server_id=?",
+        (server_id,)).fetchall()}
+    live = {n for n in live if n not in panel_names}
+    if not seeded:
+        for n in live:
+            db.execute("INSERT OR IGNORE INTO key_first_seen "
+                       "(server_id, name, first_seen) VALUES (?, ?, 0)",
+                       (server_id, n))
+        db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?, '1')",
+                   (meta_key,))
+        db.commit()
+        return {n: 0 for n in live}
+    existing = first_seen_map(server_id)
+    for n in live:
+        if n not in existing:
+            db.execute("INSERT INTO key_first_seen "
+                       "(server_id, name, first_seen) VALUES (?, ?, ?)",
+                       (server_id, n, now))
+    for n in existing:
+        if n not in live:
+            db.execute("DELETE FROM key_first_seen "
+                       "WHERE server_id=? AND name=?", (server_id, n))
+    db.commit()
+    return first_seen_map(server_id)
+
+
+def sold_payload(buyers, today):
+    """TODAY'S SOLD KEY payload for /api/key-overview: the detailed
+    buyers list (newest sale first), the per-duration summary (only
+    durations actually sold today, ascending), and the TRUE total —
+    the buyers list itself is capped at 200 rows so one busy day
+    cannot bloat the dashboard payload."""
+    ordered = sorted(buyers, key=lambda b: (-b["created_at"], b["name"]))
+    summary = {}
+    for b in ordered:
+        summary[b["months"]] = summary.get(b["months"], 0) + 1
+    return {"date": today.isoformat(),
+            "buyers": ordered[:200],
+            "summary": [{"months": m, "count": summary[m]}
+                        for m in sorted(summary)],
+            "total": len(ordered)}
 
 
 def user_hash(password, salt=None):
@@ -1317,8 +1488,13 @@ def api_swap_key(server_id, name):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     # Swap = delete + fresh create, so it is a NEW key: fresh created_at.
-    note_key_created(server_id, name)
+    # v6.2.9: source='swap' — a swap is a replacement, not a sale, so
+    # the sold-key box ignores it.
+    note_key_created(server_id, name, source="swap")
     HEALTH_CACHE.pop(server_id, None)
+    invalidate_overview()  # v6.2.9: a swap changes the sold-key box
+    # (the swapped key leaves today's list) — without this the next
+    # dashboard fetch inside the 60s overview cache resurrects it.
     resp = {"ok": True, "name": name, "link": link,
             "expiry": rec.get("expiry") or 0,
             "limit": rec.get("limit") or 0,
@@ -1700,6 +1876,13 @@ def api_key_overview():
         return jsonify(cache[1])
     servers = [get_server(s["id"]) for s in list_servers()]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
+    # v6.2.9: TODAY'S SOLD KEY — panel sales only (swaps excluded);
+    # the box shows the CALLER's own servers only (admin: his own).
+    today = today_mm_date()
+    me = current_user()["username"]
+    sold_maps = {s["id"]: sold_created_map(s["id"]) for s in servers}
+    swap_maps = {s["id"]: swap_names(s["id"]) for s in servers}
+    sold_buyers = []
 
     def scan(full):
         # v6.1.3: one client per server — the client list plus, for
@@ -1786,6 +1969,41 @@ def api_key_overview():
             # when the scan failed (server down) — never a fake number.
             per_server_online[full["id"]] = (
                 n_server_online if ok else None)
+            # v6.2.9: TODAY'S SOLD KEY — only the CALLER's own servers,
+            # only when this scan succeeded (a failed scan must never
+            # seed or stamp). A key counts as sold today when its
+            # creation date (Yangon) is today: panel sales from
+            # panel_keys (swaps excluded), Marzban's own created_at, or
+            # the first-sight stamp for keys this panel did not create.
+            # Keys with no expiry cannot be bucketed by duration.
+            if full["owner"] == me and ok:
+                sold_map = sold_maps[full["id"]]
+                swaps = swap_maps[full["id"]]
+                if full["type"] == "xui":
+                    seen = ensure_first_seen(
+                        full["id"], [c["name"] for c in clients])
+                else:
+                    seen = {}
+                for c in clients:
+                    if c["name"] in swaps:
+                        continue  # v6.2.9: a swap is never a sale
+                    created = (sold_map.get(c["name"])
+                               or c.get("created_at")
+                               or seen.get(c["name"]) or 0)
+                    exp = c.get("expiry") or 0
+                    if not created or not exp:
+                        continue
+                    if datetime.fromtimestamp(created, MM).date() != today:
+                        continue
+                    months = months_for_duration(created, exp)
+                    if not months:
+                        continue
+                    sold_buyers.append({
+                        "name": strip_key_date(c["name"]),
+                        "months": months,
+                        "country": full["country"],
+                        "server": full["name"],
+                        "created_at": created})
     by_owner = {}
     for owner, b in buckets.items():
         b["expiring"].sort(key=lambda r: r["expiry"])
@@ -1821,7 +2039,12 @@ def api_key_overview():
                "per_server_online": {str(k): v
                                      for k, v in per_server_online.items()},
                "by_owner": by_owner,
-               "total": total_bucket}
+               "total": total_bucket,
+               # v6.2.9: TODAY'S SOLD KEY — the caller's own servers
+               # only, newest sale first; summary counts by duration
+               # (only durations actually sold today); total is the
+               # TRUE count even when the buyers list is capped.
+               "sold": sold_payload(sold_buyers, today)}
     OVERVIEW_CACHE[owner_key()] = [now, payload]
     return jsonify(payload)
 
@@ -2454,8 +2677,11 @@ def api_swap_vless_key(server_id, name):
         links = client.build_vless_links(rec)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
-    note_key_created(server_id, name)
+    # v6.2.9: source='swap' — a swap is a replacement, not a sale.
+    note_key_created(server_id, name, source="swap")
     HEALTH_CACHE.pop(server_id, None)
+    invalidate_overview()  # v6.2.9: see api_swap_key — a swap changes
+    # the sold-key box, so the cached overview must drop at once.
     resp = _vless_action_response(name, rec, links)
     resp["created_at"] = int(time.time())
     return jsonify(resp)
