@@ -38,7 +38,7 @@
        v6.2.10 (item 8): the version sits right beside the name in
        BRIGHT WHITE; long names shrink to fit (fitHeaderTitle), same
        as before. #}
-    <h1>{{ session.get('display_name') or 'KHP FAMILY PANEL' }} <span class="hdr-ver">v{{ app_version }}</span></h1>
+    <h1><span class="hdr-name">{{ session.get('display_name') or 'KHP FAMILY PANEL' }}</span><span class="hdr-ver">v{{ app_version }}</span></h1>
     <div class="sub">Own VPN Panel</div>
   </div>
   </div>
