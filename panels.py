@@ -1559,6 +1559,20 @@ class MarzbanClient:
                     online = (time.time() - dt.timestamp()) <= ONLINE_WINDOW_SECS
                 except (ValueError, TypeError):
                     online = False
+            # v6.2.8 (item 4): Marzban users carry their own created_at
+            # (ISO) — map it to unix so the "Newest" sort has a real
+            # creation time for keys this panel did not create (3X-UI
+            # has no such field; those fall back to list position).
+            created = 0
+            ca = u.get("created_at")
+            if ca:
+                try:
+                    cdt = datetime.fromisoformat(str(ca).replace("Z", "+00:00"))
+                    if cdt.tzinfo is None:
+                        cdt = cdt.replace(tzinfo=timezone.utc)
+                    created = int(cdt.timestamp())
+                except (ValueError, TypeError):
+                    created = 0
             out.append({
                 "name": u.get("username", ""),
                 "enable": enable,
@@ -1569,6 +1583,7 @@ class MarzbanClient:
                 "method": meth,
                 "password": pw,
                 "online": online,
+                "created_at": created,
             })
         return out
 
