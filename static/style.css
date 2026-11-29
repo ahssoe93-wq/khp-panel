@@ -997,6 +997,9 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
    so the row is a pointer — the SALE pill stays put at the right. */
 .sales-row .sale-badge { margin-left: auto; }
 .sales-empty { padding: 8px 14px; color: rgba(11, 18, 32, 0.72); font-size: 14px; }
+/* v6.2.4: Sub-info dialog rows (label left, value right). */
+.subinfo-row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 15px; }
+.subinfo-row:last-child { border-bottom: 0; }
 /* the SALE badge — the SAME small SOLID GOLD pill with dark text
    everywhere it shows: the box rows, the dashboard server rows,
    and the server-page header. User pick A (2026-11-29 13:03):
