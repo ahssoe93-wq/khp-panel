@@ -79,7 +79,9 @@
       <input id="add-gb" type="number" min="1" step="1" placeholder="e.g. 750 — overrides the preset above">
       <label>Custom expiry date</label>
       <input id="add-date" type="date">
-      <p class="muted small">Leave both blank to use the preset. A custom date also sets the key name's date.</p>
+      <label>Custom expiry time</label>
+      <input id="add-time" type="time">
+      <p class="muted small">Leave both blank to use the preset. A custom date also sets the key name's date. A time only applies with a custom date.</p>
       <div style="height:16px"></div>
       <button class="btn block" id="add-submit" onclick="submitAddKey()">Create key</button>
       <div style="height:10px"></div>
@@ -129,7 +131,9 @@
       <input id="bulk-gb" type="number" min="1" step="1" placeholder="e.g. 750 — overrides the preset above">
       <label>Custom expiry date</label>
       <input id="bulk-date" type="date">
-      <p class="muted small">Leave both blank to use the preset. A custom date also sets the key names' date.</p>
+      <label>Custom expiry time</label>
+      <input id="bulk-time" type="time">
+      <p class="muted small">Leave both blank to use the preset. A custom date also sets the key names' date. A time only applies with a custom date.</p>
       <div style="height:16px"></div>
       <button class="btn block" id="bulk-submit" onclick="submitBulkCreate()">Create keys</button>
       <div style="height:10px"></div>
@@ -142,16 +146,18 @@
 {% block scripts %}
 <script>
 const SERVER_ID = {{ server.id }};
+const SERVER_TYPE = '{{ server.type }}';
 let ALL_CLIENTS = [];
 // v6.1.5: no ALL_VLESS any more — the list is MERGED (one row per
 // customer); HAS_VLESS only decides whether the Add Key / Bulk
 // Create modals offer the Outline/VLESS switch.
 let HAS_VLESS = false;
 loadServerPage();
-document.getElementById('client-filter').addEventListener('input', () => { SHOWN = PAGE_SIZE; renderClients(); });
+document.getElementById('client-filter').addEventListener('input', () => { clearHighlight(); SHOWN = PAGE_SIZE; renderClients(); });
 document.querySelectorAll('#sort-chips .chip-btn').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('#sort-chips .chip-btn').forEach(x => x.classList.remove('sel'));
   b.classList.add('sel');
+  clearHighlight();
   SORT_BY = b.dataset.sort;
   SHOWN = PAGE_SIZE;
   renderClients();
@@ -159,6 +165,7 @@ document.querySelectorAll('#sort-chips .chip-btn').forEach(b => b.addEventListen
 document.querySelectorAll('#filter-chips .chip-btn').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('#filter-chips .chip-btn').forEach(x => x.classList.remove('sel'));
   b.classList.add('sel');
+  clearHighlight();
   FILTER_BY = b.dataset.filter;
   SHOWN = PAGE_SIZE;
   renderClients();
