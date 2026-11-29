@@ -63,11 +63,14 @@ applyTheme(currentTheme());
    steps its size down from 21px until it fits its box (floor 17px).
    Pure measurement, no timers; re-run on resize (rotation). */
 function fitHeaderTitle() {
+  // v6.2.11: shrink the NAME span only — the version span is
+  // flex:none, so it can never be cut to "v6..." on long names.
+  var n = document.querySelector('header h1 .hdr-name');
+  if (!n) return;
   var h = document.querySelector('header h1');
-  if (!h) return;
   var size = 21;
   h.style.fontSize = size + 'px';
-  while (size > 17 && h.scrollWidth > h.clientWidth) {
+  while (size > 17 && n.scrollWidth > n.clientWidth) {
     size -= 1;
     h.style.fontSize = size + 'px';
   }
