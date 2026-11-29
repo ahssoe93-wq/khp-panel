@@ -156,6 +156,8 @@ try {
     OV_TOTAL = _s.ovTotal || null;
     OV_STATS = _s.ovStats || null;
     OVERVIEW_LOADED = !!_s.ovLoaded;
+    SOLD = _s.sold || null; // v6.2.9: today's sold keys (own servers)
+    SOLD_LOADED = !!_s.sold;
     EXPANDED = new Set(_s.expanded || []);
     EXP_COUNTS = {};
     Object.values(OV_BY_OWNER).forEach(o => {
@@ -169,7 +171,7 @@ function persistTabCache() {
       user: BODY_USER,
       nav: NAV_CACHE, servers: SERVERS, health: HEALTH,
       checkedAt: CHECKED_AT, byOwner: OV_BY_OWNER, ovTotal: OV_TOTAL,
-      ovStats: OV_STATS, ovLoaded: OVERVIEW_LOADED,
+      ovStats: OV_STATS, ovLoaded: OVERVIEW_LOADED, sold: SOLD,
       expanded: [...EXPANDED]}));
   } catch (e) { /* ignore */ }
 }
@@ -317,6 +319,10 @@ function applyOverview(j) {
   OV_STATS = j.stats || null;
   OV_BY_OWNER = j.by_owner || {};
   OV_TOTAL = j.total || null;
+  // v6.2.9: TODAY'S SOLD KEY rides this payload (caller's own
+  // servers only — the server scopes it, the client just renders).
+  SOLD = j.sold || null;
+  SOLD_LOADED = !!j.sold;
   // v6.1.4: per-server online counts (same scan as the strip).
   OV_PER_SERVER_ONLINE = j.per_server_online || null;
   EXP_COUNTS = {};
@@ -334,6 +340,7 @@ function applyOverview(j) {
   // reseller: own servers only — the payload is already scoped).
   setStat('stat-online', (j.stats.online || 0).toLocaleString('en-US'));
   renderServers(); // sections live inside the server list now
+  renderSoldKeyBox(); // v6.2.9: the box above the server list
 }
 function initDashboard() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
@@ -526,7 +533,11 @@ function groupMetaHtml(items, line) {
 }
 function renderServers() {
   const el = document.getElementById('server-list');
-  const f = (document.getElementById('server-filter').value || '').toLowerCase();
+  // v6.2.9: FIND A SERVER is gone — no server filter any more, the
+  // list is never filtered (scroll instead). f stays '' so the group
+  // renderers below behave exactly as the no-filter case.
+  const f = '';
+  renderSoldKeyBox(); // the box lives above the server list
   const list = SERVERS.filter(s => s.name.toLowerCase().includes(f) ||
     (s.country || '').toLowerCase().includes(f) ||
     (s.owner_display || '').toLowerCase().includes(f));
@@ -689,7 +700,6 @@ function toggleGroup(g) {
   // server-page visit and the return shows it straight away.
   snapshotTab('/dashboard');
 }
-function filterServers() { renderServers(); }
 /* v6.1.1: the three key sections — EXPIRING IN 3 DAYS (yellow),
    LOW GB (orange), EXPIRED KEYS (red) — live INSIDE one owner/channel
    group, as siblings BELOW its SG/JP/TH country groups, scoped to ALL
@@ -869,6 +879,76 @@ function totalSalesBoxHtml() {
   return salesBoxInner("Total Today's Sales", SALES.map(totalSalesRowHtml),
     !salesBoxCollapsed('total'), 'total', false,
     'Nothing on sale today yet.');
+}
+/* v6.2.9: TODAY'S SOLD KEY — the orange box that replaced FIND A
+   SERVER (user order 2026-11-29 23:37). Data rides the
+   /api/key-overview "sold" payload (same scan, same 60s refresh —
+   no extra fetch, so a sale made on Telegram shows up within one
+   refresh after the panel first sees the key). The box shows the
+   CALLER's own servers only (admin: his own, never the all-servers
+   total). Tapping the bar toggles expand/collapse (no chevron —
+   same as TODAY'S SALES). The expanded list shows FIRST today's
+   buyers in detail (number + name with the date stripped + duration
+   + server country, newest sale first), then the summary
+   (per-duration counts, only durations actually sold), then the
+   Total Keys row. Counts only — no prices anywhere in this box.
+   Collapse state is per device + user, like the sales box. */
+let SOLD = null;
+let SOLD_LOADED = false;
+function soldKeyCollapsed() {
+  try {
+    return localStorage.getItem('khp_soldkey_' + BODY_USER + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleSoldKeyBox() {
+  try {
+    localStorage.setItem('khp_soldkey_' + BODY_USER + '_collapsed',
+      soldKeyCollapsed() ? '0' : '1');
+  } catch (e) {}
+  renderSoldKeyBox();
+}
+function soldBuyerRowHtml(b, i) {
+  return '<div class="sold-row"><span class="sold-num">' + (i + 1) + '.</span>' +
+    '<span class="sold-name">' + esc(b.name) + '</span>' +
+    '<span class="sold-dur">' + b.months + 'M</span>' +
+    '<span class="sold-country">' + esc((b.country || '').toUpperCase()) + '</span></div>';
+}
+function renderSoldKeyBox() {
+  const el = document.getElementById('sold-key-box');
+  if (!el) return;
+  const total = SOLD ? (SOLD.total || 0) : 0;
+  const badge = SOLD_LOADED ? '<span class="badge-sold">' + total + '</span>' : '';
+  const open = !soldKeyCollapsed();
+  let html = '<div class="sec-head sold-head' + (open ? ' sold-open' : '') +
+    '" onclick="toggleSoldKeyBox()">' +
+    '<h2 class="sec sec-sold"><span class="sales-title">TODAY\'S SOLD KEY</span></h2>' +
+    badge + '</div>';
+  if (open) {
+    const buyers = SOLD ? (SOLD.buyers || []) : [];
+    const summary = SOLD ? (SOLD.summary || []) : [];
+    let inner = '';
+    if (!SOLD_LOADED) {
+      inner = '<div class="sold-empty">Loading today\'s sales…</div>';
+    } else if (!buyers.length) {
+      inner = '<div class="sold-empty">Nothing sold yet today.</div>';
+    } else {
+      inner = '<div class="sold-label">Today\'s buyers</div>' +
+        buyers.map(soldBuyerRowHtml).join('') +
+        (total > buyers.length
+          ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers today</div>'
+          : '') +
+        '<div class="sold-divider"></div>' +
+        '<div class="sold-label">Summary</div>' +
+        summary.map(s => '<div class="sold-row"><span class="sold-name">' +
+          s.months + 'M key</span><span class="sold-count">' + s.count +
+          ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('') +
+        '<div class="sold-row sold-total"><span class="sold-name">Total Keys</span>' +
+        '<span class="sold-count">' + total + ' key' + (total === 1 ? '' : 's') +
+        '</span></div>';
+    }
+    html += '<div class="sold-list">' + inner + '</div>';
+  }
+  if (el._soldHtml !== html) { el.innerHTML = html; el._soldHtml = html; }
 }
 /* v6.2.4: "my box" shortcuts — the logged-in user's own owner box.
    Nothing in the dashboard calls these any more (ownerSectionsHtml
@@ -2412,18 +2492,18 @@ function snapshotTab(url) {
     if (s && s.textContent.trim() === '–' && NAV_CACHE['/dashboard'] && NAV_CACHE['/dashboard'].populated) return;
   }
   const q = document.getElementById('q');
-  const sf = document.getElementById('server-filter');
   NAV_CACHE[url] = {title: document.title, html: main.innerHTML, populated: true,
-    q: q ? q.value : '', sf: sf ? sf.value : ''};
+    q: q ? q.value : ''};
   persistTabCache();
 }
-/* v6.1.15: FIND A KEY / FIND A SERVER are boxes with a magnifier —
-   tapping it turns THAT box itself into the search field (the
-   separate Find/Filter input boxes are gone). The inputs keep their
-   ids (#q / #server-filter), so the search + filter handlers,
-   snapshot restore and the Search tab all work exactly as before.
-   Closing clears the query/filter first, so no stale search or
-   filter survives the box closing. */
+/* v6.1.15: FIND A KEY is a box with a magnifier — tapping it turns
+   THAT box itself into the search field. The input keeps its id
+   (#q), so the search handler, snapshot restore and the Search tab
+   all work exactly as before. Closing clears the query first, so no
+   stale search survives the box closing.
+   v6.2.9: FIND A SERVER is gone (replaced by TODAY'S SOLD KEY) —
+   the server filter, its input handler and its snapshot bits are
+   removed with it. */
 function openFindBox(which, doFocus) {
   const box = document.getElementById('find-' + which + '-box');
   if (!box) return;
@@ -2444,8 +2524,6 @@ function closeFindBox(which) {
   box.classList.remove('open');
 }
 function bindDashboardInputs() {
-  const sf = document.getElementById('server-filter');
-  if (sf) sf.addEventListener('input', filterServers);
   const q = document.getElementById('q');
   if (q) q.addEventListener('input', debounce(globalSearch, 350));
   if (location.hash === '#search') {
@@ -2477,12 +2555,9 @@ function initDashboardSmart() {
       main.innerHTML = snap.html;
       const q = document.getElementById('q');
       if (q && snap.q) q.value = snap.q;
-      const sf = document.getElementById('server-filter');
-      if (sf && snap.sf) sf.value = snap.sf;
-      // v6.1.15: a restored query/filter must be VISIBLE — reopen the
-      // box it lives in (no focus: this is a background restore).
+      // v6.1.15: a restored query must be VISIBLE — reopen the box
+      // it lives in (no focus: this is a background restore).
       if (q && snap.q) openFindBox('key', false);
-      if (sf && snap.sf) openFindBox('server', false);
       // v5.1: re-render the restored view from the restored state at once
       // — a snapshot saved by older code shows expanded groups, while the
       // restored EXPANDED set says collapsed; without this the old view
@@ -2517,11 +2592,8 @@ function swapMain(url, data, push) {
   if (data.populated) { // restore what the user had typed before the switch
     const q = document.getElementById('q');
     if (q && data.q) q.value = data.q;
-    const sf = document.getElementById('server-filter');
-    if (sf && data.sf) sf.value = data.sf;
-    // v6.1.15: reopen a box holding a restored query/filter (no focus).
+    // v6.1.15: reopen a box holding a restored query (no focus).
     if (q && data.q) openFindBox('key', false);
-    if (sf && data.sf) openFindBox('server', false);
   }
   if (url === '/settings' && SERVERS.length) {
     // v4.2: the dashboard already fetched the server list — show real
