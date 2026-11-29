@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.12"
+APP_VERSION = "6.2.13"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -157,6 +157,36 @@ def ensure_schema():
                             "AND first_seen=0", (pre7j[0], _n))
                 db.execute("INSERT OR IGNORE INTO meta(key, value) "
                            "VALUES('soldkey_backfill_nov29', '1')")
+            # v6.2.13: one-time stamp repair — v6.2.10's
+            # ensure_created_stamps wrote every live 3X-UI key into
+            # panel_keys with source='add' and created_at=now (770 rows
+            # in 8 clusters on Nov 30 morning), so sold_created_map
+            # counted them all as today's sales (admin 138 / SBH 298 /
+            # WWW 121 at 05:35 with zero real sales). A stamp cluster
+            # is 2+ rows on one server sharing one created_at second
+            # at/after the v6.2.10 install (Nov 30 03:05 MM =
+            # 1795980300): opening a server page stamps ALL its live
+            # keys at once, while a real panel creation is 1 row in
+            # its own second. Verified live before shipping (05:46
+            # backup): 8 clusters of 36-134 rows, zero groups of
+            # 2-35 in the window — no real creation can be caught by
+            # this. Lone single rows stay 'add' (a real single
+            # creation, or at most 1 phantom from a 1-key server).
+            # Real 'add' rows (incl. the Nov 29 backfill) are
+            # untouched.
+            if not db.execute(
+                    "SELECT value FROM meta WHERE key="
+                    "'soldkey_stamp_repair_v6213'").fetchone():
+                db.execute(
+                    "UPDATE panel_keys SET source='stamp' "
+                    "WHERE source='add' AND created_at>=1795980300 "
+                    "AND (server_id, created_at) IN ("
+                    "SELECT server_id, created_at FROM panel_keys "
+                    "WHERE created_at>=1795980300 "
+                    "GROUP BY server_id, created_at "
+                    "HAVING COUNT(*)>=2)")
+                db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                           "VALUES('soldkey_stamp_repair_v6213', '1')")
             db.commit()
         finally:
             db.close()
@@ -390,10 +420,14 @@ def swap_names(server_id):
 def sold_created_map(server_id):
     """name -> created_at (unix) for keys this panel created as SALES.
     Swap replacements (source='swap') are left out — a swap is a new
-    key for an existing customer, not a sale."""
+    key for an existing customer, not a sale. v6.2.13: first-sight
+    stamps (source='stamp', written by ensure_created_stamps for the
+    Newest sort) are left out too — a stamp is an observation, not a
+    sale; counting them flooded TODAY'S SOLD KEY with 770 phantom
+    sales on Nov 30 (admin 138 / SBH 298 / WWW 121, zero real)."""
     rows = get_db().execute(
         "SELECT name, created_at FROM panel_keys WHERE server_id=? "
-        "AND source <> 'swap'", (server_id,)).fetchall()
+        "AND source='add'", (server_id,)).fetchall()
     return {r["name"]: r["created_at"] for r in rows}
 
 
@@ -436,7 +470,17 @@ def ensure_first_seen(server_id, live_names):
     seen after that get first_seen=now. Rows for deleted keys are
     pruned, so a deleted + recreated name is stamped fresh. Marzban
     servers never call this — their users carry a real created_at.
-    Returns the name -> first_seen map for the server."""
+    v6.2.13: two guards. (1) An EMPTY live list seeds/prunes
+    nothing — a zero-client answer is far more likely a fetch
+    glitch than a server with no keys, and seeding on it sets the
+    flag with zero rows; that broken state (flag set, no rows) was
+    found live on Nov 30 on 6 servers (KHP-PRE1, SBH-PREMIUM1/2,
+    SBH-JP-PREMIUM, WWW-PREMIUM/3), and every later scan then
+    stamped ALL their live keys first_seen=now — the second flood
+    behind admin 138 / SBH 298 / WWW 121. (2) If the flag is set
+    but the server has NO rows at all, re-seed with 0 — that repairs
+    the broken state on the next scan. Returns the name ->
+    first_seen map for the server."""
     db = get_db()
     meta_key = "soldkey_seeded_%d" % server_id
     seeded = db.execute("SELECT value FROM meta WHERE key=?",
@@ -447,11 +491,19 @@ def ensure_first_seen(server_id, live_names):
     # panel-created keys are tracked in panel_keys (incl. swaps, which
     # the sold box must never count), so stamping them here would let a
     # swap leak back into today's list through the fallback chain.
+    # v6.2.13: only REAL panel rows count as "created here" (source
+    # 'add'/'swap') — a first-sight stamp (source='stamp') is just an
+    # observation, so a TG/direct-panel key whose server page was
+    # opened first still gets its first_seen stamp and counts.
     panel_names = {r["name"] for r in db.execute(
-        "SELECT name FROM panel_keys WHERE server_id=?",
+        "SELECT name FROM panel_keys WHERE server_id=? "
+        "AND source IN ('add', 'swap')",
         (server_id,)).fetchall()}
     live = {n for n in live if n not in panel_names}
-    if not seeded:
+    if not live:
+        return {}
+    existing = first_seen_map(server_id)
+    if not seeded or not existing:
         for n in live:
             db.execute("INSERT OR IGNORE INTO key_first_seen "
                        "(server_id, name, first_seen) VALUES (?, ?, 0)",
@@ -460,7 +512,6 @@ def ensure_first_seen(server_id, live_names):
                    (meta_key,))
         db.commit()
         return {n: 0 for n in live}
-    existing = first_seen_map(server_id)
     for n in live:
         if n not in existing:
             db.execute("INSERT INTO key_first_seen "
@@ -480,14 +531,17 @@ def ensure_created_stamps(server_id, live_names):
     every live key — not just keys created through this panel. For
     each live name with no panel_keys row, INSERT created_at=now
     (INSERT OR IGNORE — a panel-created key's true time is never
-    overwritten). Rows for names no longer live are pruned, so a
-    direct-panel rename re-stamps as newest on the next load
-    ("re-issued" view) and a deleted + recreated name is fresh.
-    Marzban servers NEVER call this — their users carry a real
-    created_at, and a stamp here would override it (api_clients
-    prefers the panel value). Called only from api_clients, after a
-    successful fetch — the comparator lives only on the server page,
-    so the dashboard/search paths need no stamps."""
+    overwritten). v6.2.13: stamps carry source='stamp', NEVER 'add' —
+    a stamp is an observation for the Newest sort, not a sale; with
+    'add' they flooded TODAY'S SOLD KEY (770 phantom sales Nov 30).
+    Rows for names no longer live are pruned, so a direct-panel
+    rename re-stamps as newest on the next load ("re-issued" view)
+    and a deleted + recreated name is fresh. Marzban servers NEVER
+    call this — their users carry a real created_at, and a stamp here
+    would override it (api_clients prefers the panel value). Called
+    only from api_clients, after a successful fetch — the comparator
+    lives only on the server page, so the dashboard/search paths need
+    no stamps."""
     db = get_db()
     now = int(time.time())
     live = set(live_names)
@@ -498,7 +552,7 @@ def ensure_created_stamps(server_id, live_names):
         if n not in existing:
             db.execute("INSERT OR IGNORE INTO panel_keys"
                        "(server_id, name, created_at, source) "
-                       "VALUES(?, ?, ?, 'add')", (server_id, n, now))
+                       "VALUES(?, ?, ?, 'stamp')", (server_id, n, now))
     for n in existing:
         if n not in live:
             db.execute("DELETE FROM panel_keys "
