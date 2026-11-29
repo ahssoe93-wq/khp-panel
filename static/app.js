@@ -106,6 +106,29 @@ let EXP_COUNTS = {};
 // failed). Null/missing = unknown — the row shows no count, never
 // a fake number. Refreshed with the overview every 60s.
 let OV_PER_SERVER_ONLINE = null;
+// v6.2.2: TODAY'S SALES VPS — the reseller's picks for today
+// (Asia/Yangon date, from /api/today-sales). SALES is the pick list;
+// applySalesToServers() stamps s.sale_today on every SERVERS entry,
+// so the SALE badge renders on server rows in the country groups
+// (reseller dashboard AND the admin's OTHERS' view) and the box.
+// The 60s refresh re-fetches the set, so a pick made on another
+// device shows up without a reload. SALES_LOADED gates the count:
+// before the first fetch the box says "Loading…" — never a fake 0.
+let SALES = [], SALES_DATE = '', SALES_LOADED = false;
+function applySalesToServers() {
+  const ids = new Set(SALES.map(s => s.id));
+  SERVERS.forEach(s => { s.sale_today = ids.has(s.id); });
+}
+async function loadSales() {
+  try {
+    const j = await api('/api/today-sales');
+    SALES = j.servers || [];
+    SALES_DATE = j.date || '';
+    SALES_LOADED = true;
+    applySalesToServers();
+  } catch (e) { /* a failed sales fetch leaves the last known set */ }
+  return SALES;
+}
 // v6.1.1: the three key sections are per-owner now (MY SERVERS / one
 // channel / a reseller's own servers). Each starts COLLAPSED; the
 // choice is remembered on this device, per owner + section.
@@ -207,6 +230,7 @@ async function loadDashboard(force) {
   try {
     const healthP = api('/api/health' + (force ? '?force=1' : '')).catch(() => null);
     const ovP = api('/api/key-overview').catch(() => null);
+    const salesP = loadSales().catch(() => null); // v6.2.2
     const sj = await api('/api/servers');
     SERVERS = sj.servers;
     IS_ADMIN = sj.role === 'admin';
@@ -237,6 +261,12 @@ async function loadDashboard(force) {
     }
     const oj = await ovP;
     if (oj) applyOverview(oj);
+    // v6.2.2: the sale set landed in parallel — stamp the badges +
+    // the box now that SERVERS is the fresh list (loadSales applied
+    // them to the stale list while the fetch was in flight).
+    await salesP;
+    applySalesToServers();
+    renderServers();
     snapshotTab('/dashboard');
   } catch (e) {
     document.getElementById('server-list').innerHTML =
@@ -251,6 +281,7 @@ async function refreshDashboardQuiet() {
   try {
     const healthP = api('/api/health').catch(() => null);
     const ovP = api('/api/key-overview').catch(() => null);
+    const salesP = loadSales().catch(() => null); // v6.2.2
     const h = await healthP;
     if (h) {
       HEALTH = {};
@@ -269,6 +300,11 @@ async function refreshDashboardQuiet() {
     }
     const oj = await ovP;
     if (oj) applyOverview(oj);
+    // v6.2.2: a pick made on another device shows up within 60s —
+    // the sale set is re-fetched on every quiet tick.
+    await salesP;
+    applySalesToServers();
+    renderServers();
     snapshotTab('/dashboard');
   } catch (e) { /* quiet: a failed background tick just tries again next minute */ }
 }
@@ -405,12 +441,16 @@ function serverRowHtml(s) {
   const expN = EXP_COUNTS[s.id] || 0;
   const expHtml = expN ? ' <span class="exp-count">• ' + expN + ' expiring</span>' : '';
   const badges = (s.is_free ? '<span class="badge-free">FREE</span>' : '') +
-    (s.is_sales ? '<span class="badge-sales">SALES</span>' : '');
+    (s.is_sales ? '<span class="badge-sales">SALES</span>' : '') +
+    // v6.2.2: SALE badge — this server is in its owner's picks for
+    // today (Asia/Yangon). Same dark pill everywhere it shows.
+    (s.sale_today ? '<span class="sale-badge">SALE</span>' : '');
   if (online === false) {
     const seen = h.last_seen ? 'last seen ' + fmtTime(h.last_seen) : 'never seen';
     return '<div class="server down">' +
       '<div class="flag">' + flagFor(s.country) + '</div>' +
       '<div class="grow"><b style="font-size:15px">' + esc(s.name) +
+      (s.sale_today ? '<span class="sale-badge">SALE</span>' : '') +
       '<span class="badge-down">DOWN</span></b>' +
       '<div class="muted small">' + '<span style="white-space:nowrap">' + (s.type === 'xui' ? '3X-UI' : 'Marzban') + '</span>' + ' • ' + h.clients + ' clients</div></div>' +
       // v6.1.13: Edit pill is ADMIN-ONLY — resellers never see it on
@@ -735,11 +775,183 @@ function secBodyHtml(owner, which, list, total) {
   }
   return body;
 }
+/* v6.2.2: TODAY'S SALES VPS — reseller-only box directly ABOVE the
+   EXPIRING IN 3 DAYS bar. Works like the TOTAL bars: tapping the bar
+   toggles expand/collapse (no chevron — the user had it removed);
+   the + / − round buttons are separate controls (stopPropagation, so
+   they never toggle the box). Collapsed shows "N servers on sale" +
+   the count badge at the far right edge, like the EXPIRING bars.
+   Expanded shows the picked servers as display-only rows (name +
+   dark SALE pill); tapping a row goes nowhere. The picks are dated
+   Asia/Yangon: each new day the box starts empty until the reseller
+   picks again (rows are never deleted server-side). Admins get no
+   box and no + / − — only the SALE badge on rows (serverRowHtml). */
+function salesCollapsed() {
+  try {
+    return localStorage.getItem('khp_sales_' + BODY_USER + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleSalesBox() {
+  try {
+    localStorage.setItem('khp_sales_' + BODY_USER + '_collapsed',
+      salesCollapsed() ? '0' : '1');
+  } catch (e) {}
+  renderServers();
+}
+function salesRowHtml(s) {
+  return '<div class="sales-row"><span>' + esc(s.name) + '</span>' +
+    '<span class="sale-badge">SALE</span></div>';
+}
+function salesBoxHtml() {
+  if (IS_ADMIN) return '';
+  const n = SALES.length;
+  const open = !salesCollapsed();
+  const sub = SALES_LOADED
+    ? n + ' server' + (n === 1 ? '' : 's') + ' on sale'
+    : 'Loading…';
+  const badge = SALES_LOADED ? '<span class="badge-sale">' + n + '</span>' : '';
+  // the + / − buttons live INSIDE the green bar, pulled back from
+  // its right edge; the count badge sits OUTSIDE the bar, like the
+  // EXPIRING bars' badges (v6.1.13 pattern).
+  let html = '<div class="sec-head sales-head' + (open ? ' sales-open' : '') +
+    '" onclick="toggleSalesBox()">' +
+    '<h2 class="sec sec-sale"><span class="sales-titles">' +
+    '<span class="sales-title">Today\'s Sales VPS</span>' +
+    '<span class="sales-sub">' + sub + '</span></span>' +
+    '<span class="sales-actions">' +
+    '<button type="button" class="sales-round" aria-label="Add servers to today\'s sale" onclick="event.stopPropagation();openSalesAdd()">+</button>' +
+    '<button type="button" class="sales-round" aria-label="Remove servers from today\'s sale" onclick="event.stopPropagation();openSalesRemove()">\u2212</button>' +
+    '</span></h2>' + badge + '</div>';
+  if (open) {
+    html += '<div class="sales-list">' +
+      (n ? SALES.map(salesRowHtml).join('') :
+        '<div class="sales-empty">Nothing on sale today yet — tap + to pick servers.</div>') +
+      '</div>';
+  }
+  return html;
+}
+/* v6.2.2: the + / − pickers — plain checkbox lists inside the shared
+   action modal. Add shows ALL of the reseller's own servers grouped
+   by country (SG / JP / TH first, as on the dashboard); servers
+   already on sale are shown disabled, already added. Remove shows
+   ONLY the badged servers. The confirm button counts the selection
+   live ("Add N servers" / "Remove N servers"). */
+let SALES_ADD_SEL = new Set(), SALES_REM_SEL = new Set();
+function salesPickedIds() { return new Set(SALES.map(s => s.id)); }
+function salesGroups(servers) {
+  const groups = {};
+  servers.forEach(s => {
+    const g = s.country || 'Other';
+    (groups[g] = groups[g] || []).push(s);
+  });
+  const order = Object.keys(groups).sort((a, b) => {
+    const ia = COUNTRY_ORDER.indexOf(countryName(a)), ib = COUNTRY_ORDER.indexOf(countryName(b));
+    if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    return a.localeCompare(b);
+  });
+  return order.map(g => ({country: g, items: groups[g]}));
+}
+function salesPickRowHtml(s, kind, disabled, note) {
+  const id = 'sales-pick-' + kind + '-' + s.id;
+  return '<label class="sales-pick-row' + (disabled ? ' is-disabled' : '') + '" for="' + id + '">' +
+    '<input type="checkbox" class="key-check" id="' + id + '" value="' + s.id + '"' +
+    (disabled ? ' disabled' : '') +
+    ' onchange="toggleSalesPick(' + s.id + ', this.checked, \'' + kind + '\')">' +
+    '<span class="sales-pick-name">' + esc(s.name) + '</span>' +
+    '<span class="muted small">' + esc(countryName(s.country)) + ' • ' +
+    (s.type === 'xui' ? '3X-UI' : 'Marzban') + (note ? ' • ' + note : '') + '</span></label>';
+}
+function salesPickGroupsHtml(kind) {
+  const picked = salesPickedIds();
+  const list = kind === 'add'
+    ? SERVERS.slice().sort((a, b) => a.name.localeCompare(b.name))
+    : SALES.slice();
+  if (!list.length) {
+    return '<div class="empty">' + (kind === 'add'
+      ? 'No servers yet.' : 'Nothing on sale today.') + '</div>';
+  }
+  return salesGroups(list).map(g =>
+    '<div class="sales-pick-country"><span class="gflag">' +
+    flagFor(g.country === 'Other' ? '' : g.country) + '</span><b>' +
+    esc(countryName(g.country)) + '</b></div>' +
+    g.items.map(s => kind === 'add'
+      ? salesPickRowHtml(s, 'add', picked.has(s.id), picked.has(s.id) ? 'on sale' : '')
+      : salesPickRowHtml(s, 'rem', false, '')).join('')
+  ).join('');
+}
+function toggleSalesPick(id, on, kind) {
+  const sel = kind === 'add' ? SALES_ADD_SEL : SALES_REM_SEL;
+  if (on) sel.add(id); else sel.delete(id);
+  const btn = document.getElementById('sales-confirm-btn');
+  if (btn) {
+    btn.disabled = sel.size === 0;
+    btn.textContent = (kind === 'add' ? 'Add ' : 'Remove ') + sel.size +
+      ' server' + (sel.size === 1 ? '' : 's');
+  }
+}
+function openSalesAdd() {
+  SALES_ADD_SEL = new Set();
+  openActionModal('Add to today\'s sale',
+    '<p class="muted">Pick the servers on sale today. They get a SALE badge everywhere they show — on this dashboard, on the server page, and in the box below.</p>' +
+    '<div style="height:12px"></div>' +
+    salesPickGroupsHtml('add') +
+    '<div style="height:16px"></div>' +
+    '<button class="btn block" id="sales-confirm-btn" disabled onclick="submitSalesAdd(this)">Add 0 servers</button>' +
+    '<div style="height:10px"></div>' +
+    '<button class="btn ghost block" onclick="closeActionModal()">Cancel</button>');
+}
+function openSalesRemove() {
+  SALES_REM_SEL = new Set();
+  openActionModal('Remove from today\'s sale',
+    '<p class="muted">Only the servers on sale today are listed. Removing takes the SALE badge off everywhere.</p>' +
+    '<div style="height:12px"></div>' +
+    salesPickGroupsHtml('rem') +
+    '<div style="height:16px"></div>' +
+    '<button class="btn danger block" id="sales-confirm-btn" disabled onclick="submitSalesRemove(this)">Remove 0 servers</button>' +
+    '<div style="height:10px"></div>' +
+    '<button class="btn ghost block" onclick="closeActionModal()">Cancel</button>');
+}
+async function submitSalesAdd(btn) {
+  if (!SALES_ADD_SEL.size) return;
+  btn.disabled = true;
+  try {
+    const j = await api('/api/today-sales/add', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({server_ids: [...SALES_ADD_SEL]})});
+    SALES = j.servers || [];
+    SALES_DATE = j.date || SALES_DATE;
+    SALES_LOADED = true;
+    applySalesToServers();
+    closeActionModal();
+    const n = (j.added || []).length;
+    toast('Added ' + n + ' server' + (n === 1 ? '' : 's') + ' to today\'s sale');
+    renderServers();
+  } catch (e) { toast('Failed: ' + e.message); }
+  btn.disabled = false;
+}
+async function submitSalesRemove(btn) {
+  if (!SALES_REM_SEL.size) return;
+  btn.disabled = true;
+  try {
+    const j = await api('/api/today-sales/remove', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({server_ids: [...SALES_REM_SEL]})});
+    SALES = j.servers || [];
+    SALES_DATE = j.date || SALES_DATE;
+    SALES_LOADED = true;
+    applySalesToServers();
+    closeActionModal();
+    const n = (j.removed || []).length;
+    toast('Removed ' + n + ' server' + (n === 1 ? '' : 's') + ' from today\'s sale');
+    renderServers();
+  } catch (e) { toast('Failed: ' + e.message); }
+  btn.disabled = false;
+}
 function ownerSectionsHtml(owner) {
   if (!owner) return '';
   const o = OV_BY_OWNER[owner];
   const totals = o ? o.totals : {expiring_3d: 0, low_gb: 0, expired: 0};
-  return SEC_WHICH.map(which => {
+  return salesBoxHtml() + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     // the payload lists are keyed 'expiring' / 'low_gb' / 'expired',
