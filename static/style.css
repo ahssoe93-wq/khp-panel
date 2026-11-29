@@ -85,7 +85,11 @@ header {
    (JS fitHeaderTitle steps it down from 21px to a 17px floor, so the
    longest name "STH - PREMIUM - KEY" fits at 360px). The ellipsis is
    the safety net if JS never runs. */
-header h1 { color: var(--emerald-ink); font-size: 21px; letter-spacing: 0.5px; line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+header h1 { color: var(--emerald-ink); font-size: 21px; letter-spacing: 0.5px; line-height: 1.1; display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+/* v6.2.11: the name truncates, the version never does — the old
+   whole-h1 ellipsis cut "v6.2.10" to "v6..." on long names
+   ("STH - PREMIUM - KEY"). */
+.hdr-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .hdr-title { min-width: 0; }
 header .sub { color: var(--muted); font-size: 13px; }
 header .spacer { flex: 1; }
@@ -1112,7 +1116,7 @@ html[data-theme="light"] .sold-total .sold-name { color: #b45309; }
    mode; dark ink on light mode (white would vanish on the light
    header). The version shrinks with the name (fitHeaderTitle). */
 .hdr-brand { display: flex; align-items: center; gap: 10px; min-width: 0; cursor: pointer; }
-.hdr-ver { color: #fff; font-size: .85em; font-weight: 700; }
+.hdr-ver { color: #fff; font-size: .85em; font-weight: 700; flex: none; }
 html[data-theme="light"] .hdr-ver { color: #0b1220; }
 /* ITEM 5 — the bottom nav is now ONE floating circular Settings
    button (admin only). The old pill rules (nav-servers / nav-search /
