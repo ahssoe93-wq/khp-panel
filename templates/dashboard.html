@@ -5,8 +5,8 @@
 <div class="stats">
   <div class="stat stat-green"><b class="stat-green" id="stat-servers">–</b><span>Servers online</span></div>
   <div class="stat stat-blue"><b class="stat-blue" id="stat-keys">–</b><span>Active keys</span></div>
-  <div class="stat stat-yellow"><b class="stat-yellow" id="stat-expiring3">–</b><span>Expiring in 3 days</span></div>
-  <div class="stat stat-red"><b class="stat-red" id="stat-expired">–</b><span>Expired keys</span></div>
+  <div class="stat stat-yellow stat-dead"><b class="stat-yellow" id="stat-expiring3">–</b><span>Expiring in 3 days</span></div>
+  <div class="stat stat-red stat-tappable" id="stat-expired-box" role="button" tabindex="0" onclick="return goExpiredSection(event)" onkeydown="if(event.key==='Enter')goExpiredSection(event)" title="Tap to see expired keys"><b class="stat-red" id="stat-expired">–</b><span>Expired keys</span></div>
 </div>
 {# v6.2.1: the online strip is TWO half-width boxes — users online
    now (left, unchanged look) + Down Servers (right, red frame,
@@ -52,6 +52,28 @@
   </div>
   <div class="muted small" style="margin-bottom:10px">Tap a server to open its page</div>
   <div id="down-list"></div>
+</div>
+
+{# v6.2.15 (items 13/14): Messages — inbox (thread list) + 1:1
+   thread, rendered by app.js from /api/messages/*. Opened from the
+   bottom Messages pill. The list shows KHP + (SBH/WWW/Dolly) their
+   group peers; the admin also sees reseller-to-reseller threads
+   (read-only — he can read them, never write in them). #}
+<div id="msg-view" hidden>
+  <div class="msg-head">
+    <button type="button" class="down-back" onclick="msgBack()" aria-label="Back">‹</button>
+    <h2 id="msg-title">Messages</h2>
+    <span class="down-count-badge msg-total-badge" id="msg-total-badge" hidden>0</span>
+  </div>
+  <div id="msg-thread-list"></div>
+  <div id="msg-thread" hidden>
+    <div class="msg-thread-title" id="msg-thread-title">KHP</div>
+    <div id="msg-list"></div>
+    <div class="msg-input-row" id="msg-input-row">
+      <input id="msg-input" type="text" placeholder="Write your message…" autocomplete="off" onkeydown="if(event.key==='Enter')sendMsg()">
+      <button type="button" class="msg-send" onclick="sendMsg()">Send</button>
+    </div>
+  </div>
 </div>
 
 {# v6.1.1: the three per-owner key sections (EXPIRING IN 3 DAYS /
