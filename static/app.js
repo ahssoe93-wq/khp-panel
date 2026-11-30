@@ -517,6 +517,11 @@ function openMessages() {
   if (!view) return;
   if (main) main.hidden = true;
   if (down) down.hidden = true;
+  // v6.2.16 (item 1): the stat cards live OUTSIDE #dash-view, so
+  // they must be hidden here too — the Messages page shows ONLY
+  // Messenger content.
+  const stats = document.querySelector('.stats');
+  if (stats) stats.hidden = true;
   view.hidden = false;
   backToMsgList();
   history.replaceState(null, '', '/dashboard#messages');
@@ -528,6 +533,9 @@ function closeMessages() {
   if (!view) return;
   view.hidden = true;
   if (main) main.hidden = false;
+  const stats = document.querySelector('.stats');
+  if (stats) stats.hidden = false;
+  hideEmojiPicker();
   MSG_STATE = {key: null, peer: null, title: '', writable: true};
   history.replaceState(null, '', '/dashboard');
 }
@@ -551,9 +559,30 @@ async function refreshMsgBadge() {
   } catch (e) { /* badge stays as-is on a failed poll */ }
 }
 let MSG_THREADS = {};
+let MSG_PEERS = [];
+async function renderMsgPeers() {
+  // v6.2.16 (item 5): who the caller may START a chat with — the
+  // admin sees every reseller; a reseller sees KHP + their group
+  // peers. Tapping a peer opens a fresh 1:1 thread (the key is
+  // derived from the two usernames, exactly as the server does).
+  const wrap = document.getElementById('msg-peer-list');
+  if (!wrap) return;
+  try {
+    const j = await api('/api/messages/peers');
+    MSG_PEERS = j.peers || [];
+    if (!MSG_PEERS.length) { wrap.innerHTML = ''; return; }
+    wrap.innerHTML = '<div class="msg-sec-label">' +
+      (IS_ADMIN ? 'Message a reseller' : 'Message') + '</div>' +
+      MSG_PEERS.map((p, i) =>
+        '<button type="button" class="msg-thread-row" onclick="openNewMsgThread(' + i + ')">' +
+        '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(p.display_name) + '</span><br>' +
+        '<span class="msg-thread-preview">Tap to start a chat</span></span></button>').join('');
+  } catch (e) { wrap.innerHTML = ''; }
+}
 async function renderMsgThreads() {
   const list = document.getElementById('msg-thread-list');
   if (!list) return;
+  await renderMsgPeers();
   try {
     const j = await api('/api/messages/threads');
     const threads = j.threads || [];
@@ -565,7 +594,7 @@ async function renderMsgThreads() {
         (IS_ADMIN ? '' : '<button type="button" class="btn block" onclick="openNewKHPThread()">Message KHP</button>');
       return;
     }
-    list.innerHTML = threads.map(t =>
+    list.innerHTML = '<div class="msg-sec-label">Chats</div>' + threads.map(t =>
       '<button type="button" class="msg-thread-row" onclick="openMsgThread(\'' + esc(t.key) + '\')">' +
       '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(t.title) + '</span><br>' +
       '<span class="msg-thread-preview">' + esc(t.last_sender) + ': ' + esc(t.last_body) + '</span></span>' +
@@ -577,10 +606,14 @@ async function renderMsgThreads() {
 }
 function backToMsgList() {
   MSG_STATE = {key: null, peer: null, title: '', writable: true};
+  hideEmojiPicker();
+  clearMsgFile();
   const list = document.getElementById('msg-thread-list');
+  const peerList = document.getElementById('msg-peer-list');
   const thread = document.getElementById('msg-thread');
   const title = document.getElementById('msg-title');
   if (list) list.hidden = false;
+  if (peerList) peerList.hidden = false;
   if (thread) thread.hidden = true;
   if (title) title.textContent = 'Messages';
   renderMsgThreads();
@@ -596,6 +629,7 @@ async function openMsgThread(key) {
   const peer = (key.split('|').filter(p => p !== BODY_USER)[0]) || 'admin';
   MSG_STATE = {key: key, peer: peer, title: title, writable: writable};
   const list = document.getElementById('msg-thread-list');
+  const peerList = document.getElementById('msg-peer-list');
   const thread = document.getElementById('msg-thread');
   const titleEl = document.getElementById('msg-title');
   const threadTitle = document.getElementById('msg-thread-title');
@@ -603,6 +637,7 @@ async function openMsgThread(key) {
   const msgList = document.getElementById('msg-list');
   if (!thread) return;
   if (list) list.hidden = true;
+  if (peerList) peerList.hidden = true;
   thread.hidden = false;
   if (titleEl) titleEl.textContent = 'Messages';
   if (threadTitle) threadTitle.textContent = title;
@@ -617,24 +652,52 @@ async function openMsgThread(key) {
     if (msgList) msgList.innerHTML = '<div class="msg-empty">Could not load this thread: ' + esc(e.message) + '</div>';
   }
 }
-function openNewKHPThread() {
-  // No messages with KHP yet — an empty thread, ready to send. The
-  // real thread key is derived server-side from sender + peer on
-  // the first send.
-  MSG_STATE = {key: 'admin|KHP', peer: 'admin', title: 'KHP', writable: true};
+function openNewMsgThread(idx) {
+  // v6.2.16 (item 5): tap a peer in the "Message a reseller" list.
+  const p = MSG_PEERS[idx];
+  if (!p) return;
+  openNewThread(p.username, p.display_name);
+}
+function openNewThread(peer, title) {
+  // No messages with this peer yet — an empty thread, ready to send.
+  // The thread key is the two usernames sorted, exactly as the
+  // server derives it (thread_key_for), so the first send lands in
+  // the right thread with no synthetic key.
+  const key = [BODY_USER, peer].sort().join('|');
+  MSG_STATE = {key: key, peer: peer, title: title, writable: true};
   const list = document.getElementById('msg-thread-list');
+  const peerList = document.getElementById('msg-peer-list');
   const thread = document.getElementById('msg-thread');
   const threadTitle = document.getElementById('msg-thread-title');
   const inputRow = document.getElementById('msg-input-row');
   const msgList = document.getElementById('msg-list');
   if (!thread) return;
   if (list) list.hidden = true;
+  if (peerList) peerList.hidden = true;
   thread.hidden = false;
-  if (threadTitle) threadTitle.textContent = 'KHP';
+  if (threadTitle) threadTitle.textContent = title;
   if (inputRow) inputRow.style.display = '';
   if (msgList) msgList.innerHTML = '';
   const inp = document.getElementById('msg-input');
   if (inp) inp.focus();
+}
+function openNewKHPThread() {
+  openNewThread('admin', 'KHP');
+}
+function linkifyText(s) {
+  // v6.2.16 (item 6): pasted links become clickable (new tab).
+  // Escape first, then linkify — the href is built from the escaped
+  // text, so a URL with & stays correct (&amp; in the attribute).
+  // Trailing punctuation (.,;:!?) is kept out of the link.
+  return esc(s).replace(/https?:\/\/[^\s<>"']+/g, function (u) {
+    let tail = '';
+    while (u.length && /[.,;:!?]/.test(u[u.length - 1])) {
+      tail = u[u.length - 1] + tail;
+      u = u.slice(0, -1);
+    }
+    if (!u) return tail;
+    return '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>' + tail;
+  });
 }
 function renderMsgList(messages) {
   const msgList = document.getElementById('msg-list');
@@ -642,26 +705,109 @@ function renderMsgList(messages) {
   if (!messages.length) { msgList.innerHTML = '<div class="msg-empty">No messages yet.</div>'; return; }
   msgList.innerHTML = messages.map(m => {
     const mine = m.sender === BODY_USER;
-    return '<div class="msg-bubble ' + (mine ? 'mine' : 'theirs') + '">' + esc(m.body) + '</div>' +
+    let media = '';
+    if (m.attach_kind === 'photo' && m.attach_url) {
+      media = '<a href="' + esc(m.attach_url) + '" target="_blank" rel="noopener"><img class="msg-img" src="' + esc(m.attach_url) + '" alt="Photo"></a>';
+    } else if (m.attach_kind === 'video' && m.attach_url) {
+      media = '<video class="msg-video" src="' + esc(m.attach_url) + '" controls preload="metadata"></video>';
+    }
+    const text = m.body ? '<div>' + linkifyText(m.body) + '</div>' : '';
+    return '<div class="msg-bubble ' + (mine ? 'mine' : 'theirs') + '">' + media + text + '</div>' +
       '<div class="msg-time">' + (mine ? 'You' : esc(m.sender_name)) + ' • ' + fmtMsgTime(m.created_at) + '</div>';
   }).join('');
   msgList.scrollTop = msgList.scrollHeight;
 }
+/* v6.2.16 (items 6-7): photo/video attach + emoji picker. The
+   picked file rides with the caption in one multipart POST to
+   /api/messages/upload; text-only sends keep the old JSON path. */
+let MSG_FILE = null;
+const MSG_EMOJIS = ['😀', '😄', '😂', '🤣', '🙂', '😉', '😊', '😍', '😘', '🥰',
+  '😎', '🤔', '😅', '😢', '😭', '😡', '😴', '😇', '🤗', '👍', '👎', '🙏',
+  '👏', '🙌', '🤝', '🔥', '❤️', '💯', '🎉', '✅', '❌'];
+function fmtFileSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+}
+function onMsgFilePicked(input) {
+  const f = input && input.files ? input.files[0] : null;
+  MSG_FILE = f || null;
+  const prev = document.getElementById('msg-attach-preview');
+  if (prev) {
+    if (MSG_FILE) {
+      prev.hidden = false;
+      prev.innerHTML = '<span>' + esc(MSG_FILE.name) + ' • ' + fmtFileSize(MSG_FILE.size) + '</span>' +
+        '<button type="button" class="msg-attach-x" onclick="clearMsgFile()" aria-label="Remove attachment">×</button>';
+    } else {
+      prev.hidden = true;
+      prev.innerHTML = '';
+    }
+  }
+}
+function clearMsgFile() {
+  MSG_FILE = null;
+  const inp = document.getElementById('msg-file');
+  if (inp) inp.value = '';
+  const prev = document.getElementById('msg-attach-preview');
+  if (prev) { prev.hidden = true; prev.innerHTML = ''; }
+}
+function toggleEmojiPicker() {
+  const panel = document.getElementById('msg-emoji-panel');
+  if (!panel) return;
+  if (panel.hidden) {
+    if (!panel.dataset.built) {
+      panel.innerHTML = MSG_EMOJIS.map(e =>
+        '<button type="button" class="msg-emoji-btn" onclick="insertMsgEmoji(\'' + e + '\')">' + e + '</button>').join('');
+      panel.dataset.built = '1';
+    }
+    panel.hidden = false;
+  } else {
+    panel.hidden = true;
+  }
+}
+function hideEmojiPicker() {
+  const panel = document.getElementById('msg-emoji-panel');
+  if (panel) panel.hidden = true;
+}
+function insertMsgEmoji(e) {
+  const inp = document.getElementById('msg-input');
+  if (!inp) return;
+  const s = inp.selectionStart || 0;
+  const en = inp.selectionEnd || 0;
+  inp.value = inp.value.slice(0, s) + e + inp.value.slice(en);
+  inp.focus();
+  const pos = s + e.length;
+  try { inp.setSelectionRange(pos, pos); } catch (err) { /* old browsers */ }
+}
 async function sendMsg() {
   const inp = document.getElementById('msg-input');
-  if (!inp || !inp.value.trim()) return;
-  const body = inp.value.trim();
-  inp.value = '';
+  const body = inp ? inp.value.trim() : '';
+  if (!MSG_FILE && !body) return;
+  const peer = MSG_STATE.peer;
+  const file = MSG_FILE;
+  if (inp) inp.value = '';
+  hideEmojiPicker();
   try {
-    const j = await api('/api/messages/send', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({peer: MSG_STATE.peer, body: body})});
-    // The synthetic 'admin|KHP' key becomes the real thread key.
-    if (MSG_STATE.key === 'admin|KHP' && j.key) MSG_STATE.key = j.key;
+    let j;
+    if (file) {
+      const fd = new FormData();
+      fd.append('peer', peer);
+      fd.append('caption', body);
+      fd.append('file', file);
+      const r = await fetch('/api/messages/upload', {method: 'POST', credentials: 'same-origin', body: fd});
+      j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    } else {
+      j = await api('/api/messages/send', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({peer: peer, body: body})});
+    }
+    clearMsgFile();
+    if (j.key) MSG_STATE.key = j.key;
     const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
     renderMsgList(j2.messages || []);
     refreshMsgBadge();
-  } catch (e) { toast('Send failed: ' + e.message); inp.value = body; }
+  } catch (e) { toast('Send failed: ' + e.message); if (inp) inp.value = body; }
 }
 function startMsgTimer() {
   if (MSG_TIMER) { clearInterval(MSG_TIMER); MSG_TIMER = null; }
@@ -1323,9 +1469,9 @@ function renderSoldKeyBox() {
     '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
     (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
     '<span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
-    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">‹</button>' +
+    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
     '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
-    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">›</button></span>' +
+    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
     badge + '</h2></div>';
   if (open) {
     const buyers = day ? (day.buyers || []) : [];
