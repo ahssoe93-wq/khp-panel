@@ -55,10 +55,14 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.15"
+APP_VERSION = "6.2.16"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
+# v6.2.16 (item 6): hard cap on request bodies — the message upload
+# is the only file upload in the app (video max 50MB); anything
+# bigger is rejected with 413 before the view runs.
+app.config["MAX_CONTENT_LENGTH"] = 55 * 1024 * 1024
 
 # ---------------------------------------------------------------- secrets
 from cryptography.fernet import Fernet  # noqa: E402
@@ -398,6 +402,21 @@ _SCHEMA_HEALED = set()
 _SCHEMA_LOCK = threading.Lock()
 
 
+def _ensure_message_attach_cols(db):
+    """v6.2.16 (item 6): photo/video attachments on messages. Adds the
+    attach columns to panel_messages on old DBs (fresh DBs get them
+    from the CREATE TABLE below — same shape, no duplicate). Guarded
+    by PRAGMA table_info so it is a no-op on the second call."""
+    cols = {r[1] for r in db.execute(
+        "PRAGMA table_info(panel_messages)").fetchall()}
+    for col, ddl in (("attach_kind", "TEXT"),
+                     ("attach_path", "TEXT"),
+                     ("attach_name", "TEXT")):
+        if col not in cols:
+            db.execute("ALTER TABLE panel_messages ADD COLUMN %s %s"
+                       % (col, ddl))
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -428,11 +447,15 @@ def ensure_schema():
                               recipient TEXT NOT NULL,
                               body TEXT NOT NULL,
                               created_at INTEGER NOT NULL,
-                              is_read INTEGER NOT NULL DEFAULT 0)""")
+                              is_read INTEGER NOT NULL DEFAULT 0,
+                              attach_kind TEXT,
+                              attach_path TEXT,
+                              attach_name TEXT)""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread "
                        "ON panel_messages(thread_key, id)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_messages_recip "
                        "ON panel_messages(recipient, is_read)")
+            _ensure_message_attach_cols(db)
             db.execute("""CREATE TABLE IF NOT EXISTS message_reads (
                               thread_key TEXT NOT NULL,
                               username TEXT NOT NULL,
@@ -686,11 +709,15 @@ def init_db():
                       recipient TEXT NOT NULL,
                       body TEXT NOT NULL,
                       created_at INTEGER NOT NULL,
-                      is_read INTEGER NOT NULL DEFAULT 0)""")
+                      is_read INTEGER NOT NULL DEFAULT 0,
+                      attach_kind TEXT,
+                      attach_path TEXT,
+                      attach_name TEXT)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread "
                "ON panel_messages(thread_key, id)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_recip "
                "ON panel_messages(recipient, is_read)")
+    _ensure_message_attach_cols(db)
     db.execute("""CREATE TABLE IF NOT EXISTS message_reads (
                       thread_key TEXT NOT NULL,
                       username TEXT NOT NULL,
@@ -3830,6 +3857,74 @@ def api_delete_user(username):
 CHAT_GROUP = {"sbh04", "www93", "mk10"}
 
 
+# v6.2.16 (item 6): photo/video attachments on messages. Files live
+# on disk next to the DB (never in the repo — git pull must not
+# touch them), under random names, and are served ONLY through the
+# authenticated /api/messages/file/<id> route below — never a public
+# static path. MIME is sniffed from magic bytes, never the filename.
+MSG_UPLOAD_DIR = os.path.join(BASE_DIR, "uploads", "messages")
+MSG_PHOTO_MAX = 10 * 1024 * 1024
+MSG_VIDEO_MAX = 50 * 1024 * 1024
+MSG_BACKUP_MAX = 100 * 1024 * 1024
+
+
+def _sniff_media(head):
+    """(kind, ext) for image/video magic bytes, else None. JPEG, PNG,
+    GIF, WebP, WebM, MP4, MOV. A renamed .exe/.zip/text file fails —
+    the extension is never trusted."""
+    if head[:3] == b"\xff\xd8\xff":
+        return ("photo", "jpg")
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return ("photo", "png")
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return ("photo", "gif")
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ("photo", "webp")
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return ("video", "webm")
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        if head[8:12] in (b"isom", b"iso2", b"mp41", b"mp42",
+                          b"avc1", b"dash"):
+            return ("video", "mp4")
+        if head[8:12] == b"qt  ":
+            return ("video", "mov")
+    return None
+
+
+_MSG_MIME = {("photo", "jpg"): "image/jpeg",
+             ("photo", "png"): "image/png",
+             ("photo", "gif"): "image/gif",
+             ("photo", "webp"): "image/webp",
+             ("video", "mp4"): "video/mp4",
+             ("video", "webm"): "video/webm",
+             ("video", "mov"): "video/quicktime"}
+
+
+def _msg_preview(body, attach_kind):
+    """Thread-list preview: the caption when there is one, else the
+    attachment type (a photo-only message previews as 'Photo')."""
+    if (body or "").strip():
+        return body.strip()
+    if attach_kind == "photo":
+        return "Photo"
+    if attach_kind == "video":
+        return "Video"
+    return ""
+
+
+def _msg_row_json(r):
+    """One panel_messages row -> the JSON a thread renders. attach_url
+    is present only when the row carries an attachment."""
+    d = {"id": r["id"], "sender": r["sender"],
+         "sender_name": _display_of(r["sender"]),
+         "body": r["body"] or "", "created_at": r["created_at"]}
+    kind = r["attach_kind"] if "attach_kind" in r.keys() else None
+    if kind in ("photo", "video"):
+        d["attach_kind"] = kind
+        d["attach_url"] = "/api/messages/file/%d" % r["id"]
+    return d
+
+
 def thread_key_for(a, b):
     return "|".join(sorted([a, b]))
 
@@ -3932,9 +4027,32 @@ def api_messages_unread():
         "SELECT DISTINCT thread_key FROM panel_messages").fetchall()]
     total = 0
     for k in keys:
+        if len(k.split("|")) != 2:
+            continue  # v6.2.16: same malformed-key guard as threads
         if me["role"] == "admin" or me["username"] in k.split("|"):
             total += _thread_unread(db, k, me["username"])
     return jsonify({"ok": True, "unread": total})
+
+
+@app.route("/api/messages/peers")
+@login_required
+def api_messages_peers():
+    """v6.2.16 (item 5): users the caller may START a 1:1 thread with.
+    Admin: every reseller. Reseller: KHP + their CHAT_GROUP peers
+    (STH/X/MT see KHP only). can_message() is the only gate — the
+    username always comes from the users table, never the request."""
+    me = current_user()
+    out = []
+    for u in list_users():
+        if u["username"] == me["username"]:
+            continue
+        if not can_message(me["username"], u["username"]):
+            continue
+        out.append({"username": u["username"],
+                    "display_name": _display_of(u["username"]),
+                    "role": u["role"]})
+    out.sort(key=lambda p: p["display_name"].lower())
+    return jsonify({"ok": True, "peers": out})
 
 
 @app.route("/api/messages/threads")
@@ -3956,7 +4074,8 @@ def api_messages_threads():
         if me["role"] != "admin" and me["username"] not in parts:
             continue
         last = db.execute(
-            "SELECT id, sender, body, created_at FROM panel_messages "
+            "SELECT id, sender, body, created_at, attach_kind "
+            "FROM panel_messages "
             "WHERE thread_key=? ORDER BY id DESC LIMIT 1",
             (k,)).fetchone()
         if not last:
@@ -3971,7 +4090,8 @@ def api_messages_threads():
                                  _display_of(parts[1]))
             writable = False
         out.append({"key": k, "title": title,
-                    "last_body": last["body"],
+                    "last_body": _msg_preview(last["body"],
+                                             last["attach_kind"]),
                     "last_at": last["created_at"],
                     "last_sender": _display_of(last["sender"]),
                     "unread": _thread_unread(db, k, me["username"]),
@@ -3994,18 +4114,15 @@ def api_messages_thread(key):
         return jsonify({"ok": False, "error": "not your thread"}), 403
     db = get_db()
     rows = db.execute(
-        "SELECT id, sender, body, created_at FROM panel_messages "
+        "SELECT id, sender, body, created_at, attach_kind, attach_path "
+        "FROM panel_messages "
         "WHERE thread_key=? ORDER BY id ASC LIMIT 500",
         (key,)).fetchall()
     _mark_thread_read(db, key, me["username"])
     db.commit()
     writable = me["username"] in parts
     return jsonify({"ok": True, "key": key, "writable": writable,
-                    "messages": [{
-                        "id": r["id"], "sender": r["sender"],
-                        "sender_name": _display_of(r["sender"]),
-                        "body": r["body"],
-                        "created_at": r["created_at"]} for r in rows]})
+                    "messages": [_msg_row_json(r) for r in rows]})
 
 
 @app.route("/api/messages/send", methods=["POST"])
@@ -4039,6 +4156,109 @@ def api_messages_send():
         (key, me["username"], peer, body, int(time.time())))
     db.commit()
     return jsonify({"ok": True, "id": cur.lastrowid, "key": key})
+
+
+@app.route("/api/messages/upload", methods=["POST"])
+@login_required
+def api_messages_upload():
+    """v6.2.16 (item 6): send a photo/video with an optional caption.
+    Multipart form: peer, caption (optional), file (required). Same
+    can_message() pairs as text; the file is sniffed by magic bytes
+    (never the extension), size-capped per kind, and stored under a
+    random name — the caller's filename is kept only as a display
+    label, never used as a path."""
+    me = current_user()
+    peer = (request.form.get("peer") or "").strip()
+    caption = (request.form.get("caption") or "").strip()
+    if len(caption) > 2000:
+        return jsonify({"ok": False,
+                        "error": "caption too long"}), 400
+    if peer != "admin" and not get_user(peer):
+        return jsonify({"ok": False, "error": "unknown user"}), 400
+    if not can_message(me["username"], peer):
+        return jsonify({"ok": False,
+                        "error": "cannot message this user"}), 403
+    f = request.files.get("file")
+    if f is None or not f.filename:
+        return jsonify({"ok": False, "error": "no file"}), 400
+    head = f.read(16)
+    sniffed = _sniff_media(head)
+    if sniffed is None:
+        return jsonify({"ok": False,
+                        "error": "not a photo or video"}), 400
+    kind, ext = sniffed
+    cap = MSG_PHOTO_MAX if kind == "photo" else MSG_VIDEO_MAX
+    os.makedirs(MSG_UPLOAD_DIR, exist_ok=True)
+    name = secrets.token_hex(16) + "." + ext
+    path = os.path.join(MSG_UPLOAD_DIR, name)
+    total = 0
+    try:
+        with open(path, "wb") as out:
+            out.write(head)
+            total += len(head)
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    raise ValueError("file too large")
+                out.write(chunk)
+    except ValueError:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return jsonify({"ok": False, "error": "file too large"}), 413
+    except Exception:  # noqa: BLE001
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return jsonify({"ok": False, "error": "upload failed"}), 500
+    label = os.path.basename(f.filename or "")[:100]
+    key = thread_key_for(me["username"], peer)
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO panel_messages(thread_key, sender, recipient, "
+        "body, created_at, is_read, attach_kind, attach_path, "
+        "attach_name) VALUES(?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        (key, me["username"], peer, caption, int(time.time()),
+         kind, name, label))
+    db.commit()
+    return jsonify({"ok": True, "id": cur.lastrowid, "key": key,
+                    "attach_url": "/api/messages/file/%d" % cur.lastrowid})
+
+
+@app.route("/api/messages/file/<int:mid>")
+@login_required
+def api_messages_file(mid):
+    """v6.2.16 (item 6): serve one attachment inline. Login required;
+    the caller must belong to the thread (or be the admin). The stored
+    path is a bare random filename we wrote — any separator in it is
+    rejected, so no traversal is possible. Never a public static path."""
+    me = current_user()
+    db = get_db()
+    r = db.execute(
+        "SELECT id, thread_key, attach_kind, attach_path, attach_name "
+        "FROM panel_messages WHERE id=?", (mid,)).fetchone()
+    if not r or not r["attach_path"]:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    parts = r["thread_key"].split("|")
+    if me["role"] != "admin" and me["username"] not in parts:
+        return jsonify({"ok": False, "error": "not your file"}), 403
+    if "/" in r["attach_path"] or "\\" in r["attach_path"]:
+        return jsonify({"ok": False, "error": "not found"}), 404
+    path = os.path.join(MSG_UPLOAD_DIR, r["attach_path"])
+    if not os.path.isfile(path):
+        return jsonify({"ok": False, "error": "file gone"}), 404
+    ext = os.path.splitext(r["attach_path"])[1].lstrip(".").lower()
+    mtype = _MSG_MIME.get((r["attach_kind"], ext),
+                          "application/octet-stream")
+    resp = send_file(path, mimetype=mtype, as_attachment=False,
+                     download_name=r["attach_name"] or "file")
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
 
 
 # ---------------------------------------------------------------- bulk server import (v6, Super Admin only)
@@ -4187,10 +4407,29 @@ def create_backup():
                         now, MM).strftime("%Y-%m-%d %H:%M:%S"),
                     "servers": servers, "users": users,
                     "db_sha256": db_sha}
+        # v6.2.16 (item 6): message photo/video attachments live on
+        # disk next to the DB — include them when they are small
+        # (<= 100MB total). Over that, the zip stays a DB-only restore
+        # and the manifest says so (uploads must then be copied back
+        # by hand).
+        up_files, up_bytes = [], 0
+        if os.path.isdir(MSG_UPLOAD_DIR):
+            for fn in sorted(os.listdir(MSG_UPLOAD_DIR)):
+                fp = os.path.join(MSG_UPLOAD_DIR, fn)
+                if os.path.isfile(fp):
+                    up_files.append(fn)
+                    up_bytes += os.path.getsize(fp)
+        manifest["uploads_included"] = up_bytes <= MSG_BACKUP_MAX
+        manifest["uploads_files"] = len(up_files)
+        manifest["uploads_bytes"] = up_bytes
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(tmp_db, "khp_panel.db")
             z.write(SECRET_KEY_PATH, "secret.key")
             z.writestr("manifest.json", json.dumps(manifest, indent=2))
+            if manifest["uploads_included"]:
+                for fn in up_files:
+                    z.write(os.path.join(MSG_UPLOAD_DIR, fn),
+                            "uploads/messages/" + fn)
         os.remove(tmp_db)
         keep = sorted(f for f in os.listdir(BACKUP_DIR)
                       if BACKUP_NAME_RE.match(f))
