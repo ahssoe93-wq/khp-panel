@@ -523,7 +523,7 @@ function refreshMsgThread() {
   if (!MSG_STATE.key) return Promise.resolve();
   return api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key))
     .then(function (j) {
-      renderMsgList(j.messages || [], j.peer_last_read_at || 0);
+      renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0);
       MSG_TYPING = !!j.peer_typing;
       if (typeof updateMsgTyping === 'function') updateMsgTyping();
     }).catch(function () {});
@@ -719,6 +719,81 @@ let MSG_STATE = {key: null, peer: null, title: '', writable: true};
 function newBadgeHtml(c) {
   return c && c.is_new ? '<span class="pill-new">New</span>' : '';
 }
+/* v6.2.21 (item 7b): the LIFECYCLE badge — it REPLACES the v6.2.18
+   green "New" badge in renderClients, in that exact 3rd spot of
+   the .badges column (under Online/Offline), so the card does NOT
+   grow. One badge, one spot, five states:
+   - issued TODAY (local calendar day) -> "New-1M" green #22C55E
+     ("New-2M" / "New-3M" for longer plans);
+   - from the NEXT day -> "1M" slate #64748B (2M / 3M);
+   - 5..1 days before expiry -> "5d-left" / "4d-left" amber #F59E0B,
+     "3d-left" / "2d-left" orange #F97316, "1d-left" red #EF4444
+     (the countdown wins over New/plan in the last 5 days).
+   NO Expired/Disabled badge: when expired/disabled the TOP status
+   pill already says so, so the spot stays empty. Plan months come
+   from created_at + expiry (monthsForDuration, the same days/30
+   half-up rounding as the server's months_for_duration in app.py);
+   created_at is already in the client payload (public_client), so
+   NO API change was needed. created_at 0 (unknown — created
+   elsewhere / before v4) -> no badge, rather than a wrong one.
+   daysLeft uses the panel's own floor() convention (api_expiring):
+   under 24h left still reads "1d-left" (the last day), never "0d". */
+function monthsForDuration(created, expiry) {
+  if (!created || !expiry || expiry <= created) return 0;
+  var days = (expiry - created) / 86400;
+  return Math.max(1, Math.floor(days / 30 + 0.5));
+}
+function lifecycleBadgeHtml(c) {
+  if (!c) return '';
+  // Expired (date passed or GB used up — the panel's own expired
+  // set, isExpiredKey) or Disabled: the top pill already says so.
+  if (isExpiredKey(c) || c.status === 'expired' ||
+      c.status === 'disabled' || c.enable === false) return '';
+  var now = Date.now() / 1000;
+  if (c.expiry && c.expiry <= now) return '';
+  // The countdown needs only the expiry, so it comes first: a key
+  // expiring in 3 days shows "3d-left" even when its created_at
+  // is unknown (no months to show, but the urgency is known).
+  if (c.expiry) {
+    var daysLeft = Math.floor((c.expiry - now) / 86400);
+    if (daysLeft <= 5) {
+      var d = Math.max(1, daysLeft);
+      var cls = d >= 4 ? 'pill-life-amber'
+        : (d >= 2 ? 'pill-life-orange' : 'pill-life-red');
+      return '<span class="pill-life ' + cls + '">' + d + 'd-left</span>';
+    }
+  }
+  var months = monthsForDuration(c.created_at, c.expiry);
+  if (!months) return '';
+  var isToday = false;
+  if (c.created_at) {
+    var cd = new Date(c.created_at * 1000), td = new Date();
+    isToday = cd.getFullYear() === td.getFullYear() &&
+      cd.getMonth() === td.getMonth() &&
+      cd.getDate() === td.getDate();
+  }
+  if (isToday)
+    return '<span class="pill-life pill-life-new">New-' + months + 'M</span>';
+  return '<span class="pill-life pill-life-plan">' + months + 'M</span>';
+}
+/* v6.2.21 (item 7c): collapse / expand state for server-page key
+   cards. A Set keyed "serverId|proto|name" (like SEL) so the state
+   survives re-renders; toggling re-renders the list, the same as
+   every other card action. The card itself has NO onclick navigation
+   on the server page (only the search cards navigate onclick), but
+   Hide/Show still stopPropagation, so a tap on them can never
+   navigate even if a card-level handler is added later. */
+let COLLAPSED_CARDS = new Set();
+function cardCollapseKey(serverId, proto, name) {
+  return serverId + '|' + proto + '|' + name;
+}
+function toggleCardCollapse(btn, serverId, name, proto) {
+  if (btn && btn.blur) btn.blur();
+  const k = cardCollapseKey(serverId, proto, name);
+  if (COLLAPSED_CARDS.has(k)) COLLAPSED_CARDS.delete(k);
+  else COLLAPSED_CARDS.add(k);
+  renderClients();
+}
 /* v6.2.18 (item 7): message clocks — 12-hour times like the
    sample ("7:08 PM"), and day labels for the date separators. */
 function fmtMsgClock(ts) {
@@ -877,7 +952,7 @@ function startMsgThreadPoll() {
     try {
       const j = await api('/api/messages/thread/' +
         encodeURIComponent(MSG_STATE.key));
-      renderMsgList(j.messages || [], j.peer_last_read_at || 0);
+      renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0);
       MSG_TYPING = !!j.peer_typing;
       updateMsgTyping();
     } catch (e) { /* a failed tick just tries again in 3s */ }
@@ -1067,7 +1142,12 @@ async function renderMsgThreads() {
       (t.unread || 0)).join('|');
     if (typeof MSG_THREADS_SIG !== 'undefined' && sig === MSG_THREADS_SIG) return;
     MSG_THREADS_SIG = sig;
-    list.innerHTML = '<div class="msg-sec-label">Chats</div>' + threads.map(t =>
+    // v6.2.21 (item 9): the section heading is "CHAT LISTS" (was
+    // "Chats") — the user asked for that wording; the blue-box
+    // styling comes from .msg-sec-label. The frozen v6.2.16
+    // harness still pins "Chats" — classified intentional in the
+    // v6.2.21 suite.
+    list.innerHTML = '<div class="msg-sec-label">CHAT LISTS</div>' + threads.map(t =>
       '<button type="button" class="msg-thread-row" onclick="openMsgThread(\'' + esc(t.key) + '\')">' +
       '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(t.title) + '</span><br>' +
       '<span class="msg-thread-preview">' + esc(t.last_sender) + ': ' + esc(t.last_body) + ' • ' + _short(t.last_at) + '</span></span>' +
@@ -1168,16 +1248,29 @@ async function openMsgThread(key) {
   if (typeof startMsgThreadPoll === 'function') startMsgThreadPoll();
   try {
     const j = await api('/api/messages/thread/' + encodeURIComponent(key));
-    // v6.2.17 (item 2): the fetch above does NOT mark the thread
+    // v6.2.21 (item 10): the fetch above does NOT mark the thread
     // read (the 30s poll fetches the same route). The EXPLICIT
-    // open does — a dedicated POST, fire-and-forget, so a slow
-    // read stamp never blocks the render. The poll never calls it.
-    try {
-      const pr = api('/api/messages/read', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({key: key})});
-      if (pr && pr.catch) pr.catch(function () {});
-    } catch (e2) { /* read stamp is best-effort */ }
+    // open does — a dedicated POST, retried up to 2 more times
+    // (3 tries total) so a flaky network cannot silently drop the
+    // stamp the way the old fire-and-forget POST did (its errors
+    // were swallowed). The retry chain runs in the background and
+    // is never awaited, so a slow stamp never blocks the render;
+    // on success the unread badge refreshes at once, so the count
+    // drops promptly instead of waiting for the 30s poll. The
+    // poll never calls this.
+    (async function () {
+      for (let _i = 0; _i < 3; _i++) {
+        try {
+          await api('/api/messages/read', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({key: key})});
+          if (typeof refreshMsgBadge === 'function') refreshMsgBadge();
+          return;
+        } catch (e2) {
+          if (_i < 2) await new Promise(function (res) { setTimeout(res, 200); });
+        }
+      }
+    })();
     // v6.2.17 (item 3): peer presence under the thread title.
     const st = document.getElementById('msg-thread-status');
     if (st) {
@@ -1188,7 +1281,7 @@ async function openMsgThread(key) {
           esc(j.peer_presence.label) + '</span>';
       } else { st.hidden = true; st.innerHTML = ''; }
     }
-    renderMsgList(j.messages || [], j.peer_last_read_at || 0, true);
+    renderMsgList(j.messages || [], j.peer_last_read_at || 0, true, j.peer_last_delivered_id || 0);
     // v6.2.19 (item 2): a reload restores the exact scroll position
     // the user was reading at (scrolled-up stays scrolled-up); a
     // fresh open pins to the bottom (the true above). Consumed once.
@@ -1294,7 +1387,7 @@ function linkifyText(s) {
     return '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>' + tail;
   });
 }
-function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
+function renderMsgList(messages, peerLastReadAt, scrollToBottom, peerLastDeliveredId) {
   const msgList = document.getElementById('msg-list');
   if (!msgList) return;
   // v6.2.18 (item 7/8): the new helpers below are separate
@@ -1316,12 +1409,13 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
   // unconditional `scrollTop = scrollHeight` yank. Together they
   // are the page-jumping bug: the list rebuilt + jumped to the
   // bottom while the user was typing or reading above. The
-  // signature is (count, last id, last time, Seen clock) — any new
-  // message, or a Seen change, still re-renders.
+  // signature is (count, last id, last time, Seen clock, Delivered
+  // id) — any new message, or a Seen/Delivered change, still
+  // re-renders.
   const last = messages.length ? messages[messages.length - 1] : null;
   const sig = messages.length + ':' +
     (last ? last.id + ':' + last.created_at : '0') + ':' +
-    (peerLastReadAt || 0);
+    (peerLastReadAt || 0) + ':' + (peerLastDeliveredId || 0);
   if (typeof MSG_LIST_SIG !== 'undefined' && sig === MSG_LIST_SIG) { _typing(); return; }
   // Capture the scroll position BEFORE the rebuild: a user at (or
   // near) the bottom follows new messages down; a user reading
@@ -1331,18 +1425,29 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
   let prevY = 0;
   try { prevY = msgList.scrollTop || 0; } catch (e) { prevY = 0; }
   MSG_LIST_SIG = sig;
-  // v6.2.17 (item 2): Seen under MY latest message only, and only
-  // when the peer opened the thread at or after that message was
-  // created (peerLastReadAt from the thread fetch) AND it is still
-  // the thread's last message — once the peer replies after it,
-  // the reply supersedes the marker, Messenger-style. The latest
-  // message the peer has NOT read yet gets no Seen — and a thread
-  // the peer never opened (peerLastReadAt 0) shows none at all.
+  // v6.2.21 (item 8): Seen under MY latest message — the last
+  // message I sent, wherever it sits in the thread — whenever the
+  // peer opened the thread at or after it was created
+  // (peerLastReadAt from the thread fetch). The old "still the
+  // thread's last message" condition is GONE: a peer reply after
+  // my message no longer hides the Seen (sample A). Delivered
+  // (grey) under the same message when the peer's client fetched
+  // the thread (peerLastDeliveredId >= its id) but has not opened
+  // it yet; Seen (green) replaces Delivered once they open it
+  // (sample B). A thread the peer never fetched shows neither.
   let seenIdx = -1;
-  if (peerLastReadAt && messages.length) {
-    const lastM = messages[messages.length - 1];
-    if (lastM.sender === BODY_USER && lastM.created_at <= peerLastReadAt)
-      seenIdx = messages.length - 1;
+  let deliveredIdx = -1;
+  let lastMineIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].sender === BODY_USER) { lastMineIdx = i; break; }
+  }
+  if (lastMineIdx >= 0) {
+    const lastMine = messages[lastMineIdx];
+    if (peerLastReadAt && lastMine.created_at <= peerLastReadAt)
+      seenIdx = lastMineIdx;
+    else if (peerLastDeliveredId && lastMine.id &&
+      lastMine.id <= peerLastDeliveredId)
+      deliveredIdx = lastMineIdx;
   }
   // v6.2.18 (item 7): cooler thread — avatar circles on their
   // messages, bubbles (mine blue right, theirs grey left), the
@@ -1382,7 +1487,8 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
       media + text +
       '<span class="msg-bubble-time">' + _clock(m.created_at) +
       '</span></div>' +
-      (i === seenIdx ? '<div class="msg-seen">Seen</div>' : '') +
+      (i === seenIdx ? '<div class="msg-seen">Seen</div>' :
+        (i === deliveredIdx ? '<div class="msg-delivered">Delivered</div>' : '')) +
       '</div></div>';
   });
   if (!messages.length) {
@@ -1409,8 +1515,93 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
 }
 /* v6.2.16 (items 6-7): photo/video attach + emoji picker. The
    picked file rides with the caption in one multipart POST to
-   /api/messages/upload; text-only sends keep the old JSON path. */
+   /api/messages/upload; text-only sends keep the old JSON path.
+   v6.2.21 (item 4): MULTIPLE files — MSG_FILES holds every picked
+   file (MSG_FILE stays as the first one, for callers that read
+   it); each gets a thumbnail tile above the composer with its own
+   ×, and sendMsg uploads one file per POST, in order. */
 let MSG_FILE = null;
+let MSG_FILES = [];
+let MSG_FILE_URLS = [];
+function msgFileThumbUrl(f) {
+  try {
+    if (typeof URL !== 'undefined' && URL.createObjectURL) {
+      const u = URL.createObjectURL(f);
+      MSG_FILE_URLS.push(u);
+      return u;
+    }
+  } catch (e) { /* no object URLs in this environment */ }
+  return '';
+}
+function msgAttachTileHtml(f, i) {
+  const name = esc(f.name || 'File');
+  const size = fmtFileSize(f.size || 0);
+  const x = '<button type="button" class="msg-attach-x" onclick="removeMsgFile(' + i + ')" aria-label="Remove attachment">×</button>';
+  const type = (f.type || '');
+  if (type.indexOf('image/') === 0) {
+    const u = msgFileThumbUrl(f);
+    if (u) return '<span class="msg-attach-item"><img class="msg-attach-thumb" src="' + esc(u) + '" alt="">' +
+      '<span class="msg-attach-name">' + name + '</span>' + x + '</span>';
+  }
+  if (type.indexOf('video/') === 0) {
+    const u = msgFileThumbUrl(f);
+    if (u) return '<span class="msg-attach-item"><video class="msg-attach-thumb" src="' + esc(u) + '" muted preload="metadata"></video>' +
+      '<span class="msg-attach-name">' + name + '</span>' + x + '</span>';
+  }
+  const kind = type.indexOf('audio/') === 0 ? '♪'
+    : type.indexOf('video/') === 0 ? '▶' : 'FILE';
+  return '<span class="msg-attach-item"><span class="msg-attach-kind">' + kind + '</span>' +
+    '<span class="msg-attach-name">' + name + ' • ' + size + '</span>' + x + '</span>';
+}
+function renderMsgAttachPreview() {
+  const prev = document.getElementById('msg-attach-preview');
+  if (!prev) return;
+  try {
+    MSG_FILE_URLS.forEach(function (u) {
+      if (typeof URL !== 'undefined' && URL.revokeObjectURL) URL.revokeObjectURL(u);
+    });
+  } catch (e) { /* revoking is best-effort */ }
+  MSG_FILE_URLS = [];
+  if (!MSG_FILES.length) { prev.hidden = true; prev.innerHTML = ''; return; }
+  prev.hidden = false;
+  prev.innerHTML = MSG_FILES.map(function (f, i) { return msgAttachTileHtml(f, i); }).join('');
+}
+function onMsgFilePicked(input) {
+  const files = (input && input.files) ? input.files : [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const dup = MSG_FILES.some(function (g) {
+      return g.name === f.name && g.size === f.size && g.lastModified === f.lastModified;
+    });
+    if (!dup) MSG_FILES.push(f);
+  }
+  MSG_FILE = MSG_FILES[0] || null;
+  // Reset the input so the same file can be picked again.
+  if (input) input.value = '';
+  renderMsgAttachPreview();
+}
+function removeMsgFile(i) {
+  if (i < 0 || i >= MSG_FILES.length) return;
+  MSG_FILES.splice(i, 1);
+  MSG_FILE = MSG_FILES[0] || null;
+  renderMsgAttachPreview();
+}
+function clearMsgFile() {
+  MSG_FILES = [];
+  MSG_FILE = null;
+  try {
+    MSG_FILE_URLS.forEach(function (u) {
+      if (typeof URL !== 'undefined' && URL.revokeObjectURL) URL.revokeObjectURL(u);
+    });
+  } catch (e) { /* revoking is best-effort */ }
+  MSG_FILE_URLS = [];
+  ['msg-file-photo', 'msg-file-video', 'msg-file-file', 'msg-file'].forEach(function (id) {
+    const inp = document.getElementById(id);
+    if (inp) inp.value = '';
+  });
+  const prev = document.getElementById('msg-attach-preview');
+  if (prev) { prev.hidden = true; prev.innerHTML = ''; }
+}
 const MSG_EMOJIS = ['😀', '😄', '😂', '🤣', '🙂', '😉', '😊', '😍', '😘', '🥰',
   '😎', '🤔', '😅', '😢', '😭', '😡', '😴', '😇', '🤗', '👍', '👎', '🙏',
   '👏', '🙌', '🤝', '🔥', '❤️', '💯', '🎉', '✅', '❌'];
@@ -1419,34 +1610,15 @@ function fmtFileSize(n) {
   if (n < 1024 * 1024) return (n / 1024).toFixed(0) + ' KB';
   return (n / (1024 * 1024)).toFixed(1) + ' MB';
 }
-function onMsgFilePicked(input) {
-  const f = input && input.files ? input.files[0] : null;
-  MSG_FILE = f || null;
-  const prev = document.getElementById('msg-attach-preview');
-  if (prev) {
-    if (MSG_FILE) {
-      prev.hidden = false;
-      prev.innerHTML = '<span>' + esc(MSG_FILE.name) + ' • ' + fmtFileSize(MSG_FILE.size) + '</span>' +
-        '<button type="button" class="msg-attach-x" onclick="clearMsgFile()" aria-label="Remove attachment">×</button>';
-    } else {
-      prev.hidden = true;
-      prev.innerHTML = '';
-    }
-  }
-}
-function clearMsgFile() {
-  MSG_FILE = null;
-  const inp = document.getElementById('msg-file');
-  if (inp) inp.value = '';
-  const prev = document.getElementById('msg-attach-preview');
-  if (prev) { prev.hidden = true; prev.innerHTML = ''; }
-}
-/* v6.2.20 (items g/h): the composer's + menu + the growing box.
-   The + button opens Photo / Video / File / Audio (one hidden
-   file input — the menu only sets its accept filter, then opens
-   the picker). The box is a textarea that grows up to 5 lines
-   while typing, so the text being typed is always visible; Enter
-   sends, Shift+Enter makes a new line. */
+/* v6.2.20 (items g/h) + v6.2.21 (items 3-6): the composer's +
+   menu + the growing box. The + button opens Photo / Video /
+   File / Audio — one hidden file input PER kind now (v6.2.21
+   item 5: Android Chrome ignores an accept changed in JS, so
+   each accept is fixed in the template HTML); Audio starts voice
+   recording instead of file-picking. The box is a textarea that
+   grows up to 5 lines while typing; Enter is a NEW LINE now
+   (v6.2.21 item 3 — send is SEND-button only), and focus hides
+   + and emoji and widens the box (v6.2.21 item 6). */
 function autoGrowMsgInput() {
   const inp = document.getElementById('msg-input');
   if (!inp) return;
@@ -1456,10 +1628,35 @@ function autoGrowMsgInput() {
   } catch (e) { /* a fixed height is still usable */ }
 }
 function onMsgKeyDown(ev) {
-  if (ev.key === 'Enter' && !ev.shiftKey) {
-    ev.preventDefault();
-    sendMsg();
-  }
+  // v6.2.21 (item 3): Enter is a NEW LINE now, like Muse's box
+  // — the browser inserts it and oninput grows the box; send is
+  // SEND-button only. Nothing is intercepted here (the template
+  // still calls this hook). The old Enter-sends behaviour is gone
+  // on purpose: a phone keyboard has no Shift+Enter, so Enter
+  // used to fire every message away mid-sentence.
+  void ev;
+}
+/* v6.2.21 (item 6): composer FOCUS — the moment the cursor goes
+   into the typing box, + and the emoji icon disappear and the box
+   gets wide (CSS: .msg-composer-focused on the row). After SEND
+   they come back (sendMsg removes the class). Safety net: blur
+   with an EMPTY box restores them too, or + would be unreachable
+   without sending. Blur with text keeps the wide box — the text
+   is still there to send. */
+function onMsgInputFocus() {
+  const row = document.getElementById('msg-input-row');
+  if (row && row.classList) row.classList.add('msg-composer-focused');
+  hideAttachMenu();
+}
+function onMsgInputBlur() {
+  const inp = document.getElementById('msg-input');
+  if (inp && inp.value.trim()) return;
+  const row = document.getElementById('msg-input-row');
+  if (row && row.classList) row.classList.remove('msg-composer-focused');
+}
+function clearMsgComposerFocus() {
+  const row = document.getElementById('msg-input-row');
+  if (row && row.classList) row.classList.remove('msg-composer-focused');
 }
 function toggleAttachMenu() {
   const m = document.getElementById('msg-attach-menu');
@@ -1472,13 +1669,159 @@ function hideAttachMenu() {
   if (m) m.hidden = true;
 }
 function pickAttach(kind) {
-  const inp = document.getElementById('msg-file');
-  if (!inp) return;
   hideAttachMenu();
-  inp.accept = kind === 'photo' ? 'image/*'
-    : kind === 'video' ? 'video/*'
-    : kind === 'audio' ? 'audio/*' : '';
-  inp.click();
+  // (typeof guard: the frozen v6.2.20 harness extracts this
+  // function without startVoiceRecording.)
+  if (kind === 'audio') { if (typeof startVoiceRecording === 'function') startVoiceRecording(); return; }
+  // v6.2.21 (item 5): separate hidden inputs, one per kind —
+  // the accept is fixed in the template HTML; this only clicks
+  // the matching one. ('msg-file' is the pre-6.2.21 fallback.)
+  const id = kind === 'photo' ? 'msg-file-photo'
+    : kind === 'video' ? 'msg-file-video' : 'msg-file-file';
+  const inp = document.getElementById(id) ||
+    document.getElementById('msg-file');
+  if (inp) inp.click();
+}
+/* v6.2.21 (item 5): Audio is VOICE RECORDING, like Meta
+   Messenger — not file-picking. Tap Audio -> the mic starts
+   (MediaRecorder, webm/opus in Chrome); the red bar above the
+   composer shows the timer, × cancels, SEND stops + uploads the
+   voice note. The bar matches the approved sample: red dot +
+   "Recording… 0:07" + "Tap SEND to send, X to cancel". */
+let MSG_VOICE = {recorder: null, chunks: [], stream: null, timer: null, startedAt: 0, blob: null, sendOnStop: false};
+function fmtVoiceTime(ms) {
+  const s = Math.floor(ms / 1000);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+function updateVoiceTimer() {
+  const t = document.getElementById('msg-voice-timer');
+  if (t && MSG_VOICE.startedAt) t.textContent = fmtVoiceTime(Date.now() - MSG_VOICE.startedAt);
+}
+function showVoiceBar() {
+  const b = document.getElementById('msg-voice-bar');
+  if (b) b.hidden = false;
+  updateVoiceTimer();
+}
+function hideVoiceBar() {
+  const b = document.getElementById('msg-voice-bar');
+  if (b) b.hidden = true;
+}
+function stopVoiceTracks() {
+  try {
+    if (MSG_VOICE.stream && MSG_VOICE.stream.getTracks) {
+      MSG_VOICE.stream.getTracks().forEach(function (tr) { try { tr.stop(); } catch (e) {} });
+    }
+  } catch (e) { /* stopping tracks is best-effort */ }
+  MSG_VOICE.stream = null;
+}
+function stopVoiceTimer() {
+  if (MSG_VOICE.timer) { clearInterval(MSG_VOICE.timer); MSG_VOICE.timer = null; }
+}
+function startVoiceRecording() {
+  if (MSG_VOICE.recorder) return Promise.resolve(false);
+  const md = (typeof navigator !== 'undefined') ? navigator.mediaDevices : null;
+  if (!md || !md.getUserMedia || typeof MediaRecorder === 'undefined') {
+    toast('Voice recording is not supported in this browser');
+    return Promise.resolve(false);
+  }
+  hideAttachMenu();
+  return md.getUserMedia({audio: true}).then(function (stream) {
+    MSG_VOICE.stream = stream;
+    MSG_VOICE.chunks = [];
+    MSG_VOICE.blob = null;
+    let rec = null;
+    try {
+      rec = new MediaRecorder(stream, {mimeType: 'audio/webm;codecs=opus'});
+    } catch (e1) {
+      try { rec = new MediaRecorder(stream); } catch (e2) {
+        toast('Voice recording failed to start');
+        stopVoiceTracks();
+        return false;
+      }
+    }
+    MSG_VOICE.recorder = rec;
+    rec.ondataavailable = function (ev) { if (ev && ev.data) MSG_VOICE.chunks.push(ev.data); };
+    rec.onstop = function () { onVoiceStopped(); };
+    try { rec.start(); } catch (e) {
+      toast('Voice recording failed to start');
+      MSG_VOICE.recorder = null;
+      stopVoiceTracks();
+      return false;
+    }
+    MSG_VOICE.startedAt = Date.now();
+    MSG_VOICE.timer = setInterval(updateVoiceTimer, 250);
+    showVoiceBar();
+    return true;
+  }).catch(function () {
+    toast('Microphone is not available — allow mic access to record a voice message');
+    return false;
+  });
+}
+function onVoiceStopped() {
+  stopVoiceTimer();
+  stopVoiceTracks();
+  MSG_VOICE.recorder = null;
+  if (MSG_VOICE.sendOnStop) {
+    try { MSG_VOICE.blob = new Blob(MSG_VOICE.chunks, {type: 'audio/webm'}); } catch (e) { MSG_VOICE.blob = null; }
+    MSG_VOICE.chunks = [];
+    hideVoiceBar();
+    MSG_VOICE.sendOnStop = false;
+    sendVoiceBlob();
+  } else {
+    // Cancelled (or the track just ended): the recording is
+    // discarded — no blob is kept, so nothing can send it later.
+    MSG_VOICE.chunks = [];
+    MSG_VOICE.blob = null;
+    hideVoiceBar();
+  }
+}
+function cancelVoiceRecording() {
+  MSG_VOICE.sendOnStop = false;
+  MSG_VOICE.chunks = [];
+  if (MSG_VOICE.recorder) {
+    try { MSG_VOICE.recorder.stop(); } catch (e) { onVoiceStopped(); }
+  } else {
+    stopVoiceTimer();
+    stopVoiceTracks();
+    hideVoiceBar();
+  }
+}
+function sendVoiceRecording() {
+  if (MSG_VOICE.recorder) {
+    MSG_VOICE.sendOnStop = true;
+    try { MSG_VOICE.recorder.stop(); } catch (e) { onVoiceStopped(); }
+    return;
+  }
+  if (MSG_VOICE.blob) sendVoiceBlob();
+}
+async function sendVoiceBlob() {
+  const blob = MSG_VOICE.blob;
+  MSG_VOICE.blob = null;
+  if (!blob) return;
+  const peer = MSG_STATE.peer;
+  try {
+    const fd = new FormData();
+    fd.append('peer', peer);
+    fd.append('caption', '');
+    fd.append('file', blob, 'voice-message.webm');
+    const r = await fetch('/api/messages/upload', {method: 'POST', credentials: 'same-origin', body: fd});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    if (j.key) MSG_STATE.key = j.key;
+    // (typeof guard: the frozen old harnesses extract this
+    // function without the persist helper.)
+    if (typeof persistMsgThread === 'function') persistMsgThread();
+    const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
+    renderMsgList(j2.messages || [], j2.peer_last_read_at || 0);
+    // (typeof guard: see sendMsg — the same frozen-harness reason.)
+    if (typeof updateMsgTyping === 'function') {
+      MSG_TYPING = !!j2.peer_typing;
+      updateMsgTyping();
+    }
+    refreshMsgBadge();
+    const inp = document.getElementById('msg-input');
+    if (inp) inp.focus();
+  } catch (e) { toast('Send failed: ' + e.message); }
 }
 function toggleEmojiPicker() {
   const panel = document.getElementById('msg-emoji-panel');
@@ -1513,23 +1856,36 @@ function insertMsgEmoji(e) {
 async function sendMsg() {
   const inp = document.getElementById('msg-input');
   const body = inp ? inp.value.trim() : '';
-  if (!MSG_FILE && !body) return;
+  // v6.2.21 (item 4): every picked file, in order; MSG_FILE is
+  // kept as a fallback for callers that set only it.
+  const files = (typeof MSG_FILES !== 'undefined' && MSG_FILES.length)
+    ? MSG_FILES.slice() : (MSG_FILE ? [MSG_FILE] : []);
+  if (!files.length && !body) return;
   const peer = MSG_STATE.peer;
-  const file = MSG_FILE;
   if (inp) inp.value = '';
   if (typeof autoGrowMsgInput === 'function') autoGrowMsgInput();
   hideEmojiPicker();
   hideAttachMenu();
+  // v6.2.21 (item 6): after SEND, + and emoji come back.
+  if (typeof clearMsgComposerFocus === 'function') clearMsgComposerFocus();
+  let sentFiles = 0;
   try {
     let j;
-    if (file) {
-      const fd = new FormData();
-      fd.append('peer', peer);
-      fd.append('caption', body);
-      fd.append('file', file);
-      const r = await fetch('/api/messages/upload', {method: 'POST', credentials: 'same-origin', body: fd});
-      j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    if (files.length) {
+      // One upload per file, in order; the caption rides only on
+      // the first, so a multi-file send shows the text once. A
+      // single file is exactly the old path (one POST, caption).
+      for (let i = 0; i < files.length; i++) {
+        const fd = new FormData();
+        fd.append('peer', peer);
+        fd.append('caption', i === 0 ? body : '');
+        fd.append('file', files[i]);
+        const r = await fetch('/api/messages/upload', {method: 'POST', credentials: 'same-origin', body: fd});
+        j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+        if (j.key) MSG_STATE.key = j.key;
+        sentFiles++;
+      }
     } else {
       j = await api('/api/messages/send', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -1542,7 +1898,7 @@ async function sendMsg() {
     // reload after sending still restores this thread.
     if (typeof persistMsgThread === 'function') persistMsgThread();
     const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
-    renderMsgList(j2.messages || [], j2.peer_last_read_at || 0);
+    renderMsgList(j2.messages || [], j2.peer_last_read_at || 0, undefined, j2.peer_last_delivered_id || 0);
     // v6.2.18 (item 7): typing state from the thread fetch.
     // (typeof guard: the frozen v6.2.16/17 harnesses extract sendMsg
     // without updateMsgTyping — an unguarded call would throw here,
@@ -1555,7 +1911,7 @@ async function sendMsg() {
     // v6.2.18 (item 8): stay in the input — the user is mid-chat,
     // and the render above only scrolls when already at the bottom.
     if (inp) inp.focus();
-  } catch (e) { toast('Send failed: ' + e.message); if (inp) { inp.value = body; if (typeof autoGrowMsgInput === 'function') autoGrowMsgInput(); } }
+  } catch (e) { toast('Send failed: ' + e.message); if (inp) { inp.value = body; if (typeof autoGrowMsgInput === 'function') autoGrowMsgInput(); } /* v6.2.21 (item 4): the text comes back AND the files that did NOT upload yet — files already sent stay sent, so a retry does not duplicate them. */ MSG_FILES = files.slice(sentFiles); MSG_FILE = MSG_FILES[0] || null; if (typeof renderMsgAttachPreview === 'function') renderMsgAttachPreview(); }
 }
 function startMsgTimer() {
   if (MSG_TIMER) { clearInterval(MSG_TIMER); MSG_TIMER = null; }
@@ -1566,7 +1922,7 @@ function startMsgTimer() {
     if (view && !view.hidden) {
       if (MSG_STATE.key && MSG_STATE.key !== 'admin|KHP') {
         api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key))
-          .then(j => renderMsgList(j.messages || [], j.peer_last_read_at || 0)).catch(() => {});
+          .then(j => renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0)).catch(() => {});
       } else if (!MSG_STATE.key) {
         renderMsgThreads();
       }
@@ -2245,19 +2601,24 @@ function channelSoldBoxHtml(owner) {
   const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
   const canPrev = !!viewIso && viewIso > earliest;
   const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
-  const title = isToday ? "TODAY'S SOLD KEYS" : 'SOLD KEYS';
+  // v6.2.21 (item 2): the S drops ("TODAY'S SOLD KEY", like the
+  // main box) so the one-line header fits 360px, and the header
+  // carries the M pill too — same one-line header as the main
+  // box. The NEW tag is gone.
+  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEYS';
   const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
+  const mo = soldMonthsOf(day ? (day.summary || []) : []);
   let html = '<div class="chsold-box">' +
     '<div class="sec-head chsold-head' + (open ? ' chsold-open' : '') +
     '" onclick="toggleChannelSold(\'' + esc(owner) + '\', event)">' +
-    '<span class="chsold-new">NEW</span>' +
     '<h2 class="sec sec-chsold"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
     (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
-    '<span class="sold-chevs"><button type="button" class="sold-nav chsold-nav' + (canPrev ? '' : ' off') +
+    '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav chsold-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewChannelSoldDate(\'' + esc(owner) + '\', soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
     '<button type="button" class="sold-nav chsold-nav' + (canNext ? '' : ' off') +
     '" onclick="viewChannelSoldDate(\'' + esc(owner) + '\', soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
-    '<span class="sold-badges"><span class="badge-sold">' + total + '</span></span></h2></div>';
+    '<span class="sold-badges"><span class="badge-sold">' + total + '</span>' +
+    '<span class="badge-mo">' + mo + ' M</span></span></span></h2></div>';
   if (open) {
     const buyers = day ? (day.buyers || []) : [];
     const summary = day ? (day.summary || []) : [];
@@ -2367,12 +2728,12 @@ function totalSoldBoxHtml() {
     '" onclick="toggleTotalSoldBox(event)">' +
     '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">TOTAL TODAY\'S SOLD KEYS</span>' +
     (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
-    '<span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
+    '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewTotalSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
     '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
     '" onclick="viewTotalSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
     '<span class="sold-badges"><span class="badge-sold">' + grandKeys + '</span>' +
-    '<span class="badge-mo">' + grandMo + ' mo</span></span></h2></div>';
+    '<span class="badge-mo">' + grandMo + ' M</span></span></span></h2></div>';
   if (open) {
     let inner = '<div class="sold-label">' + (isToday ? "Today's sold keys" : fmtSoldDate(viewIso) + ' sold keys') + '</div>';
     inner += rows.map(r => {
@@ -2486,11 +2847,14 @@ function renderSoldKeyBox() {
   const badge = SOLD_LOADED ? '<span class="badge-sold">' + total + '</span>' : '';
   // v6.2.20 (item d, A): the months total rides in the header as a
   // pill beside the count — the day arrows stay exactly as they are.
+  // v6.2.21 (item 1): the pill reads "M" now ("41 M"), not "mo".
   const moBadge = SOLD_LOADED
-    ? '<span class="badge-mo">' + soldMonthsOf(day ? (day.summary || []) : []) + ' mo</span>' : '';
-  // v6.2.20 (item d): the two badges ride in one group so the
-  // header can wrap cleanly on a 360px phone (title + chevrons on
-  // line 1, badges on line 2) instead of truncating the title.
+    ? '<span class="badge-mo">' + soldMonthsOf(day ? (day.summary || []) : []) + ' M</span>' : '';
+  // v6.2.21 (item 1): the chevrons + badges ride in one
+  // .sold-controls group beside the title, so the header is ONE
+  // LINE again — it wraps (title line 1, controls line 2) only
+  // where the line truly cannot fit, instead of truncating the
+  // title. The v6.2.20 ≤560px forced wrap is gone.
   const open = !soldKeyCollapsed();
   const isToday = !viewIso || viewIso === todayIso;
   // v6.2.10 (item 2): date navigator in the bar — ‹ › move one day,
@@ -2510,11 +2874,11 @@ function renderSoldKeyBox() {
     '" onclick="toggleSoldKeyBox()">' +
     '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
     (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
-    '<span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
+    '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
     '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
     '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
-    '<span class="sold-badges">' + badge + moBadge + '</span></h2></div>';
+    '<span class="sold-badges">' + badge + moBadge + '</span></span></h2></div>';
   if (open) {
     const buyers = day ? (day.buyers || []) : [];
     const summary = day ? (day.summary || []) : [];
@@ -3528,7 +3892,13 @@ function filteredClients() {
    space, confused everyone, and showed on keys that were not
    today's, because the v6.2.10 first-sight stamps made old keys look
    new for 24h). isNewKey + the badge are removed, not just hidden.
-   If a badge ever comes back, it goes ONLY on today's sold keys. */
+   v6.2.21 (item 7b): a badge DOES come back — but as the LIFECYCLE
+   badge (lifecycleBadgeHtml), which replaces newBadgeHtml in the
+   server-page card only, in the same spot, with plan/countdown
+   states instead of a bare "New". The search + dashboard rows keep
+   newBadgeHtml (their .badges columns already carry a protocol pill
+   or a 2-line meta, so a usually-on lifecycle badge would grow
+   them); the server-page card is the redesigned one. */
 /* v6.2.8: frame rule — RED only when the key is EXPIRED (date passed
    or GB used up, the panel's own expired set); GOLD when it expires
    within 3 days. The old isExpiringToday (24h) painted still-valid
@@ -3571,6 +3941,21 @@ function renderClients() {
       // v6.1.12: Vless-XHTTP renamed Vless-X (user: the long label
       // truncated to "Vless-XH…" in narrow cards) — same button,
       // same XHTTP link, only the label is shorter.
+      // v6.2.21 (item 7): the card is redesigned to the picked A3
+      // sample — name in a BLUE solid box (white text, level with
+      // Active; see style.css), Online BELOW Active, the LIFECYCLE
+      // badge (lifecycleBadgeHtml) in the old New-badge spot, a BIG
+      // GB number + exp date + usage bar, NO "days left" chip and
+      // NO usage percent anywhere. The 3-column .actions grid is
+      // KEPT (the A3 mock draws the 5 actions in one row, but that
+      // leaves no row-3 empty cell for item 7c's Hide button — the
+      // 7c spec + C1 sample, 3 rows of 3, win): row 1 links,
+      // row 2 Renew/Sub-info/Disable, row 3 Edit/Delete/Hide.
+      // Hide collapses the card (item 7c): the .actions grid hides
+      // and a slim full-width "▼ Show buttons" strip appears under
+      // the bar; the card ends there until Show restores it.
+      const collapsed =
+        COLLAPSED_CARDS.has(cardCollapseKey(c.server_id, proto, c.name));
       const copyBtns =
         (proto !== 'vless'
           ? '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this)">Outline</button>'
@@ -3579,13 +3964,14 @@ function renderClients() {
           ? '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'ws\', this)">Vless-WS</button>' +
             '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>'
           : '');
-      return '<div class="card client' + frameClass(c) + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">' +
+      return '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">' +
       '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
       '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
       '</div></div>' +
       '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-      onlinePillHtml(c) + newBadgeHtml(c) + '</div></div>' +
-      '<div class="muted small" style="margin-top:4px">' + esc(c.used_h) + ' / ' + esc(c.limit_h) + ' • exp ' + esc(c.expiry_h) + '</div>' +
+      onlinePillHtml(c) + lifecycleBadgeHtml(c) + '</div></div>' +
+      '<div class="usage-big"><span class="used-big">' + esc(c.used_h) + '</span> <span class="muted">/ ' + esc(c.limit_h) + '</span></div>' +
+      '<div class="muted small">exp ' + esc(c.expiry_h) + '</div>' +
       '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
       '<div class="actions">' + copyBtns +
       '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
@@ -3593,7 +3979,9 @@ function renderClients() {
       '<button class="btn ghost sm" onclick="toggleKey(' + c.server_id + ', \'' + n + '\', ' + (!c.enable) + ', this, \'' + proto + '\')">' + toggleLabel + '</button>' +
       '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', null, \'\', \'' + proto + '\')">Edit</button>' +
       '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
-      '</div></div>';
+      '<button class="btn ghost sm" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button>' +
+      '</div>' +
+      '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show buttons</button></div>';
     }).join('');
   }
   // v6.2.5 (item 2): the searched key flashes once and scrolls into
