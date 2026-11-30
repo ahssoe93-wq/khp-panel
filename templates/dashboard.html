@@ -68,18 +68,26 @@
   <div id="msg-peer-list"></div>
   <div id="msg-thread-list"></div>
   <div id="msg-thread" hidden>
-    <div class="msg-thread-title" id="msg-thread-title">KHP</div>
-    {# v6.2.17 (item 3): peer Online/Offline status under the
-       thread title, filled by app.js from the thread fetch. #}
-    <div class="msg-peer-status" id="msg-thread-status" hidden></div>
+    {# v6.2.18 (item 7): green avatar circle beside the peer name
+       (cooler-thread sample) + typing indicator under the list. #}
+    <div class="msg-thread-head">
+      <span class="msg-avatar" id="msg-thread-avatar" style="display:none">?</span>
+      <div class="msg-thread-head-text">
+        <div class="msg-thread-title" id="msg-thread-title">KHP</div>
+        {# v6.2.17 (item 3): peer Online/Offline status under the
+           thread title, filled by app.js from the thread fetch. #}
+        <div class="msg-peer-status" id="msg-thread-status" hidden></div>
+      </div>
+    </div>
     <div id="msg-list"></div>
+    <div id="msg-typing" style="display:none"><span class="msg-typing-dots"><i></i><i></i><i></i></span><span id="msg-typing-text"></span></div>
     <div class="msg-emoji-panel" id="msg-emoji-panel" hidden></div>
     <div class="msg-attach-preview" id="msg-attach-preview" hidden></div>
     <div class="msg-input-row" id="msg-input-row">
       <button type="button" class="msg-icon-btn" onclick="document.getElementById('msg-file').click()" aria-label="Attach photo or video"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.2-9.19a4 4 0 0 1 5.65 5.66l-9.2 9.19a2 2 0 0 1-2.82-2.83l8.49-8.48"/></svg></button>
       <input type="file" id="msg-file" accept="image/*,video/*" hidden onchange="onMsgFilePicked(this)">
       <button type="button" class="msg-icon-btn" onclick="toggleEmojiPicker()" aria-label="Emoji"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>
-      <input id="msg-input" type="text" placeholder="Write your message…" autocomplete="off" onkeydown="if(event.key==='Enter')sendMsg()">
+      <input id="msg-input" type="text" placeholder="Write your message…" autocomplete="off" oninput="onMsgInput()" onkeydown="if(event.key==='Enter')sendMsg()">
       <button type="button" class="msg-send" onclick="sendMsg()">SEND <svg viewBox="0 0 24 24" width="16" height="16" fill="#fff"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
     </div>
   </div>
