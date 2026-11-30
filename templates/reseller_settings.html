@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% set nav='settings' %}
+{% block title %}Settings — KHP Panel{% endblock %}
+{% block content %}
+{# v6.2.15 (item 12): the RESELLER Settings page — ONLY what a
+   reseller may change: their own channel name, their own presets
+   (prices/GB/months), and Contact KHP (the Messages thread with the
+   admin, item 13). NO password change (the admin keeps password
+   control), NO servers, NO users/resellers, NO backup & cleanup, NO
+   bulk import, NO others' data — and the APIs behind this page
+   (PUT /api/me/display-name, PUT /api/me/presets, /api/messages/*)
+   enforce it server-side from the session, so hiding is not the
+   only protection. Preset/channel-name changes cannot break sold
+   counting (sold_payload reads months from created/expiry only). #}
+<h2 class="sec">Settings</h2>
+
+<div class="card" style="margin-bottom:14px">
+  <h3 style="margin-bottom:4px">Channel name</h3>
+  <p class="muted small">The name shown at the top of your panel.</p>
+  <label>Channel name</label>
+  <input id="rs-name" placeholder="e.g. STH - PREMIUM - KEY" autocomplete="off">
+  <div style="height:10px"></div>
+  <button class="btn block" onclick="saveMyDisplayName()">Save channel name</button>
+  <div class="muted small" id="rs-name-msg" style="margin-top:8px"></div>
+</div>
+
+<div class="card" style="margin-bottom:14px">
+  <h3 style="margin-bottom:4px">My prices</h3>
+  <p class="muted small">Your selling prices — months, GB and price in Ks. These are used when you add a key.</p>
+  <div id="rs-presets"><div class="spin">Loading…</div></div>
+  <div style="height:10px"></div>
+  <button class="btn block" onclick="saveMyPresets()">Save prices</button>
+  <div class="muted small" id="rs-presets-msg" style="margin-top:8px"></div>
+</div>
+
+<div class="card">
+  <h3 style="margin-bottom:4px">Contact KHP</h3>
+  <p class="muted small">Message the admin — he replies here too.</p>
+  <div class="msg-input-row">
+    <input id="rs-contact-input" type="text" placeholder="Write your message to KHP…" autocomplete="off">
+    <button type="button" class="msg-send" onclick="sendContactKHP()">Send</button>
+  </div>
+  <div class="muted small" id="rs-contact-msg" style="margin-top:8px"></div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>initResellerSettings();</script>
+{% endblock %}
