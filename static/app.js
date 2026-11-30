@@ -376,6 +376,7 @@ function initDashboard() {
   loadDashboard();
   DASH_TIMER = setInterval(refreshDashboardQuiet, 60000);
   bindDashboardInputs();
+  startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
   setTimeout(() => prefetchTab('/settings'), 800); // other tab, ready instantly
 }
 function initSettings() {
@@ -468,6 +469,303 @@ function closeDownView() {
   if (!main || !view) return;
   view.hidden = true;
   main.hidden = false;
+}
+
+/* ---- v6.2.15 ---- */
+/* (8) The EXPIRED stat card is tappable — scroll to + expand the
+   expired-keys section. Admin: TOTAL EXPIRED KEYS; reseller: their
+   own expired section (their totals ARE their own sections — no
+   TOTAL sections on a reseller dashboard). The EXPIRING card stays
+   dead (dashboard.html: stat-dead, no handler). */
+function goExpiredSection(ev) {
+  if (ev) ev.preventDefault();
+  const owner = IS_ADMIN ? 'total' : BODY_USER;
+  const k = secKey(owner, 'expired');
+  if (secCollapsed(owner, 'expired')) {
+    SEC_COLLAPSED[k] = false;
+    localStorage.setItem('khp_sec_' + BODY_USER + '_' + owner + '_expired_collapsed', '0');
+    renderServers();
+  }
+  const head = document.querySelector('.sec-head.owner-sec[data-owner="' + owner + '"][data-which="expired"]');
+  if (head) head.scrollIntoView({behavior: 'smooth', block: 'start'});
+  return false;
+}
+
+/* (13/14) Messages — reseller <-> admin (two-way) and
+   reseller-to-reseller among SBH + WWW + Dolly only. The inbox is a
+   thread LIST; tap opens a 1:1 thread (own messages blue right,
+   theirs dark left, input + Send). The admin sees every thread
+   (read access) but can only write in threads he belongs to — a
+   reseller-to-reseller thread renders read-only for him (no input
+   row). No push: new messages appear on the next dashboard refresh
+   (60s) or when the inbox is opened. */
+let MSG_TIMER = null;
+let MSG_STATE = {key: null, peer: null, title: '', writable: true};
+function goMessages(ev) {
+  if (ev) ev.preventDefault();
+  if (document.getElementById('msg-view')) {
+    openMessages();
+  } else {
+    goTab('/dashboard').then(() => openMessages());
+  }
+  return false;
+}
+function openMessages() {
+  const main = document.getElementById('dash-view');
+  const down = document.getElementById('down-view');
+  const view = document.getElementById('msg-view');
+  if (!view) return;
+  if (main) main.hidden = true;
+  if (down) down.hidden = true;
+  view.hidden = false;
+  backToMsgList();
+  history.replaceState(null, '', '/dashboard#messages');
+  window.scrollTo(0, 0);
+}
+function closeMessages() {
+  const main = document.getElementById('dash-view');
+  const view = document.getElementById('msg-view');
+  if (!view) return;
+  view.hidden = true;
+  if (main) main.hidden = false;
+  MSG_STATE = {key: null, peer: null, title: '', writable: true};
+  history.replaceState(null, '', '/dashboard');
+}
+function msgBack() {
+  if (MSG_STATE.key) backToMsgList();
+  else closeMessages();
+}
+function fmtMsgTime(ts) {
+  return new Date(ts * 1000).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
+}
+async function refreshMsgBadge() {
+  const badge = document.getElementById('msg-badge');
+  if (!badge) return;
+  try {
+    const j = await api('/api/messages/unread');
+    const n = j.unread || 0;
+    badge.hidden = n === 0;
+    badge.textContent = n > 99 ? '99+' : String(n);
+    const total = document.getElementById('msg-total-badge');
+    if (total) { total.hidden = n === 0; total.textContent = n > 99 ? '99+' : String(n); }
+  } catch (e) { /* badge stays as-is on a failed poll */ }
+}
+let MSG_THREADS = {};
+async function renderMsgThreads() {
+  const list = document.getElementById('msg-thread-list');
+  if (!list) return;
+  try {
+    const j = await api('/api/messages/threads');
+    const threads = j.threads || [];
+    MSG_THREADS = {};
+    threads.forEach(t => { MSG_THREADS[t.key] = t; });
+    if (!threads.length) {
+      list.innerHTML = '<div class="msg-empty">' +
+        (IS_ADMIN ? 'No messages yet.' : 'No messages yet — tap below to message KHP.') + '</div>' +
+        (IS_ADMIN ? '' : '<button type="button" class="btn block" onclick="openNewKHPThread()">Message KHP</button>');
+      return;
+    }
+    list.innerHTML = threads.map(t =>
+      '<button type="button" class="msg-thread-row" onclick="openMsgThread(\'' + esc(t.key) + '\')">' +
+      '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(t.title) + '</span><br>' +
+      '<span class="msg-thread-preview">' + esc(t.last_sender) + ': ' + esc(t.last_body) + '</span></span>' +
+      (t.unread ? '<span class="msg-unread">' + (t.unread > 99 ? '99+' : t.unread) + '</span>' : '') +
+      '</button>').join('');
+  } catch (e) {
+    list.innerHTML = '<div class="msg-empty">Could not load messages: ' + esc(e.message) + '</div>';
+  }
+}
+function backToMsgList() {
+  MSG_STATE = {key: null, peer: null, title: '', writable: true};
+  const list = document.getElementById('msg-thread-list');
+  const thread = document.getElementById('msg-thread');
+  const title = document.getElementById('msg-title');
+  if (list) list.hidden = false;
+  if (thread) thread.hidden = true;
+  if (title) title.textContent = 'Messages';
+  renderMsgThreads();
+}
+async function openMsgThread(key) {
+  // Title / writable / peer come from the MSG_THREADS cache (never
+  // from inline onclick strings — a display name with an apostrophe
+  // would break the handler). A fresh KHP thread (no messages yet)
+  // is opened via openNewKHPThread() with a synthetic key.
+  const t = MSG_THREADS[key] || {};
+  const title = t.title || 'Messages';
+  const writable = t.writable !== false;
+  const peer = (key.split('|').filter(p => p !== BODY_USER)[0]) || 'admin';
+  MSG_STATE = {key: key, peer: peer, title: title, writable: writable};
+  const list = document.getElementById('msg-thread-list');
+  const thread = document.getElementById('msg-thread');
+  const titleEl = document.getElementById('msg-title');
+  const threadTitle = document.getElementById('msg-thread-title');
+  const inputRow = document.getElementById('msg-input-row');
+  const msgList = document.getElementById('msg-list');
+  if (!thread) return;
+  if (list) list.hidden = true;
+  thread.hidden = false;
+  if (titleEl) titleEl.textContent = 'Messages';
+  if (threadTitle) threadTitle.textContent = title;
+  if (inputRow) inputRow.style.display = writable ? '' : 'none';
+  if (msgList) msgList.innerHTML = '<div class="spin">Loading…</div>';
+  try {
+    const j = await api('/api/messages/thread/' + encodeURIComponent(key));
+    renderMsgList(j.messages || []);
+    if (j.writable === false && inputRow) inputRow.style.display = 'none';
+    refreshMsgBadge();
+  } catch (e) {
+    if (msgList) msgList.innerHTML = '<div class="msg-empty">Could not load this thread: ' + esc(e.message) + '</div>';
+  }
+}
+function openNewKHPThread() {
+  // No messages with KHP yet — an empty thread, ready to send. The
+  // real thread key is derived server-side from sender + peer on
+  // the first send.
+  MSG_STATE = {key: 'admin|KHP', peer: 'admin', title: 'KHP', writable: true};
+  const list = document.getElementById('msg-thread-list');
+  const thread = document.getElementById('msg-thread');
+  const threadTitle = document.getElementById('msg-thread-title');
+  const inputRow = document.getElementById('msg-input-row');
+  const msgList = document.getElementById('msg-list');
+  if (!thread) return;
+  if (list) list.hidden = true;
+  thread.hidden = false;
+  if (threadTitle) threadTitle.textContent = 'KHP';
+  if (inputRow) inputRow.style.display = '';
+  if (msgList) msgList.innerHTML = '';
+  const inp = document.getElementById('msg-input');
+  if (inp) inp.focus();
+}
+function renderMsgList(messages) {
+  const msgList = document.getElementById('msg-list');
+  if (!msgList) return;
+  if (!messages.length) { msgList.innerHTML = '<div class="msg-empty">No messages yet.</div>'; return; }
+  msgList.innerHTML = messages.map(m => {
+    const mine = m.sender === BODY_USER;
+    return '<div class="msg-bubble ' + (mine ? 'mine' : 'theirs') + '">' + esc(m.body) + '</div>' +
+      '<div class="msg-time">' + (mine ? 'You' : esc(m.sender_name)) + ' • ' + fmtMsgTime(m.created_at) + '</div>';
+  }).join('');
+  msgList.scrollTop = msgList.scrollHeight;
+}
+async function sendMsg() {
+  const inp = document.getElementById('msg-input');
+  if (!inp || !inp.value.trim()) return;
+  const body = inp.value.trim();
+  inp.value = '';
+  try {
+    const j = await api('/api/messages/send', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({peer: MSG_STATE.peer, body: body})});
+    // The synthetic 'admin|KHP' key becomes the real thread key.
+    if (MSG_STATE.key === 'admin|KHP' && j.key) MSG_STATE.key = j.key;
+    const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
+    renderMsgList(j2.messages || []);
+    refreshMsgBadge();
+  } catch (e) { toast('Send failed: ' + e.message); inp.value = body; }
+}
+function startMsgTimer() {
+  if (MSG_TIMER) { clearInterval(MSG_TIMER); MSG_TIMER = null; }
+  refreshMsgBadge();
+  MSG_TIMER = setInterval(() => {
+    refreshMsgBadge();
+    const view = document.getElementById('msg-view');
+    if (view && !view.hidden) {
+      if (MSG_STATE.key && MSG_STATE.key !== 'admin|KHP') {
+        api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key))
+          .then(j => renderMsgList(j.messages || [])).catch(() => {});
+      } else if (!MSG_STATE.key) {
+        renderMsgThreads();
+      }
+    }
+  }, 30000);
+}
+
+/* (12) Reseller Settings — ONLY own channel name + own presets.
+   The APIs enforce it server-side from the session (no username in
+   the body can point them at anyone else); there is deliberately no
+   password field here — the admin keeps password control. */
+async function initResellerSettings() {
+  try {
+    const me = await api('/api/me');
+    const nameEl = document.getElementById('rs-name');
+    if (nameEl) nameEl.value = me.display_name || '';
+  } catch (e) { /* name stays blank on a failed load */ }
+  const wrap = document.getElementById('rs-presets');
+  if (wrap) {
+    try {
+      const j = await api('/api/presets');
+      wrap.innerHTML = '<div class="preset-ed">' +
+        myPresetSectionHtml('outline', j.presets) +
+        myPresetSectionHtml('vless', j.presets) + '</div>';
+    } catch (e) {
+      wrap.innerHTML = '<div class="error">Could not load prices: ' + esc(e.message) + '</div>';
+    }
+  }
+  const inp = document.getElementById('rs-contact-input');
+  if (inp) inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') sendContactKHP(); });
+}
+function myPresetSectionHtml(proto, presets) {
+  const rows = (presets[proto] || []).map(presetRowHtml).join('');
+  return '<label style="margin-top:10px">' + (proto === 'outline' ? 'Outline' : 'VLESS') + ' presets</label>' +
+    '<div class="preset-rows" data-proto="' + proto + '">' + rows + '</div>' +
+    '<button type="button" class="btn ghost sm" onclick="addMyPresetRow(\'' + proto + '\')">+ Add tier</button>';
+}
+function addMyPresetRow(proto) {
+  const box = document.querySelector('#rs-presets .preset-rows[data-proto="' + proto + '"]');
+  if (!box) return;
+  const tmp = document.createElement('div');
+  tmp.innerHTML = presetRowHtml({months: 1, gb: 400, price: 4000});
+  box.appendChild(tmp.firstElementChild);
+}
+async function saveMyDisplayName() {
+  const nameEl = document.getElementById('rs-name');
+  const msg = document.getElementById('rs-name-msg');
+  if (!nameEl || !nameEl.value.trim()) return;
+  try {
+    const j = await api('/api/me/display-name', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({display_name: nameEl.value.trim()})});
+    const h1 = document.querySelector('.hdr-brand h1');
+    if (h1) h1.textContent = j.display_name;
+    if (msg) msg.textContent = 'Channel name saved.';
+    toast('Channel name saved');
+  } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
+}
+async function saveMyPresets() {
+  const wrap = document.getElementById('rs-presets');
+  const msg = document.getElementById('rs-presets-msg');
+  if (!wrap) return;
+  const collect = proto => [...wrap.querySelectorAll('.preset-rows[data-proto="' + proto + '"] .preset-row')].map(r => ({
+    months: parseInt(r.querySelector('.pm').value, 10),
+    gb: parseInt(r.querySelector('.pg').value, 10),
+    price: parseInt(r.querySelector('.pp').value, 10)}));
+  try {
+    await api('/api/me/presets', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({outline: collect('outline'), vless: collect('vless')})});
+    if (msg) msg.textContent = 'Prices saved.';
+    toast('Prices saved');
+  } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
+}
+async function sendContactKHP() {
+  // (13) Contact KHP from reseller Settings — the same thread the
+  // admin sees in his inbox; his reply lands in the reseller's
+  // Messages list too.
+  const inp = document.getElementById('rs-contact-input');
+  const msg = document.getElementById('rs-contact-msg');
+  if (!inp || !inp.value.trim()) return;
+  const body = inp.value.trim();
+  inp.value = '';
+  try {
+    await api('/api/messages/send', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({peer: 'admin', body: body})});
+    if (msg) msg.textContent = 'Sent — KHP will reply in Messages.';
+    toast('Message sent to KHP');
+  } catch (e) {
+    if (msg) msg.textContent = 'Send failed: ' + e.message;
+    inp.value = body;
+  }
 }
 /* v6.1: one server row, shared by the country grouping (resellers)
    and the owner grouping (admin). */
@@ -1013,15 +1311,22 @@ function renderSoldKeyBox() {
   const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
   const canPrev = !!viewIso && viewIso > earliest;
   const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
-  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEYS · ' + fmtSoldDate(viewIso);
+  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEYS';
+  // v6.2.15 (item 6, Design B): the bar is ONE full-width pink box
+  // like the TOTAL boxes — title (+ date under it) at the left, the
+  // ‹ › chevrons side by side inside the box at the right end, the
+  // count badge at the far right edge. The chevrons stop the click
+  // so they change the day instead of collapsing the box.
+  const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
   let html = '<div class="sec-head sold-head' + (open ? ' sold-open' : '') +
     '" onclick="toggleSoldKeyBox()">' +
-    '<button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
+    '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
+    (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
+    '<span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">‹</button>' +
-    '<h2 class="sec sec-sold"><span class="sales-title">' + title + '</span></h2>' +
     '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
-    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">›</button>' +
-    badge + '</div>';
+    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">›</button></span>' +
+    badge + '</h2></div>';
   if (open) {
     const buyers = day ? (day.buyers || []) : [];
     const summary = day ? (day.summary || []) : [];
@@ -1289,8 +1594,10 @@ function expiredRowHtml(c) {
     '<input type="checkbox" class="key-check exp-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleExpSel(this)">' +
-    '<div class="grow">' +
-    '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
+    // v6.2.15 (item 8): the expired key's NAME is tappable — it jumps
+    // straight to that key (server page ?key= pin + flash, same as
+    // the sold-box buyer rows). The checkbox and buttons are untouched.
+    '<div class="grow"><div class="name" style="cursor:pointer" title="Open this key" onclick="goSoldKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', event)"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + reason + '</div></div>' +
     '<span class="status expired">Expired</span></div>' +
     '<div class="actions">' +
@@ -2658,6 +2965,9 @@ function bindDashboardInputs() {
     const q2 = document.getElementById('q');
     if (q2) q2.focus();
   }
+  // v6.2.15 (item 13): /dashboard#messages opens the inbox (the
+  // Messages pill links here, and a reload keeps it open).
+  if (location.hash === '#messages') openMessages();
 }
 /* Quiet re-init used when a tab is restored from a populated snapshot:
    no full load, no spinner — just restart the 60s timer and refresh
@@ -2666,6 +2976,7 @@ function initDashboardQuiet() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
   DASH_TIMER = setInterval(refreshDashboardQuiet, 60000);
   bindDashboardInputs();
+  startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
   refreshDashboardQuiet();
   setTimeout(() => prefetchTab('/settings'), 800);
 }
@@ -2730,8 +3041,15 @@ function swapMain(url, data, push) {
   const tab = url === '/settings' ? 'settings' : 'servers';
   setActiveTab(tab);
   if (push) history.pushState({tab: url}, '', url);
-  if (url === '/settings') initSettings();
-  else if (data.populated) initDashboardQuiet();
+  // v6.2.15 (item 12): /settings serves two pages — the admin's
+  // (initSettings) and the reseller's (initResellerSettings). The
+  // template's own <script> only runs on a direct load; a tab swap
+  // injects via innerHTML, so the swap must pick the init by which
+  // page actually arrived.
+  if (url === '/settings') {
+    if (document.getElementById('rs-presets')) initResellerSettings();
+    else initSettings();
+  } else if (data.populated) initDashboardQuiet();
   else initDashboard();
   window.scrollTo(0, 0);
   return true;
