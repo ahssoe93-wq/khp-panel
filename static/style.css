@@ -39,7 +39,7 @@ html[data-theme="light"] {
 /* v6.1.18 light-only readability: these were light-on-dark text
    colours that go unreadable on white cards, so they get darker
    values in light mode only. */
-html[data-theme="light"] .client .name { color: #b45309; }
+html[data-theme="light"] .client .name { color: #3B82F6; } /* v6.2.18: key names BLUE on light too (same as dark) */
 html[data-theme="light"] .server .srv-online .n { color: #16a34a; }
 html[data-theme="light"] .alert-banner .sub { color: #991b1b; }
 html[data-theme="light"] .alert-banner .retry { color: #b91c1c; }
@@ -147,6 +147,21 @@ main { max-width: 720px; margin: 0 auto; padding: 16px 16px 110px; }
 
 /* cards + stats */
 .stats { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 20px; }
+/* v6.2.18 (item 2): THE root cause of the v6.2.16 Messages failure.
+   The rule above sets `display: grid` on .stats, and an author
+   display rule BEATS the browser's built-in `[hidden] { display:
+   none }` — so `stats.hidden = true` in openMessages() did nothing
+   visible on the real phone, and the stat cards sat above the
+   Messages list (user's screenshot 2, crossed out). The [hidden]
+   rule below restores the hiding. The body.msg-open rule is a
+   second layer: the class lives on <body> (outside <main>), so it
+   survives snapshot restores that rebuild the main element. */
+.stats[hidden] { display: none; }
+body.msg-open .stats { display: none; }
+/* v6.2.18 (item 5): NO Settings/Messages pills while the Messages
+   view is open — the body class is set by openMessages() and
+   cleared by closeMessages() / tab swaps. */
+body.msg-open nav.bottom { display: none; }
 .stat {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -274,7 +289,10 @@ main { max-width: 720px; margin: 0 auto; padding: 16px 16px 110px; }
 /* v6.2.12: the ellipsis is GONE — key names shrink to fit instead
    (fitKeyNames in app.js steps 15px -> 10px), so a name is never
    cut to "…". overflow hidden stays as the safety net only. */
-.client .name { font-weight: 700; font-size: 15px; color: var(--amber); display: flex; align-items: center; gap: 6px; }
+/* v6.2.18 (item 1): key names are BLUE #3B82F6 — readable on the
+   dark navy AND on the light theme (no light override needed:
+   #3B82F6 holds contrast on #040B1A and on #eef2f7 alike). */
+.client .name { font-weight: 700; font-size: 15px; color: #3B82F6; display: flex; align-items: center; gap: 6px; }
 .client .name-text { overflow: hidden; white-space: nowrap; min-width: 0; flex: 1 1 auto; }
 /* v6.2.5 (item 2): the searched key flashes once when the server
    page opens on it — a soft emerald glow that fades out. */
@@ -377,27 +395,26 @@ h2.sec:first-child { margin-top: 0; }
   font-family: ui-monospace, monospace;
 }
 
-/* bottom nav — v6.2.17 (item 1): the pills are BACK as a FIXED
-   bottom bar (the v6.2.15 layout). v6.2.16 put them in normal flow
-   under TOTAL EXPIRED KEYS and on the user's Redmi that FAILED:
-   the pills sat below the fold, only their top sliver showing at
-   the bottom edge, half-hidden behind the version footer, and they
-   scrolled away (video frames f001/g010, 2026-11-30 18:08). So the
-   bar is position:fixed again, lifted ABOVE the fixed version
-   footer (bottom = footer height 28px + safe-area), z-index 20
-   (footer is 10), full pill height, always visible at every scroll
-   position, never clipped. Colours stay v6.2.16 (gray Settings /
-   white Messages, style.css ~1247-1249) and the badge-clip fix
-   (overflow:visible) stays. main keeps the old 138px clearance
-   (nav + footer) — see the v6.1.13 block below. */
+/* bottom nav — v6.2.18 (item 3): the pills are BACK in normal
+   page flow, DIRECTLY under the last dashboard content (TOTAL
+   EXPIRED KEYS) — the v6.2.17 fixed bottom bar was the WRONG
+   reading of the user's video (see the v6.2.18 lesson: the video
+   meant KEEP the in-flow placement, just make it fully visible).
+   The nav lives in base.html AFTER </main>, so in flow it sits
+   under whatever the page ends with, on EVERY page. The v6.2.16
+   failure was clearance, not placement: main's bottom padding sits
+   ABOVE the nav, so it never helped the pills themselves — the
+   fixed version footer (28px) overlapped them at the bottom edge.
+   The fix is margin AFTER the nav: 40px clears the 28px footer
+   with 12px to spare, so the pills show COMPLETELY when scrolled
+   to the bottom. Colours stay v6.2.16 (gray Settings / white
+   Messages) and the badge-clip fix stays. main is back to 52px
+   (footer only). */
 nav.bottom {
-  position: fixed; left: 0; right: 0;
-  bottom: calc(28px + env(safe-area-inset-bottom, 0px));
-  z-index: 20;
-  background: var(--bg);
-  border-top: 1px solid var(--border);
+  position: static;
   display: flex;
   padding: 10px 16px;
+  margin-bottom: calc(40px + env(safe-area-inset-bottom, 0px));
 }
 nav.bottom a {
   flex: 1; text-align: center; padding: 14px 0 18px;
@@ -742,7 +759,12 @@ h2.sec-expired { color: #fff; background: var(--red); }
    pill the same width with centred text (the scattered Active / Online
    / Outline the user circled on his phone). */
 .badges .status, .badges .pill-online, .badges .pill-offline,
-.badges .pill-proto { width: 84px; text-align: center; }
+.badges .pill-proto, .badges .pill-new { width: 84px; text-align: center; }
+/* v6.2.18 (item 1): the green New badge — solid #22C55E, white
+   text, same width as the status pills above it, sitting under
+   Active/Offline in the right-hand column. */
+.pill-new { background: #22C55E; color: #fff; font-size: 12px; font-weight: 800;
+  padding: 3px 9px; border-radius: 12px; }
 /* v6.2.7: search cards stack THREE pills (Active / Online / protocol)
    in the row height the name + 2-line meta already sets (~60px), so
    the card does NOT grow: 3 x ~15px pills + 2 x 2px gaps ≈ 50px, inside
@@ -750,7 +772,8 @@ h2.sec-expired { color: #fff; background: var(--red); }
    as the user allowed. */
 .badges.compact { gap: 2px; }
 .badges.compact .status, .badges.compact .pill-online,
-.badges.compact .pill-offline, .badges.compact .pill-proto {
+.badges.compact .pill-offline, .badges.compact .pill-proto,
+.badges.compact .pill-new {
   font-size: 11px; line-height: 1.2; padding: 1px 8px;
 }
 /* protocol pill on search cards — a copy button shaped like the other
@@ -974,12 +997,12 @@ footer.ver-foot {
   color: var(--muted); font-size: 13px;
 }
 footer.ver-foot b { color: var(--gold); font-weight: 700; }
-/* v6.2.17 (item 1): main clearance back to 138px (fixed pill bar
-   + footer) — the v6.2.16 52px (footer only) left page content
-   hidden behind the restored fixed bar. */
-main { padding-bottom: calc(138px + env(safe-area-inset-bottom, 0px)); }
-body[data-role="reseller"] main { padding-bottom: calc(138px + env(safe-area-inset-bottom, 0px)); }
-#toast { bottom: calc(118px + env(safe-area-inset-bottom, 0px)); }
+/* v6.2.18 (item 3): main clearance back to 52px (footer only) —
+   the pills are in flow now, so the 138px fixed-bar clearance is
+   gone; the nav's own 40px bottom margin clears the footer. */
+main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
+body[data-role="reseller"] main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
+#toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 
 /* ITEM 2 — group-header actions at the FAR RIGHT: the "+" add-server
@@ -1273,12 +1296,17 @@ nav.bottom a.nav-messages-pill { overflow: visible; }
 .msg-thread-row { display: flex; align-items: center; gap: 10px; width: 100%;
   background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
   padding: 12px 14px; margin-bottom: 8px; cursor: pointer; text-align: left; color: var(--text); }
-.msg-thread-name { font-size: 16px; font-weight: 800; }
+/* v6.2.18 (item 4): Messenger channel names are GREEN #22C55E —
+   in the MESSAGE A RESELLER list AND in the CHATS rows (both use
+   .msg-thread-name), and in the thread header title too (the
+   cooler-thread sample shows the peer name green there as well).
+   The green reads on dark and on light. */
+.msg-thread-name { font-size: 16px; font-weight: 800; color: #22C55E; }
 .msg-thread-preview { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .msg-thread-text { flex: 1 1 auto; min-width: 0; }
 .msg-unread { flex: none; min-width: 22px; height: 22px; background: #DC2626; color: #fff;
   border-radius: 11px; padding: 0 6px; font-size: 12px; font-weight: 800; line-height: 22px; text-align: center; }
-.msg-thread-title { font-size: 18px; font-weight: 800; margin: 2px 0 12px; }
+.msg-thread-title { font-size: 18px; font-weight: 800; margin: 2px 0 12px; color: #22C55E; }
 /* v6.2.17 (item 3): peer presence under the thread title + in the
    peer list. Green dot = Online (active <5 min), gray dot =
    Offline • N min/hr/day ago. (item 2) Seen under my latest
@@ -1328,3 +1356,46 @@ nav.bottom a.nav-messages-pill { overflow: visible; }
 .msg-bubble.mine a { color: #fff; }
 .msg-bubble.theirs a { color: #2563EB; }
 .msg-empty { color: var(--muted); font-size: 15px; padding: 18px 4px; text-align: center; }
+/* ---- v6.2.18 (item 7): cooler Messenger thread (sample
+   khp-panel-v6218-messenger-cool.png) — avatar circles, bubbles
+   with the time inside, "Today" date separators, typing
+   indicator. ---- */
+.msg-row { display: flex; gap: 8px; align-items: flex-end; }
+.msg-row.mine { justify-content: flex-end; }
+.msg-bubble-wrap { display: flex; flex-direction: column; max-width: 80%; }
+.msg-bubble-wrap .msg-bubble { max-width: 100%; }
+.msg-row.mine .msg-bubble-wrap { align-items: flex-end; }
+.msg-avatar { width: 32px; height: 32px; border-radius: 50%; flex: none;
+  background: #22C55E; color: #fff; font-size: 16px; font-weight: 800;
+  display: inline-flex; align-items: center; justify-content: center; }
+.msg-bubble-time { display: block; text-align: right; font-size: 11px;
+  opacity: .75; margin-top: 4px; }
+.msg-bubble.mine .msg-bubble-time { color: rgba(255, 255, 255, .85); }
+.msg-bubble.theirs .msg-bubble-time { color: var(--muted); }
+.msg-date-sep { display: flex; justify-content: center; margin: 6px 0; }
+.msg-date-sep span { background: var(--surface2); color: var(--muted);
+  font-size: 12px; font-weight: 700; padding: 4px 14px; border-radius: 999px; }
+.msg-thread-head { display: flex; gap: 10px; align-items: flex-start; margin: 2px 0 12px; }
+.msg-thread-head .msg-avatar { width: 40px; height: 40px; font-size: 20px; }
+.msg-thread-head-text { flex: 1 1 auto; min-width: 0; }
+.msg-thread-head .msg-thread-title { margin: 0; }
+.msg-thread-head .msg-peer-status { margin: 2px 0 0; }
+/* typing indicator: three bouncing dots + "X is typing..." */
+#msg-typing { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px;
+  color: var(--muted); font-size: 13px; font-weight: 700; }
+.msg-typing-dots { display: inline-flex; gap: 4px; background: var(--surface2);
+  border-radius: 999px; padding: 8px 12px; }
+.msg-typing-dots i { width: 7px; height: 7px; border-radius: 50%;
+  background: var(--muted); animation: msg-typing-bounce 1.2s infinite; }
+.msg-typing-dots i:nth-child(2) { animation-delay: .15s; }
+.msg-typing-dots i:nth-child(3) { animation-delay: .3s; }
+@keyframes msg-typing-bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: .5; }
+  30% { transform: translateY(-4px); opacity: 1; }
+}
+/* ---- v6.2.18 (item 8): the input bar stays FIXED while the
+   thread scrolls — sticky to the viewport bottom (clearing the
+   28px fixed version footer), so typing never chases a moving
+   input. The emoji panel + attach preview sit above it in flow. */
+.msg-input-row { position: sticky; bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+  background: var(--bg); padding: 8px 0; z-index: 5; }
