@@ -377,20 +377,27 @@ h2.sec:first-child { margin-top: 0; }
   font-family: ui-monospace, monospace;
 }
 
-/* bottom nav — v6.2.16 (item 4): the pills are NO LONGER fixed to
-   the viewport bottom. nav.bottom is in normal flow, directly after
-   <main>, so the pills sit under the page content (dashboard: right
-   below TOTAL EXPIRED KEYS) and scroll with the page — the user
-   asked for them to live with the page, not as a separate floating
-   bar. The version footer stays fixed; main keeps only the footer's
-   clearance (52px), not the old 138px (nav + footer). The nav is
-   still in base.html, so EVERY page keeps its pills, in flow. */
+/* bottom nav — v6.2.17 (item 1): the pills are BACK as a FIXED
+   bottom bar (the v6.2.15 layout). v6.2.16 put them in normal flow
+   under TOTAL EXPIRED KEYS and on the user's Redmi that FAILED:
+   the pills sat below the fold, only their top sliver showing at
+   the bottom edge, half-hidden behind the version footer, and they
+   scrolled away (video frames f001/g010, 2026-11-30 18:08). So the
+   bar is position:fixed again, lifted ABOVE the fixed version
+   footer (bottom = footer height 28px + safe-area), z-index 20
+   (footer is 10), full pill height, always visible at every scroll
+   position, never clipped. Colours stay v6.2.16 (gray Settings /
+   white Messages, style.css ~1247-1249) and the badge-clip fix
+   (overflow:visible) stays. main keeps the old 138px clearance
+   (nav + footer) — see the v6.1.13 block below. */
 nav.bottom {
-  background: transparent;
-  border-top: 0;
+  position: fixed; left: 0; right: 0;
+  bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+  z-index: 20;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
   display: flex;
-  z-index: 1;
-  padding-top: 14px;
+  padding: 10px 16px;
 }
 nav.bottom a {
   flex: 1; text-align: center; padding: 14px 0 18px;
@@ -967,8 +974,11 @@ footer.ver-foot {
   color: var(--muted); font-size: 13px;
 }
 footer.ver-foot b { color: var(--gold); font-weight: 700; }
-main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
-body[data-role="reseller"] main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
+/* v6.2.17 (item 1): main clearance back to 138px (fixed pill bar
+   + footer) — the v6.2.16 52px (footer only) left page content
+   hidden behind the restored fixed bar. */
+main { padding-bottom: calc(138px + env(safe-area-inset-bottom, 0px)); }
+body[data-role="reseller"] main { padding-bottom: calc(138px + env(safe-area-inset-bottom, 0px)); }
 #toast { bottom: calc(118px + env(safe-area-inset-bottom, 0px)); }
 body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 
@@ -1269,6 +1279,20 @@ nav.bottom a.nav-messages-pill { overflow: visible; }
 .msg-unread { flex: none; min-width: 22px; height: 22px; background: #DC2626; color: #fff;
   border-radius: 11px; padding: 0 6px; font-size: 12px; font-weight: 800; line-height: 22px; text-align: center; }
 .msg-thread-title { font-size: 18px; font-weight: 800; margin: 2px 0 12px; }
+/* v6.2.17 (item 3): peer presence under the thread title + in the
+   peer list. Green dot = Online (active <5 min), gray dot =
+   Offline • N min/hr/day ago. (item 2) Seen under my latest
+   message, Messenger-style, right-aligned like the time line. */
+.msg-peer-status { display: flex; align-items: center; gap: 6px;
+  font-size: 13px; color: var(--muted); margin: -8px 0 12px; }
+.msg-peer-status[hidden] { display: none; }
+.msg-presence { display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; color: var(--muted); white-space: nowrap; }
+.msg-dot { width: 8px; height: 8px; border-radius: 50%; flex: none;
+  display: inline-block; background: #9CA3AF; }
+.msg-dot.online { background: #22C55E; }
+.msg-dot.offline { background: #9CA3AF; }
+.msg-seen { font-size: 11px; color: var(--muted); text-align: right; margin-top: 2px; }
 #msg-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
 .msg-bubble { max-width: 80%; padding: 9px 13px; border-radius: 14px; font-size: 15px; line-height: 1.45; word-break: break-word; }
 .msg-bubble.mine { align-self: flex-end; background: #2563EB; color: #fff; border-bottom-right-radius: 4px; }
