@@ -1469,21 +1469,31 @@ body.msg-thread-open footer.ver-foot { display: none; }
 
 /* ---- v6.2.20 ---- */
 /* (d) the mo pill — dark green pill with a green outline, beside
-   the count badge in the sold headers (main box + TOTAL box). */
+   the count badge in the sold headers (main box + TOTAL box).
+   v6.2.21 (item 1): the pill reads "41 M" now, not "41 mo". */
 .badge-mo { background: #14532D; color: #4ADE80; border: 2px solid #22C55E;
   border-radius: 999px; padding: 2px 10px; font-size: 13px; font-weight: 800;
   flex: none; white-space: nowrap; }
-/* (d) the two badges ride in one group: on a 360px phone the
-   one-line header (title + 2 chevrons + 2 badges ≈ 395px) cannot
-   fit the 308px content width, so the header wraps — title on
-   line 1, chevrons + badges on line 2 — instead of truncating
-   the title. Desktop keeps the approved one-line look. */
+/* v6.2.21 (item 1): the sold headers are ONE LINE again — the
+   chevrons + badges ride in one .sold-controls group beside the
+   title, and the h2 wraps ONLY when the line truly cannot fit
+   (title line 1, chevrons + badges line 2, the same shape as the
+   v6.2.20 fallback). The v6.2.20 ≤560px rule that forced the
+   title to 100% width is gone; margin-left: auto keeps the
+   wrapped controls right-aligned on line 2. */
+h2.sec-sold, h2.sec-chsold { flex-wrap: wrap; }
+.sold-controls { display: inline-flex; gap: 8px; flex: none; align-items: center; margin-left: auto; }
 .sold-badges { display: inline-flex; gap: 8px; flex: none; align-items: center; }
 .sold-badges .badge-sold { margin-left: 0; }
 @media (max-width: 560px) {
-  h2.sec-sold, h2.sec-chsold { flex-wrap: wrap; }
-  h2.sec-sold .sold-title-wrap, h2.sec-chsold .sold-title-wrap { flex: 1 1 100%; }
-  h2.sec-sold .sold-chevs, h2.sec-chsold .sold-chevs { margin-left: auto; }
+  /* v6.2.21 (item 1): the compact phone header — 15px title (the
+     sample's proportions) + 20px chevrons — so the one-line
+     header fits the 308px content width at 360px (measured with
+     Liberation Sans Bold: "TODAY'S SOLD KEY" 145px + chevrons
+     46px + count 33px + "41 M" 53px + gaps 24px = 301px). */
+  h2.sec-sold .sales-title, h2.sec-chsold .sales-title { font-size: 15px; letter-spacing: 0; }
+  h2.sec-sold .sold-nav, h2.sec-chsold .sold-nav { width: 20px; height: 20px; font-size: 8px; }
+  h2.sec-sold .sold-chevs, h2.sec-chsold .sold-chevs { gap: 6px; }
 }
 /* (d, B) the Total Months row — dark green, like the Total Keys
    row is gold. */
@@ -1491,25 +1501,21 @@ body.msg-thread-open footer.ver-foot { display: none; }
 .sold-months .sold-name, .sold-months .sold-count { color: #4ADE80; }
 html[data-theme="light"] .sold-months .sold-name,
 html[data-theme="light"] .sold-months .sold-count { color: #15803D; }
-/* (a) TODAY'S SOLD KEYS inside a reseller channel — a dark box
-   with a green frame (the sample), directly under the channel
-   card and above the country groups. The NEW tag sits on the top
-   edge. The expanded list reuses the main sold box's rows. */
-.chsold-box { position: relative; margin-bottom: 10px; }
-.chsold-head { background: var(--surface); border: 2px solid #22C55E;
-  border-radius: 12px; }
-.chsold-head.chsold-open { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
-.chsold-head h2.sec-chsold { background: transparent; color: var(--text);
+/* (a) TODAY'S SOLD KEY inside a reseller channel — v6.2.21
+   (item 2): SOLID LIME like the main box, same size, same
+   one-line header (count + M pill), NO NEW tag anywhere. The
+   dark card + green frame from v6.2.20 is gone. The expanded
+   list reuses the main sold box's rows. */
+.chsold-box { margin-bottom: 10px; }
+.chsold-head h2.sec-chsold { background: #BFFF00; color: #1A2E05;
   display: flex; align-items: center; gap: 8px; }
-.chsold-head .sold-date { color: var(--muted); }
-.chsold-head .sold-nav { color: var(--muted); border-color: var(--muted); }
+.chsold-head.chsold-open h2.sec-chsold { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.chsold-head .sold-date { color: rgba(26, 46, 5, 0.75); }
+.chsold-head .sold-nav { color: #1A2E05; border-color: #1A2E05; }
 .chsold-head .sold-nav.off { opacity: .35; }
-.chsold-head .badge-sold { background: #14532D; color: #4ADE80; }
-.chsold-new { position: absolute; top: -11px; right: 16px; z-index: 1;
-  background: #22C55E; color: #052E16; font-size: 11px; font-weight: 800;
-  letter-spacing: .05em; border-radius: 999px; padding: 3px 10px; }
-.chsold-list { border-color: #22C55E; }
-.chsold-list .sold-divider { background: #22C55E; }
+.chsold-head .badge-sold { background: #1A2E05; color: #fff; }
+.chsold-list { border-color: #BFFF00; }
+.chsold-list .sold-divider { background: #BFFF00; }
 /* (c) the TOTAL TODAY'S SOLD KEYS box — the lime header is the
    main sold box's; the rows show the short name + split line, the
    TOTAL row is dark green with the grand split. Rows are
@@ -1552,3 +1558,100 @@ html, body { overscroll-behavior-y: none; }
   overflow-y: auto; max-height: 132px; line-height: 1.45; font-size: 15px;
   font-family: inherit; background: var(--surface); color: var(--text);
   border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
+/* v6.2.21 (items 3-6) — composer: Enter = newline (no CSS change
+   needed), multi-file thumbnails, voice-recording bar, focus. */
+.msg-attach-preview { flex-wrap: wrap; align-items: flex-start; }
+.msg-attach-item { position: relative; display: inline-flex; flex-direction: column;
+  gap: 4px; flex: none; }
+.msg-attach-thumb { width: 64px; height: 64px; object-fit: cover; border-radius: 8px;
+  display: block; background: var(--surface2); }
+.msg-attach-name { display: block; max-width: 72px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
+.msg-attach-kind { width: 64px; height: 64px; display: flex; align-items: center;
+  justify-content: center; background: var(--surface2); color: var(--text);
+  border-radius: 8px; font-size: 22px; font-weight: 800; }
+.msg-attach-item .msg-attach-x { position: absolute; top: -8px; right: -8px;
+  margin-left: 0; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 50%; width: 22px; height: 22px; padding: 0; font-size: 14px;
+  display: inline-flex; align-items: center; justify-content: center; }
+.msg-voice-bar { display: flex; align-items: center; gap: 10px; flex: none;
+  background: rgba(239, 68, 68, .14); border: 1px solid #ef4444; border-radius: 12px;
+  padding: 10px 12px; margin-bottom: 10px; }
+.msg-voice-bar[hidden] { display: none; }
+.msg-voice-dot { flex: none; width: 14px; height: 14px; border-radius: 50%;
+  background: #ef4444; animation: msg-voice-blink 1s infinite; }
+@keyframes msg-voice-blink { 50% { opacity: .3; } }
+.msg-voice-text { flex: 1 1 auto; min-width: 0; font-size: 16px; font-weight: 800;
+  color: var(--text); }
+.msg-voice-hint { display: block; font-size: 12px; font-weight: 700; color: var(--muted); }
+.msg-voice-cancel { flex: none; width: 36px; height: 36px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  font-size: 20px; font-weight: 800; line-height: 1; cursor: pointer; }
+.msg-voice-send { flex: none; background: #22c55e; color: #fff; border: 0;
+  border-radius: 999px; padding: 10px 16px; font-size: 14px; font-weight: 800; cursor: pointer; }
+.msg-input-row.msg-composer-focused .msg-plus-btn,
+.msg-input-row.msg-composer-focused #msg-emoji-btn { display: none; }
+
+/* ---- v6.2.21 (items 8-10) ---- */
+/* (item 9) Messages list header: the back arrow is a BIG bold
+   green ← (~44px). Scoped to .msg-head so the Down Servers view
+   and the thread header keep their own small ‹. */
+.msg-head .down-back { font-size: 44px; font-weight: 900; color: #22C55E; line-height: 1; padding: 0 8px 0 0; }
+/* (item 9) Section headings are solid BLUE boxes (#2563EB, white
+   bold text, full-width) instead of plain muted text. This rule
+   overrides the earlier .msg-sec-label (muted, no background);
+   the earlier rule still supplies the size/weight/uppercase. */
+.msg-sec-label { background: #2563EB; color: #fff; padding: 10px 12px; border-radius: 8px; margin: 4px 0 8px; }
+/* (item 8) Seen is GREEN (per the sample) — this overrides the
+   earlier .msg-seen (muted grey); Delivered is grey, same size
+   and alignment as Seen, and replaces nothing — Seen replaces
+   Delivered once the peer opens the thread. */
+.msg-seen { color: #22C55E; font-weight: 700; }
+.msg-delivered { font-size: 11px; color: var(--muted); text-align: right; margin-top: 2px; }
+/* v6.2.21 (item 7) — key-card redesign (picked A3 sample + lifecycle
+   badge + collapse). All rules are APPENDED here; no earlier CSS
+   was edited. Later rules win at equal specificity, so these
+   override the v6.2.18 blue-text name (line ~294) and the light
+   theme name colour (line ~42) — the light override needs its own
+   equal-specificity rule below, or blue text would return on a
+   blue box in light mode. */
+/* 7a: the name is a BLUE SOLID BOX (#2563EB, the sample's blue),
+   white text, hugging the name (inline-flex, capped at the row
+   width; fitKeyNames still shrinks long names inside it). The
+   .client > .row top-aligns the name box with the Active pill —
+   the old align-items:center centred the name against the whole
+   3-pill badges column, so it sat BELOW Active. */
+.client .name { display: inline-flex; max-width: 100%;
+  background: #2563EB; color: #fff; border-radius: 12px;
+  padding: 3px 10px; }
+html[data-theme="light"] .client .name { color: #fff; background: #2563EB; }
+.client > .row { align-items: flex-start; }
+/* 7a: BIG GB number on its own line (used) + smaller "/ limit",
+   exp date on the next line, then the usage bar. No "days left"
+   chip and no usage percent are rendered anywhere on the card
+   (renderClients never prints either — the bar keeps its width). */
+.client .usage-big { font-size: 22px; font-weight: 800;
+  color: var(--text); margin-top: 10px; line-height: 1.2; }
+.client .usage-big .muted { font-size: 15px; font-weight: 700; }
+/* 7b: the LIFECYCLE badge — same shape/width as the v6.2.18 New
+   badge it replaces, in the same 3rd spot of the .badges column
+   (under Online/Offline), so the card does NOT grow. Colours are
+   the spec's exact hexes. */
+.badges .pill-life { width: 84px; text-align: center; }
+.pill-life { background: #64748B; color: #fff; font-size: 12px;
+  font-weight: 800; padding: 3px 9px; border-radius: 12px;
+  white-space: nowrap; }
+.pill-life-new { background: #22C55E; }
+.pill-life-plan { background: #64748B; }
+.pill-life-amber { background: #F59E0B; }
+.pill-life-orange { background: #F97316; }
+.pill-life-red { background: #EF4444; }
+/* 7c: collapse / expand. The "▼ Show buttons" strip is hidden
+   while the card is expanded; when collapsed the .actions grid
+   hides and the strip shows, so the card ends after the usage
+   bar + strip. The strip is a slim full-width ghost pill. */
+.card.client .show-strip { display: none; width: 100%;
+  margin-top: 10px; padding: 8px 6px; font-size: 13px;
+  color: var(--muted); border-radius: 999px; }
+.card.client.collapsed .actions { display: none; }
+.card.client.collapsed .show-strip { display: block; }
