@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.14"
+APP_VERSION = "6.2.15"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -92,6 +92,307 @@ def decrypt_pw(enc):
     return FERNET.decrypt(enc.encode()).decode()
 
 
+# ---------------------------------------------------------------- v6.2.15: server identity + orphan adoption
+def server_identity_for(type_, admin_user, plain_pw):
+    """A backend's identity — sha256(type|admin_user|plaintext pw).
+    It survives IP/domain/name changes (none of those are in it) and
+    delete+re-add (the same login re-added carries the same identity),
+    so sold history can follow the entry. It is a hash, never the
+    password itself."""
+    return hashlib.sha256(
+        ("%s|%s|%s" % (type_, admin_user, plain_pw or "")
+         ).encode()).hexdigest()
+
+
+def server_identity(server):
+    """Identity of a server row (dict-like) — decrypts its stored pw."""
+    try:
+        pw = decrypt_pw(server["admin_pw_enc"]) \
+            if server.get("admin_pw_enc") else ""
+    except Exception:  # noqa: BLE001
+        pw = ""
+    return server_identity_for(server.get("type", ""),
+                               server.get("admin_user", ""), pw)
+
+
+# v6.2.15 (item 1): key-name prefixes that prove which seller a key
+# belongs to — from the live naming on the shared servers. Other
+# resellers have no reliable prefix, so their orphaned rows stay put
+# until an admin entry re-adds the backend (admin takes everything).
+def name_matches_owner(name, owner):
+    if owner == "admin":
+        return True
+    if owner == "xxx09":
+        return (name or "").startswith("X-")
+    if owner == "sbh04":
+        return (name or "").startswith("SBH")
+    if owner == "www93":
+        return "WWW" in (name or "") or (name or "").endswith("ထိW")
+    return False
+
+
+def owner_name_filter_sql(owner):
+    """(fragment, params) for a WHERE clause matching this owner's
+    keys, or (None, ()) for admin (everything)."""
+    if owner == "admin":
+        return None, ()
+    if owner == "xxx09":
+        return "name LIKE 'X-%'", ()
+    if owner == "sbh04":
+        return "name LIKE 'SBH%'", ()
+    if owner == "www93":
+        return "(name LIKE '%WWW%' OR name LIKE '%ထိW')", ()
+    return "1=0", ()
+
+
+def adopt_orphaned_rows(db, new_server_id, owner, identity):
+    """v6.2.15 (item 1): move panel_keys + key_first_seen rows left
+    orphaned under deleted servers with this identity onto the new
+    entry — filtered by the owner's key-name prefix (admin takes
+    everything). Names the new entry already has are left alone
+    (INSERT OR IGNORE); the DELETE only removes rows that now exist
+    under the new entry, so other owners' rows stay orphaned for
+    their own adoption. Returns (keys_moved, seen_moved)."""
+    filt, params = owner_name_filter_sql(owner)
+    moved_keys = moved_seen = 0
+    tombstones = [r[0] for r in db.execute(
+        "SELECT server_id FROM deleted_servers WHERE identity=?",
+        (identity,)).fetchall()]
+    for old_id in tombstones:
+        if old_id == new_server_id:
+            continue
+        for table in ("panel_keys", "key_first_seen"):
+            where = "server_id=?" + ((" AND " + filt) if filt else "")
+            qparams = [old_id] + list(params)
+            if table == "panel_keys":
+                db.execute(
+                    "INSERT OR IGNORE INTO panel_keys"
+                    "(server_id, name, created_at, source) "
+                    "SELECT ?, name, created_at, source FROM panel_keys "
+                    "WHERE " + where, [new_server_id] + qparams)
+            else:
+                db.execute(
+                    "INSERT OR IGNORE INTO key_first_seen"
+                    "(server_id, name, first_seen) "
+                    "SELECT ?, name, first_seen FROM key_first_seen "
+                    "WHERE " + where, [new_server_id] + qparams)
+            cur = db.execute(
+                "DELETE FROM %s WHERE %s AND EXISTS (SELECT 1 FROM %s n "
+                "WHERE n.server_id=? AND n.name=%s.name)"
+                % (table, where, table, table),
+                qparams + [new_server_id])
+            if table == "panel_keys":
+                moved_keys += cur.rowcount
+            else:
+                moved_seen += cur.rowcount
+    return moved_keys, moved_seen
+
+
+def record_server_tombstone(db, server_id, identity):
+    """Remember a deleted entry's identity so a later re-add of the
+    same backend can adopt its orphaned history rows."""
+    db.execute("INSERT OR IGNORE INTO deleted_servers"
+               "(server_id, identity, deleted_at) VALUES(?, ?, ?)",
+               (server_id, identity, int(time.time())))
+
+
+def _migrate_v6215_entries(db):
+    """v6.2.15 (item 3): one-time creation of the shared-JP entries —
+    ALL-JP2 for xxx09/sbh04/www93 + SBH-JP-PREMIUM for xxx09/www93 —
+    and adoption of the orphaned rows under the deleted ALL-JP2 admin
+    entry (server_id 12: 95 panel_keys + 96 key_first_seen, live
+    2026-11-30 14:29 backup). Returns True when done (so
+    ensure_schema can set the meta flag); False when the panel
+    password cannot be recovered yet (retried on the next start).
+    Field values: the deleted admin entry's own row when it still
+    exists (id 12, or ALL-JP2 owned by admin); otherwise the values
+    read from the 2026-11-30 14:22 backup (taken before the 14:29
+    deletion) — base_url https://all-jp2.abcdxyz1.cyou:2053,
+    panel_path /MnNw14Em75UQ1x29KA/, share all-jp2.th-xi.giize.com
+    :1080, xui/JP, is_free 0, is_sales 0, sort_order 0. The password
+    is NEVER stored here — it is decrypted from SBH-JP-PREMIUM,
+    which shares the same login (kohein), or from any other xui
+    entry with the same admin_user. Adoption matches key-name owner
+    prefixes (X- -> X, SBH* -> SBH, WWW/ထိW -> WWW); a row no
+    prefix matches (e.g. 'SaiLin-28-1-2027ထိ') stays orphaned under
+    server_id 12 — preserved by the tombstone below, never deleted,
+    and adoptable by any later re-add of the same backend."""
+    # NOTE: this runs on ensure_schema's RAW sqlite3 connection (no
+    # row_factory) as well as on get_db's Row connection — fetch
+    # explicit columns and use INDEX access, never dict(row).
+    old = db.execute(
+        "SELECT base_url, panel_path, share_host, share_port, "
+        "is_free, is_sales, sort_order, admin_pw_enc FROM servers "
+        "WHERE id=12 OR (name='ALL-JP2' AND owner='admin')").fetchone()
+    if old:
+        ajp2 = (old[0], old[1], old[2], old[3], old[4], old[5], old[6])
+        pw_enc = old[7]
+        try:
+            pw = FERNET.decrypt(pw_enc.encode()).decode()
+        except Exception:  # noqa: BLE001
+            pw = None
+    else:
+        ajp2 = ("https://all-jp2.abcdxyz1.cyou:2053",
+                "/MnNw14Em75UQ1x29KA/", "all-jp2.th-xi.giize.com",
+                1080, 0, 0, 0)
+        pw = None
+    if not pw:
+        for row in db.execute(
+                "SELECT admin_pw_enc FROM servers "
+                "WHERE name='SBH-JP-PREMIUM'"):
+            try:
+                pw = FERNET.decrypt(row[0].encode()).decode()
+            except Exception:  # noqa: BLE001
+                pw = None
+            if pw:
+                break
+    if not pw:
+        for row in db.execute(
+                "SELECT admin_pw_enc FROM servers WHERE type='xui' "
+                "AND admin_user='kohein' AND admin_pw_enc<>''"):
+            try:
+                pw = FERNET.decrypt(row[0].encode()).decode()
+            except Exception:  # noqa: BLE001
+                pw = None
+            if pw:
+                break
+    if not pw:
+        return False
+    now = int(time.time())
+    ident = server_identity_for("xui", "kohein", pw)
+    enc = FERNET.encrypt(pw.encode()).decode()
+    base_url, panel_path, share_host, share_port, is_free, is_sales, \
+        sort_order = ajp2
+    # SBH-JP-PREMIUM's own row (when present) supplies its entries'
+    # fields; the recorded values from the 14:22 backup are the
+    # fallback (share all-jp1.th-xi.giize.com:1080, flags 0/0/0).
+    sbh = db.execute(
+        "SELECT base_url, panel_path, share_host, share_port, "
+        "is_free, is_sales, sort_order FROM servers "
+        "WHERE name='SBH-JP-PREMIUM' AND owner='sbh04'").fetchone()
+    if sbh:
+        sbh_fields = (sbh[0], sbh[1], sbh[2], sbh[3], sbh[4], sbh[5],
+                      sbh[6])
+    else:
+        sbh_fields = ("https://jp-premium.abcdxyz1.cyou:2053",
+                      "/8Yc7lkngaooKjQykCJ/", "all-jp1.th-xi.giize.com",
+                      1080, 0, 0, 0)
+    entries = [
+        ("ALL-JP2", "xxx09", base_url, panel_path, share_host,
+         share_port, is_free, is_sales, sort_order),
+        ("ALL-JP2", "sbh04", base_url, panel_path, share_host,
+         share_port, is_free, is_sales, sort_order),
+        ("ALL-JP2", "www93", base_url, panel_path, share_host,
+         share_port, is_free, is_sales, sort_order),
+        ("SBH-JP-PREMIUM", "xxx09") + sbh_fields,
+        ("SBH-JP-PREMIUM", "www93") + sbh_fields,
+    ]
+    new_ids = {}
+    for (name, owner, burl, ppath, shost, sport, ifree, isales,
+         sorder) in entries:
+        row = db.execute(
+            "SELECT id FROM servers WHERE name=? AND owner=?",
+            (name, owner)).fetchone()
+        if row:
+            new_ids[(name, owner)] = row[0]
+            continue
+        cur = db.execute(
+            """INSERT INTO servers (name, country, type, base_url,
+               panel_path, admin_user, admin_pw_enc, share_host,
+               share_port, is_free, is_sales, sort_order, created_at,
+               owner, identity)
+               VALUES (?, 'JP', 'xui', ?, ?, 'kohein', ?, ?, ?, ?, ?, ?,
+               ?, ?, ?)""",
+            (name, burl, ppath, enc, shost, sport, ifree,
+             isales, sorder, now, owner, ident))
+        new_ids[(name, owner)] = cur.lastrowid
+    # v6.2.15 (item 1): an adopted entry's first_seen rows are REAL
+    # history (copied from the deleted entry), not unknowns — so the
+    # entry is marked seeded (soldkey_seeded_<id>). Otherwise
+    # ensure_first_seen's first-scan seed path returns all zeros and
+    # every adopted key is invisible in sold counts until the SECOND
+    # scan (found live 2026-11-30: the 3 X- keys on the new ALL-JP2
+    # entry missed xxx09's first overview). Entries with no adopted
+    # rows keep the flag too — ensure_first_seen's empty-rows guard
+    # re-seeds them with 0 on first scan, exactly as for a genuinely
+    # new server.
+    for _id in new_ids.values():
+        db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                   "VALUES(?, '1')", ("soldkey_seeded_%d" % _id,))
+    # Tombstone the deleted ALL-JP2 admin entry so future re-adds can
+    # adopt any leftovers; then adopt the orphaned rows with the
+    # prefix split (X- -> X, SBH -> SBH, W/WWW -> WWW). Rows no prefix
+    # matches stay under server_id 12 — never deleted, never moved to
+    # the wrong seller.
+    record_server_tombstone(db, 12, ident)
+    has_orphans = db.execute(
+        "SELECT COUNT(*) FROM panel_keys WHERE server_id=12"
+        ).fetchone()[0] or db.execute(
+        "SELECT COUNT(*) FROM key_first_seen WHERE server_id=12"
+        ).fetchone()[0]
+    if has_orphans:
+        for owner in ("xxx09", "sbh04", "www93"):
+            adopt_orphaned_rows(
+                db, new_ids[("ALL-JP2", owner)], owner, ident)
+    return True
+
+
+def auto_add_peer_entries(server_id):
+    """v6.2.15 (item 5): after a server entry is added, auto-create
+    entries for the other sellers on the same backend — matched by
+    user/pass identity (same login) and by live-key owner prefixes
+    (X-/SBH-/WWW-). Best-effort: a fetch failure or an owner with no
+    prefix leaves the entry uncreated (the admin can add it by hand);
+    it never fails the add itself. Never duplicates an entry an
+    owner already has on this backend."""
+    try:
+        server = get_server(server_id)
+        if not server:
+            return
+        ident = server_identity(server)
+        db = get_db()
+        covered = {r[0] for r in db.execute(
+            "SELECT owner FROM servers WHERE identity=?", (ident,))}
+        try:
+            client = make_client(server)
+            if server["type"] == "xui":
+                names = [c["name"] for c in client.list_merged_clients()]
+            else:
+                names = [c["name"] for c in client.list_users()]
+        except Exception:  # noqa: BLE001
+            return
+        detected = set()
+        for n in names:
+            for owner in ("xxx09", "sbh04", "www93"):
+                if name_matches_owner(n, owner):
+                    detected.add(owner)
+        for owner in sorted(detected):
+            if owner == server["owner"] or owner in covered:
+                continue
+            if not get_user(owner):
+                continue
+            cur = db.execute(
+                """INSERT INTO servers (name, country, type, base_url,
+                   panel_path, admin_user, admin_pw_enc, share_host,
+                   share_port, is_free, is_sales, sort_order,
+                   created_at, owner, identity)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (server["name"], server["country"], server["type"],
+                 server["base_url"], server["panel_path"],
+                 server["admin_user"], server["admin_pw_enc"],
+                 server["share_host"], server["share_port"],
+                 server["is_free"], server["is_sales"],
+                 server["sort_order"], int(time.time()), owner, ident))
+            db.commit()
+            try:
+                adopt_orphaned_rows(db, cur.lastrowid, owner, ident)
+                db.commit()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ---------------------------------------------------------------- database
 _SCHEMA_HEALED = set()
 _SCHEMA_LOCK = threading.Lock()
@@ -115,6 +416,100 @@ def ensure_schema():
                               name TEXT NOT NULL,
                               first_seen INTEGER NOT NULL,
                               PRIMARY KEY (server_id, name))""")
+            # v6.2.15 (items 1, 4, 13/14): server identity (survives
+            # IP/domain changes + delete/re-add), the closing-total
+            # ledger (frozen sold days) + its staging table, deleted-
+            # server tombstones (for orphan adoption), and the
+            # reseller/admin message threads.
+            db.execute("""CREATE TABLE IF NOT EXISTS panel_messages (
+                              id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              thread_key TEXT NOT NULL,
+                              sender TEXT NOT NULL,
+                              recipient TEXT NOT NULL,
+                              body TEXT NOT NULL,
+                              created_at INTEGER NOT NULL,
+                              is_read INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread "
+                       "ON panel_messages(thread_key, id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_messages_recip "
+                       "ON panel_messages(recipient, is_read)")
+            db.execute("""CREATE TABLE IF NOT EXISTS message_reads (
+                              thread_key TEXT NOT NULL,
+                              username TEXT NOT NULL,
+                              last_read_id INTEGER NOT NULL DEFAULT 0,
+                              PRIMARY KEY (thread_key, username))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS sold_ledger (
+                              sale_date TEXT NOT NULL,
+                              owner TEXT NOT NULL,
+                              server_id INTEGER NOT NULL,
+                              name TEXT NOT NULL,
+                              months INTEGER NOT NULL,
+                              country TEXT NOT NULL,
+                              server_name TEXT NOT NULL DEFAULT '',
+                              created_at INTEGER NOT NULL,
+                              PRIMARY KEY (sale_date, server_id, name))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS sold_stage (
+                              sale_date TEXT NOT NULL,
+                              owner TEXT NOT NULL,
+                              server_id INTEGER NOT NULL,
+                              name TEXT NOT NULL,
+                              months INTEGER NOT NULL,
+                              country TEXT NOT NULL,
+                              server_name TEXT NOT NULL DEFAULT '',
+                              created_at INTEGER NOT NULL,
+                              PRIMARY KEY (sale_date, server_id, name))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS deleted_servers (
+                              server_id INTEGER NOT NULL,
+                              identity TEXT NOT NULL,
+                              deleted_at INTEGER NOT NULL,
+                              PRIMARY KEY (server_id, identity))""")
+            srv_cols = [r[1] for r in
+                        db.execute("PRAGMA table_info(servers)")]
+            if "identity" not in srv_cols:
+                db.execute("ALTER TABLE servers ADD COLUMN identity "
+                           "TEXT NOT NULL DEFAULT ''")
+            # v6.2.15 (item 1): backfill identities for existing
+            # servers — sha256(type|admin_user|plaintext pw). A
+            # server re-added later with the same login carries the
+            # same identity even when its IP/domain/name changed.
+            for _r in db.execute(
+                    "SELECT id, type, admin_user, admin_pw_enc "
+                    "FROM servers WHERE identity='' OR identity IS NULL"):
+                try:
+                    _pw = FERNET.decrypt(_r[3].encode()).decode()
+                except Exception:  # noqa: BLE001
+                    _pw = ""
+                _ident = hashlib.sha256(
+                    ("%s|%s|%s" % (_r[1], _r[2], _pw)).encode()).hexdigest()
+                db.execute("UPDATE servers SET identity=? WHERE id=?",
+                           (_ident, _r[0]))
+            # v6.2.15 (item 3): one-time entries for the shared JP
+            # servers — ALL-JP2 for xxx09/sbh04/www93 + SBH-JP-PREMIUM
+            # for xxx09/www93 — and adoption of the orphaned rows
+            # left under the deleted ALL-JP2 admin entry (server_id
+            # 12: 95 panel_keys + 96 key_first_seen). The old entry's
+            # fields come from the 2026-11-30 14:22 backup (taken
+            # before the 14:29 deletion); the panel password is NOT
+            # stored here — it is decrypted from SBH-JP-PREMIUM,
+            # which shares the same login (kohein), or from any
+            # other xui entry with the same admin_user.
+            if not db.execute(
+                    "SELECT value FROM meta WHERE key="
+                    "'soldkey_entries_v6215'").fetchone():
+                try:
+                    _migrated = _migrate_v6215_entries(db)
+                except Exception as exc:  # noqa: BLE001
+                    # Never swallow silently: a failed migration
+                    # leaves the shared-JP entries missing and the
+                    # orphaned rows unadopted, and the flag below
+                    # stays unset so the next start retries — but the
+                    # failure must be visible in the service log.
+                    print("v6.2.15 migration failed: %r" % (exc,),
+                          file=sys.stderr, flush=True)
+                    _migrated = False
+                if _migrated:
+                    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                               "VALUES('soldkey_entries_v6215', '1')")
             cols = [r[1] for r in
                     db.execute("PRAGMA table_info(panel_keys)")]
             if cols and "source" not in cols:
@@ -281,6 +676,55 @@ def init_db():
                       name TEXT NOT NULL,
                       first_seen INTEGER NOT NULL,
                       PRIMARY KEY (server_id, name))""")
+    # v6.2.15 (items 1, 4, 13/14): same tables as ensure_schema
+    # creates for older DBs — messages, sold ledger + stage,
+    # deleted-server tombstones, servers.identity.
+    db.execute("""CREATE TABLE IF NOT EXISTS panel_messages (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      thread_key TEXT NOT NULL,
+                      sender TEXT NOT NULL,
+                      recipient TEXT NOT NULL,
+                      body TEXT NOT NULL,
+                      created_at INTEGER NOT NULL,
+                      is_read INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_messages_thread "
+               "ON panel_messages(thread_key, id)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_messages_recip "
+               "ON panel_messages(recipient, is_read)")
+    db.execute("""CREATE TABLE IF NOT EXISTS message_reads (
+                      thread_key TEXT NOT NULL,
+                      username TEXT NOT NULL,
+                      last_read_id INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (thread_key, username))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS sold_ledger (
+                      sale_date TEXT NOT NULL,
+                      owner TEXT NOT NULL,
+                      server_id INTEGER NOT NULL,
+                      name TEXT NOT NULL,
+                      months INTEGER NOT NULL,
+                      country TEXT NOT NULL,
+                      server_name TEXT NOT NULL DEFAULT '',
+                      created_at INTEGER NOT NULL,
+                      PRIMARY KEY (sale_date, server_id, name))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS sold_stage (
+                      sale_date TEXT NOT NULL,
+                      owner TEXT NOT NULL,
+                      server_id INTEGER NOT NULL,
+                      name TEXT NOT NULL,
+                      months INTEGER NOT NULL,
+                      country TEXT NOT NULL,
+                      server_name TEXT NOT NULL DEFAULT '',
+                      created_at INTEGER NOT NULL,
+                      PRIMARY KEY (sale_date, server_id, name))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS deleted_servers (
+                      server_id INTEGER NOT NULL,
+                      identity TEXT NOT NULL,
+                      deleted_at INTEGER NOT NULL,
+                      PRIMARY KEY (server_id, identity))""")
+    _srv_cols = [r[1] for r in db.execute("PRAGMA table_info(servers)")]
+    if "identity" not in _srv_cols:
+        db.execute("ALTER TABLE servers ADD COLUMN identity "
+                   "TEXT NOT NULL DEFAULT ''")
     # v6.2.0: one row per key the nightly cleanup touches (deleted or
     # failed), so the Settings page can show what happened each night.
     db.execute("""CREATE TABLE IF NOT EXISTS cleanup_log (
@@ -489,6 +933,23 @@ def months_for_duration(created, expiry):
     return max(1, int(days / 30.0 + 0.5))
 
 
+_TEST_TOKEN_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def is_test_key(name):
+    """v6.2.15 (item 2): a test/trial key — excluded from TODAY'S
+    SOLD KEY (today box + 30-day history). A TEST/TRIAL segment:
+    split the name on non-alphanumerics; a token counts when it
+    STARTS with TEST or TRIAL (Nov29-TEST-KEY, NOV28-TEST-SG,
+    Test29wwwAMN, TRIAL_KhinHninPhyu). Plain 'test' inside another
+    word (Latest) does not count."""
+    for tok in _TEST_TOKEN_RE.split(name or ""):
+        u = tok.upper()
+        if u.startswith("TEST") or u.startswith("TRIAL"):
+            return True
+    return False
+
+
 def first_seen_map(server_id):
     rows = get_db().execute(
         "SELECT name, first_seen FROM key_first_seen WHERE server_id=?",
@@ -521,6 +982,27 @@ def ensure_first_seen(server_id, live_names):
                         (meta_key,)).fetchone()
     now = int(time.time())
     live = set(live_names)
+    # v6.2.15 (item 3/5): on a SHARED xui backend several entries scan
+    # the same panel — without this, every entry stamps every live
+    # name first_seen=now, and other owners' prefixed keys count as
+    # this entry's sales (found live 2026-11-30: SBH*/W* keys stamped
+    # on xxx09's new ALL-JP2 entry counted for xxx09). A name matching
+    # a DIFFERENT reseller's prefix is never stamped here; unprefixed
+    # names stay (ambiguous — the panel cannot tell whose they are,
+    # same as the v6.2.14 Hoddify limitation) and the admin stamps
+    # everything. The prune below also deletes any such wrong-entry
+    # rows left by an earlier unfiltered scan, so the fix self-heals.
+    try:
+        _owner = (get_server(server_id) or {}).get("owner") or "admin"
+    except Exception:  # noqa: BLE001
+        _owner = "admin"
+    if _owner != "admin":
+        _resellers = ("xxx09", "sbh04", "www93", "sth28", "mk10",
+                      "mt95")
+        live = {n for n in live
+                if name_matches_owner(n, _owner) or not any(
+                    name_matches_owner(n, o) for o in _resellers
+                    if o != _owner)}
     # v6.2.9: first_seen is ONLY for keys this panel did NOT create —
     # panel-created keys are tracked in panel_keys (incl. swaps, which
     # the sold box must never count), so stamping them here would let a
@@ -609,6 +1091,74 @@ def sold_payload(buyers, today):
             "summary": [{"months": m, "count": summary[m]}
                         for m in sorted(summary)],
             "total": len(ordered)}
+
+
+# ---------------------------------------------------------------- v6.2.15 (item 4): closing-total ledger
+_SOLD_LEDGER_LOCK = threading.Lock()
+
+
+def stage_and_freeze_sold(sold_rows, today):
+    """Freeze each day's sold list at midnight as it stands live in
+    the panel — the user's closing total (ပိတ်စာရင်း, 2026-11-30
+    14:15): after 00:00, deletions/renames must never change a
+    frozen day. Pragmatic lazy freeze: every overview scan stages
+    TODAY's live list (replaced each scan, caller's own servers
+    only); when the first scan of a new day runs, the staged rows
+    for earlier dates — the LAST scan before midnight — are moved
+    into the ledger and never touched again. A frozen day is
+    therefore the last scan before midnight, not exactly 00:00
+    (an exact 00:00 freeze would need a VPS cron); keys created
+    after the day's last scan are missed. Only call with a complete
+    scan (never on a failed/partial scan)."""
+    with _SOLD_LEDGER_LOCK:
+        db = get_db()
+        today_iso = today.isoformat()
+        for (d,) in db.execute(
+                "SELECT DISTINCT sale_date FROM sold_stage "
+                "WHERE sale_date < ?", (today_iso,)).fetchall():
+            db.execute(
+                "INSERT OR IGNORE INTO sold_ledger "
+                "(sale_date, owner, server_id, name, months, country, "
+                "server_name, created_at) "
+                "SELECT sale_date, owner, server_id, name, months, "
+                "country, server_name, created_at FROM sold_stage "
+                "WHERE sale_date=?", (d,))
+            db.execute("DELETE FROM sold_stage WHERE sale_date=?", (d,))
+        me = current_user()["username"]
+        db.execute("DELETE FROM sold_stage WHERE sale_date=? AND owner=?",
+                   (today_iso, me))
+        for b in sold_rows:
+            db.execute(
+                "INSERT OR IGNORE INTO sold_stage "
+                "(sale_date, owner, server_id, name, months, country, "
+                "server_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (today_iso, me, b["server_id"], b["key"], b["months"],
+                 b["country"], b.get("server", ""), b["created_at"]))
+        db.commit()
+
+
+def ledger_rows_for(owner, start_date, end_date):
+    """Frozen sold rows for past dates, bucketed by Yangon date —
+    the ledger is authoritative for its dates: live rows for those
+    dates are dropped by the caller (a key deleted after midnight
+    still counts, exactly as the closing total demands). Dates with
+    no ledger rows (before v6.2.15, or days with no scans) fall back
+    to the live scan."""
+    rows = get_db().execute(
+        "SELECT sale_date, server_id, name, months, country, "
+        "server_name, created_at FROM sold_ledger "
+        "WHERE owner=? AND sale_date>=? AND sale_date<? "
+        "ORDER BY sale_date DESC, created_at DESC",
+        (owner, start_date.isoformat(), end_date.isoformat())).fetchall()
+    by_date = {}
+    for r in rows:
+        d = datetime.fromisoformat(r["sale_date"]).date()
+        by_date.setdefault(d, []).append({
+            "name": strip_key_date(r["name"]),
+            "months": r["months"], "country": r["country"],
+            "server": r["server_name"], "server_id": r["server_id"],
+            "key": r["name"], "created_at": r["created_at"]})
+    return by_date
 
 
 def user_hash(password, salt=None):
@@ -1008,9 +1558,14 @@ def server_page(server_id):
 
 @app.route("/settings")
 @login_required
-@require_admin
 def settings():
-    return render_template("settings.html")
+    # v6.2.15 (item 12): resellers get their own Settings page —
+    # channel name + own presets + Contact KHP only. The admin page
+    # stays admin-only through its APIs (all @require_admin); the
+    # template itself never renders admin sections for a reseller.
+    if current_user()["role"] == "admin":
+        return render_template("settings.html")
+    return render_template("reseller_settings.html")
 
 
 # ---------------------------------------------------------------- servers
@@ -2251,6 +2806,15 @@ def api_key_overview():
                 months = months_for_duration(created, exp)
                 if not months:
                     continue
+                # v6.2.15 (item 2): test keys are never sales — a
+                # TEST/TRIAL name segment, or a duration under 15
+                # days. 29-day keys still count as 1M (user rule
+                # 2026-11-30 14:15). Applies to today AND the 30-day
+                # history (same loop) and to the ledger staging below.
+                if is_test_key(c["name"]):
+                    continue
+                if (exp - created) < 15 * 86400:
+                    continue
                 sold_all.append({
                     "name": strip_key_date(c["name"]),
                     "months": months,
@@ -2290,15 +2854,35 @@ def api_key_overview():
             (pc for b in buckets.values() for pc in b["expired"]),
             key=lambda r: r["expiry"],
             reverse=True)[:OVERVIEW_LIST_CAP]}
+    # v6.2.15 (item 4): stage today's live list + freeze any earlier
+    # staged day into the closing-total ledger. Skipped on a failed
+    # scan — a partial list must never replace today's stage.
+    # TODAY's rows only: passing the whole 30-day sold_all would
+    # stamp every past sale with today's date, and the midnight
+    # freeze would then book all 30 days' sales into one ledger
+    # day (total30 inflates).
+    if not any_failed:
+        stage_and_freeze_sold(
+            [b for b in sold_all
+             if datetime.fromtimestamp(b["created_at"], MM).date()
+             == today],
+            today)
     # v6.2.10 (item 2): bucket the 30-day sales by Yangon date —
     # newest day first, only days with sales; the 30-day total is the
     # TRUE count across those days (each day's payload caps its buyer
-    # list at 200, its total stays true).
+    # list at 200, its total stays true). v6.2.15 (item 4): frozen
+    # ledger rows WIN for their dates (a key deleted after midnight
+    # still counts); dates with no ledger rows fall back to the live
+    # scan (before v6.2.15, or days with no scans).
     sold_by_date = {}
     for b in sold_all:
         sold_by_date.setdefault(
             datetime.fromtimestamp(b["created_at"], MM).date(),
             []).append(b)
+    frozen = ledger_rows_for(
+        me, today - timedelta(days=29), today)
+    for d, rows in frozen.items():
+        sold_by_date[d] = rows
     history_days = []
     total30 = 0
     for d in sorted(sold_by_date, reverse=True):
@@ -2366,21 +2950,40 @@ def api_add_server():
         return jsonify({"ok": False,
                         "error": "owner is not a known user"}), 400
     db = get_db()
+    plain_pw = data.get("admin_pw") or ""
     cur = db.execute(
         """INSERT INTO servers (name, country, type, base_url, panel_path,
            admin_user, admin_pw_enc, share_host, share_port, is_free,
-           is_sales, sort_order, created_at, owner)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           is_sales, sort_order, created_at, owner, identity)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (data["name"].strip(), (data.get("country") or "").strip(),
          data["type"], data["base_url"].strip().rstrip("/"),
          (data.get("panel_path") or "").strip(),
          (data.get("admin_user") or "kohein").strip(),
-         encrypt_pw(data.get("admin_pw") or ""),
+         encrypt_pw(plain_pw),
          data["share_host"].strip(), int(data.get("share_port") or 1080),
          1 if data.get("is_free") else 0, 1 if data.get("is_sales") else 0,
-         int(data.get("sort_order") or 0), int(time.time()), owner))
+         int(data.get("sort_order") or 0), int(time.time()), owner,
+         server_identity_for(data["type"],
+                             (data.get("admin_user") or "kohein").strip(),
+                             plain_pw)))
+    new_id = cur.lastrowid
     db.commit()
-    return jsonify({"ok": True, "id": cur.lastrowid})
+    # v6.2.15 (item 1): a re-added backend adopts its orphaned
+    # history (same identity, deleted earlier). v6.2.15 (item 5):
+    # auto-create entries for the other sellers on this backend.
+    # Both are best-effort — the add itself already succeeded.
+    try:
+        adopt_orphaned_rows(
+            db, new_id, owner,
+            server_identity_for(
+                data["type"],
+                (data.get("admin_user") or "kohein").strip(), plain_pw))
+        auto_add_peer_entries(new_id)
+        db.commit()
+    except Exception:  # noqa: BLE001
+        pass
+    return jsonify({"ok": True, "id": new_id})
 
 
 @app.route("/api/servers/<int:server_id>", methods=["PUT"])
@@ -2421,6 +3024,13 @@ def api_edit_server(server_id):
 @require_admin
 def api_delete_server(server_id):
     db = get_db()
+    # v6.2.15 (item 1): tombstone the identity BEFORE deleting — the
+    # panel_keys / key_first_seen rows stay orphaned (never deleted
+    # with the entry), so a later re-add of the same backend can
+    # adopt them back.
+    server = get_server(server_id)
+    if server:
+        record_server_tombstone(db, server_id, server_identity(server))
     db.execute("DELETE FROM servers WHERE id=?", (server_id,))
     db.commit()
     HEALTH_CACHE.pop(server_id, None)
@@ -3209,6 +3819,226 @@ def api_delete_user(username):
         return jsonify({"ok": False, "error": "user not found"}), 404
     delete_user(username)
     return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------- v6.2.15 (items 12-14): reseller self-service + messages
+# Reseller-to-reseller messaging is ONLY among SBH + WWW + Dolly
+# (user decision 2026-11-30 15:53) — STH, X and MT message the admin
+# only. The admin sees every thread (read access, user correction
+# 2026-11-30 15:54 "ငါမြင်ခွင့်မရှိဘူးလား") but can only write in
+# threads he belongs to.
+CHAT_GROUP = {"sbh04", "www93", "mk10"}
+
+
+def thread_key_for(a, b):
+    return "|".join(sorted([a, b]))
+
+
+def can_message(sender, peer):
+    """May sender open/send in a 1:1 thread with peer? Admin <-> any
+    user; resellers only inside CHAT_GROUP. Never to oneself."""
+    if sender == peer:
+        return False
+    if sender == "admin" or peer == "admin":
+        return True
+    return sender in CHAT_GROUP and peer in CHAT_GROUP
+
+
+def _display_of(username):
+    if username == "admin":
+        return "KHP"
+    u = get_user(username)
+    return (u or {}).get("display_name") or username
+
+
+def _thread_unread(db, key, username):
+    row = db.execute(
+        "SELECT last_read_id FROM message_reads "
+        "WHERE thread_key=? AND username=?", (key, username)).fetchone()
+    last = row["last_read_id"] if row else 0
+    return db.execute(
+        "SELECT COUNT(*) c FROM panel_messages WHERE thread_key=? "
+        "AND id>? AND sender<>?", (key, last, username)).fetchone()["c"]
+
+
+def _mark_thread_read(db, key, username):
+    last = db.execute(
+        "SELECT MAX(id) m FROM panel_messages WHERE thread_key=?",
+        (key,)).fetchone()["m"]
+    if last:
+        db.execute(
+            "INSERT INTO message_reads(thread_key, username, "
+            "last_read_id) VALUES(?, ?, ?) "
+            "ON CONFLICT(thread_key, username) DO UPDATE SET "
+            "last_read_id=MAX(last_read_id, excluded.last_read_id)",
+            (key, username, last))
+
+
+@app.route("/api/me")
+@login_required
+def api_me():
+    u = current_user()
+    return jsonify({"ok": True, "username": u["username"],
+                    "role": u["role"],
+                    "display_name": _display_of(u["username"])})
+
+
+@app.route("/api/me/display-name", methods=["PUT"])
+@login_required
+def api_my_display_name():
+    """v6.2.15 (item 12): a reseller edits ONLY their own channel
+    name. Server-side: the username always comes from the session —
+    no field in the body can point it at anyone else."""
+    data = request.get_json(force=True, silent=True) or {}
+    name = (data.get("display_name") or "").strip()
+    if not name:
+        return jsonify({"ok": False,
+                        "error": "display name needed"}), 400
+    if len(name) > 64:
+        return jsonify({"ok": False,
+                        "error": "display name too long"}), 400
+    set_user_display_name(current_user()["username"], name)
+    return jsonify({"ok": True, "display_name": name})
+
+
+@app.route("/api/me/presets", methods=["PUT"])
+@login_required
+def api_my_presets_put():
+    """v6.2.15 (item 12): a reseller edits ONLY their own presets
+    (prices/GB/months). Same validation as the admin path; the
+    username always comes from the session."""
+    data = request.get_json(force=True, silent=True) or {}
+    body = data.get("presets") if isinstance(data.get("presets"),
+                                             dict) else data
+    if "outline" not in body and "vless" not in body:
+        return jsonify({"ok": False,
+                        "error": "outline and/or vless tiers needed"}), 400
+    try:
+        set_user_presets(current_user()["username"],
+                         body.get("outline"), body.get("vless"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True,
+                    "presets": get_user_presets(
+                        current_user()["username"])})
+
+
+@app.route("/api/messages/unread")
+@login_required
+def api_messages_unread():
+    me = current_user()
+    db = get_db()
+    keys = [r[0] for r in db.execute(
+        "SELECT DISTINCT thread_key FROM panel_messages").fetchall()]
+    total = 0
+    for k in keys:
+        if me["role"] == "admin" or me["username"] in k.split("|"):
+            total += _thread_unread(db, k, me["username"])
+    return jsonify({"ok": True, "unread": total})
+
+
+@app.route("/api/messages/threads")
+@login_required
+def api_messages_threads():
+    """Visible threads for the caller, newest message first. Admin:
+    every thread (own + reseller-to-reseller, read access). Reseller:
+    only threads they belong to. Each row carries the title, the
+    last message preview, and the caller's unread count."""
+    me = current_user()
+    db = get_db()
+    keys = [r[0] for r in db.execute(
+        "SELECT DISTINCT thread_key FROM panel_messages").fetchall()]
+    out = []
+    for k in keys:
+        parts = k.split("|")
+        if len(parts) != 2:
+            continue
+        if me["role"] != "admin" and me["username"] not in parts:
+            continue
+        last = db.execute(
+            "SELECT id, sender, body, created_at FROM panel_messages "
+            "WHERE thread_key=? ORDER BY id DESC LIMIT 1",
+            (k,)).fetchone()
+        if not last:
+            continue
+        if me["username"] in parts:
+            peer = parts[1] if parts[0] == me["username"] else parts[0]
+            title = _display_of(peer)
+            writable = True
+        else:
+            # admin reading a reseller-to-reseller thread: read-only.
+            title = "%s ↔ %s" % (_display_of(parts[0]),
+                                 _display_of(parts[1]))
+            writable = False
+        out.append({"key": k, "title": title,
+                    "last_body": last["body"],
+                    "last_at": last["created_at"],
+                    "last_sender": _display_of(last["sender"]),
+                    "unread": _thread_unread(db, k, me["username"]),
+                    "writable": writable})
+    out.sort(key=lambda t: -t["last_at"])
+    return jsonify({"ok": True, "threads": out})
+
+
+@app.route("/api/messages/thread/<path:key>")
+@login_required
+def api_messages_thread(key):
+    """One thread's messages (oldest first). Opening it marks it
+    read for the caller. Resellers may only open their own threads;
+    the admin may open any thread (read access)."""
+    me = current_user()
+    parts = key.split("|")
+    if len(parts) != 2:
+        return jsonify({"ok": False, "error": "bad thread"}), 400
+    if me["role"] != "admin" and me["username"] not in parts:
+        return jsonify({"ok": False, "error": "not your thread"}), 403
+    db = get_db()
+    rows = db.execute(
+        "SELECT id, sender, body, created_at FROM panel_messages "
+        "WHERE thread_key=? ORDER BY id ASC LIMIT 500",
+        (key,)).fetchall()
+    _mark_thread_read(db, key, me["username"])
+    db.commit()
+    writable = me["username"] in parts
+    return jsonify({"ok": True, "key": key, "writable": writable,
+                    "messages": [{
+                        "id": r["id"], "sender": r["sender"],
+                        "sender_name": _display_of(r["sender"]),
+                        "body": r["body"],
+                        "created_at": r["created_at"]} for r in rows]})
+
+
+@app.route("/api/messages/send", methods=["POST"])
+@login_required
+def api_messages_send():
+    """Send one message. Body: {peer, body}. The thread is derived
+    from sender + peer — a reseller cannot address a thread they do
+    not belong to, and cannot open a thread with someone outside the
+    allowed pairs (admin <-> anyone; SBH/WWW/Dolly among themselves).
+    The admin cannot write in a reseller-to-reseller thread (he is
+    not a participant there — read-only)."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    peer = (data.get("peer") or "").strip()
+    body = (data.get("body") or "").strip()
+    if not body:
+        return jsonify({"ok": False, "error": "message needed"}), 400
+    if len(body) > 2000:
+        return jsonify({"ok": False,
+                        "error": "message too long"}), 400
+    if peer != "admin" and not get_user(peer):
+        return jsonify({"ok": False, "error": "unknown user"}), 400
+    if not can_message(me["username"], peer):
+        return jsonify({"ok": False,
+                        "error": "cannot message this user"}), 403
+    key = thread_key_for(me["username"], peer)
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO panel_messages(thread_key, sender, recipient, "
+        "body, created_at, is_read) VALUES(?, ?, ?, ?, ?, 0)",
+        (key, me["username"], peer, body, int(time.time())))
+    db.commit()
+    return jsonify({"ok": True, "id": cur.lastrowid, "key": key})
 
 
 # ---------------------------------------------------------------- bulk server import (v6, Super Admin only)
