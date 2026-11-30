@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>{% block title %}KHP Panel{% endblock %}</title>
 {# v6.1.11: PWA — installable as an app (Home screen icon, standalone
    full-screen, no browser address bar). Zoom is NOT disabled: the
@@ -42,7 +42,7 @@
        (fitHeaderTitle, floor 15px). #}
     <h1>{{ session.get('display_name') or 'KHP FAMILY PANEL' }}</h1>
     <div class="sub">Own VPN Panel</div>
-    <div class="hdr-ver-sub">v{{ app_version }}</div>
+    <div class="hdr-ver-sub">V {{ app_version }}</div>
   </div>
   </div>
   <div class="spacer"></div>
