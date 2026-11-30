@@ -576,7 +576,14 @@ async function renderMsgPeers() {
       MSG_PEERS.map((p, i) =>
         '<button type="button" class="msg-thread-row" onclick="openNewMsgThread(' + i + ')">' +
         '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(p.display_name) + '</span><br>' +
-        '<span class="msg-thread-preview">Tap to start a chat</span></span></button>').join('');
+        '<span class="msg-thread-preview">Tap to start a chat</span>' +
+        // v6.2.17 (item 3): presence under the peer name (green
+        // dot + Online, or Offline • N min/hr/day ago). Guarded —
+        // old cached peer rows carry no presence object.
+        (p.presence ? '<br><span class="msg-presence"><span class="msg-dot ' +
+          (p.presence.online ? 'online' : 'offline') + '"></span>' +
+          esc(p.presence.label) + '</span>' : '') +
+        '</span></button>').join('');
   } catch (e) { wrap.innerHTML = ''; }
 }
 async function renderMsgThreads() {
@@ -608,6 +615,10 @@ function backToMsgList() {
   MSG_STATE = {key: null, peer: null, title: '', writable: true};
   hideEmojiPicker();
   clearMsgFile();
+  // v6.2.17 (item 3): the thread header status belongs to the
+  // open thread only — hide it back on the list.
+  const st = document.getElementById('msg-thread-status');
+  if (st) { st.hidden = true; st.innerHTML = ''; }
   const list = document.getElementById('msg-thread-list');
   const peerList = document.getElementById('msg-peer-list');
   const thread = document.getElementById('msg-thread');
@@ -645,7 +656,27 @@ async function openMsgThread(key) {
   if (msgList) msgList.innerHTML = '<div class="spin">Loading…</div>';
   try {
     const j = await api('/api/messages/thread/' + encodeURIComponent(key));
-    renderMsgList(j.messages || []);
+    // v6.2.17 (item 2): the fetch above does NOT mark the thread
+    // read (the 30s poll fetches the same route). The EXPLICIT
+    // open does — a dedicated POST, fire-and-forget, so a slow
+    // read stamp never blocks the render. The poll never calls it.
+    try {
+      const pr = api('/api/messages/read', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({key: key})});
+      if (pr && pr.catch) pr.catch(function () {});
+    } catch (e2) { /* read stamp is best-effort */ }
+    // v6.2.17 (item 3): peer presence under the thread title.
+    const st = document.getElementById('msg-thread-status');
+    if (st) {
+      if (j.peer_presence) {
+        st.hidden = false;
+        st.innerHTML = '<span class="msg-dot ' +
+          (j.peer_presence.online ? 'online' : 'offline') + '"></span><span>' +
+          esc(j.peer_presence.label) + '</span>';
+      } else { st.hidden = true; st.innerHTML = ''; }
+    }
+    renderMsgList(j.messages || [], j.peer_last_read_at || 0);
     if (j.writable === false && inputRow) inputRow.style.display = 'none';
     refreshMsgBadge();
   } catch (e) {
@@ -678,6 +709,21 @@ function openNewThread(peer, title) {
   if (threadTitle) threadTitle.textContent = title;
   if (inputRow) inputRow.style.display = '';
   if (msgList) msgList.innerHTML = '';
+  // v6.2.17 (item 3): peer presence under the title, from the
+  // cached peer row (a fresh thread has no fetch to carry it).
+  // A fresh thread has no messages, so no read is stamped here —
+  // the explicit-open read happens in openMsgThread only.
+  const st = document.getElementById('msg-thread-status');
+  if (st) {
+    const cached = (typeof MSG_PEERS !== 'undefined' ? MSG_PEERS : [])
+      .filter(function (p) { return p.username === peer; })[0];
+    if (cached && cached.presence) {
+      st.hidden = false;
+      st.innerHTML = '<span class="msg-dot ' +
+        (cached.presence.online ? 'online' : 'offline') + '"></span><span>' +
+        esc(cached.presence.label) + '</span>';
+    } else { st.hidden = true; st.innerHTML = ''; }
+  }
   const inp = document.getElementById('msg-input');
   if (inp) inp.focus();
 }
@@ -699,11 +745,24 @@ function linkifyText(s) {
     return '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>' + tail;
   });
 }
-function renderMsgList(messages) {
+function renderMsgList(messages, peerLastReadAt) {
   const msgList = document.getElementById('msg-list');
   if (!msgList) return;
   if (!messages.length) { msgList.innerHTML = '<div class="msg-empty">No messages yet.</div>'; return; }
-  msgList.innerHTML = messages.map(m => {
+  // v6.2.17 (item 2): Seen under MY latest message only, and only
+  // when the peer opened the thread at or after that message was
+  // created (peerLastReadAt from the thread fetch) AND it is still
+  // the thread's last message — once the peer replies after it,
+  // the reply supersedes the marker, Messenger-style. The latest
+  // message the peer has NOT read yet gets no Seen — and a thread
+  // the peer never opened (peerLastReadAt 0) shows none at all.
+  let seenIdx = -1;
+  if (peerLastReadAt && messages.length) {
+    const last = messages[messages.length - 1];
+    if (last.sender === BODY_USER && last.created_at <= peerLastReadAt)
+      seenIdx = messages.length - 1;
+  }
+  msgList.innerHTML = messages.map((m, i) => {
     const mine = m.sender === BODY_USER;
     let media = '';
     if (m.attach_kind === 'photo' && m.attach_url) {
@@ -713,7 +772,8 @@ function renderMsgList(messages) {
     }
     const text = m.body ? '<div>' + linkifyText(m.body) + '</div>' : '';
     return '<div class="msg-bubble ' + (mine ? 'mine' : 'theirs') + '">' + media + text + '</div>' +
-      '<div class="msg-time">' + (mine ? 'You' : esc(m.sender_name)) + ' • ' + fmtMsgTime(m.created_at) + '</div>';
+      '<div class="msg-time">' + (mine ? 'You' : esc(m.sender_name)) + ' • ' + fmtMsgTime(m.created_at) + '</div>' +
+      (i === seenIdx ? '<div class="msg-seen">Seen</div>' : '');
   }).join('');
   msgList.scrollTop = msgList.scrollHeight;
 }
@@ -805,7 +865,7 @@ async function sendMsg() {
     clearMsgFile();
     if (j.key) MSG_STATE.key = j.key;
     const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
-    renderMsgList(j2.messages || []);
+    renderMsgList(j2.messages || [], j2.peer_last_read_at || 0);
     refreshMsgBadge();
   } catch (e) { toast('Send failed: ' + e.message); if (inp) inp.value = body; }
 }
@@ -818,7 +878,7 @@ function startMsgTimer() {
     if (view && !view.hidden) {
       if (MSG_STATE.key && MSG_STATE.key !== 'admin|KHP') {
         api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key))
-          .then(j => renderMsgList(j.messages || [])).catch(() => {});
+          .then(j => renderMsgList(j.messages || [], j.peer_last_read_at || 0)).catch(() => {});
       } else if (!MSG_STATE.key) {
         renderMsgThreads();
       }
