@@ -56,7 +56,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.20"
+APP_VERSION = "6.2.21"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -463,6 +463,17 @@ def ensure_schema():
                               username TEXT NOT NULL,
                               last_read_id INTEGER NOT NULL DEFAULT 0,
                               PRIMARY KEY (thread_key, username))""")
+            # v6.2.21 (items 8): delivery watermark — the same shape
+            # as message_reads: the newest message id the server has
+            # actually SERVED to this user in a thread fetch. A
+            # message counts as Delivered to the peer iff its id is
+            # at or below the peer's watermark here; Seen (the
+            # thread_reads clock) replaces it once they open it.
+            db.execute("""CREATE TABLE IF NOT EXISTS message_delivered (
+                              thread_key TEXT NOT NULL,
+                              username TEXT NOT NULL,
+                              last_delivered_id INTEGER NOT NULL DEFAULT 0,
+                              PRIMARY KEY (thread_key, username))""")
             # v6.2.17 (items 2-3): thread_reads is the Seen clock —
             # WHEN the user last opened a thread (not just how far
             # they read); user_presence is the last-seen clock for
@@ -766,6 +777,13 @@ def init_db():
                       thread_key TEXT NOT NULL,
                       username TEXT NOT NULL,
                       last_read_id INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (thread_key, username))""")
+    # v6.2.21 (item 8): delivery watermark (same shape as
+    # message_reads above, for fresh DBs — see init_db).
+    db.execute("""CREATE TABLE IF NOT EXISTS message_delivered (
+                      thread_key TEXT NOT NULL,
+                      username TEXT NOT NULL,
+                      last_delivered_id INTEGER NOT NULL DEFAULT 0,
                       PRIMARY KEY (thread_key, username))""")
     # v6.2.17 (items 2-3): Seen clock + last-seen clock (same
     # shape as ensure_schema() above, for fresh DBs).
@@ -4136,8 +4154,8 @@ MSG_BACKUP_MAX = 100 * 1024 * 1024
 def _sniff_media(head):
     """(kind, ext) for image/video/audio magic bytes, else None.
     JPEG, PNG, GIF, WebP, WebM, MP4, MOV, MP3, OGG, WAV, M4A,
-    AAC. A renamed .exe/.zip/text file fails — the extension is
-    never trusted."""
+    AAC, WebM audio (Opus/Vorbis). A renamed .exe/.zip/text file
+    fails — the extension is never trusted."""
     if head[:3] == b"\xff\xd8\xff":
         return ("photo", "jpg")
     if head[:8] == b"\x89PNG\r\n\x1a\n":
@@ -4147,6 +4165,18 @@ def _sniff_media(head):
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return ("photo", "webp")
     if head[:4] == b"\x1a\x45\xdf\xa3":
+        # v6.2.21 (item 5): Chrome's MediaRecorder records voice
+        # notes as EBML/WebM too (Opus audio) — the SAME 4 magic
+        # bytes as a WebM video. Tell them apart by the codec
+        # string in the header. Video codecs are checked FIRST:
+        # a real video can carry an Opus audio track too. No
+        # codec string in the head keeps the old video answer.
+        if (b"V_VP8" in head or b"V_VP9" in head or b"V_AV1" in head
+                or b"V_MPEG" in head):
+            return ("video", "webm")
+        if (b"A_OPUS" in head or b"A_VORBIS" in head
+                or b"A_AAC" in head):
+            return ("audio", "webm")
         return ("video", "webm")
     if len(head) >= 12 and head[4:8] == b"ftyp":
         if head[8:12] in (b"isom", b"iso2", b"mp41", b"mp42",
@@ -4195,6 +4225,7 @@ _MSG_MIME = {("photo", "jpg"): "image/jpeg",
              ("audio", "ogg"): "audio/ogg",
              ("audio", "wav"): "audio/wav",
              ("audio", "m4a"): "audio/mp4",
+             ("audio", "webm"): "audio/webm",
              ("audio", "aac"): "audio/aac"}
 
 
@@ -4328,6 +4359,58 @@ def _thread_seen(db, key, peer_username):
     opened the thread at or after that message was created. 0 when
     the peer never opened the thread — never show Seen then."""
     return _peer_last_read_at(db, key, peer_username)
+
+
+# ---------------------------------------------------------------- v6.2.21 (item 8): Delivered watermark
+def _mark_thread_delivered(db, key, username, max_id=None):
+    """Stamp delivery for username in thread key: the newest message
+    id the server has served to them in a thread fetch. Monotonic —
+    the watermark only ever moves forward, and it is PER USER: the
+    sender's own fetch advances only the sender's row, never the
+    peer's, so a message counts as delivered to the peer only when
+    the peer's own client fetched the thread."""
+    if max_id is None:
+        max_id = db.execute(
+            "SELECT MAX(id) m FROM panel_messages WHERE thread_key=?",
+            (key,)).fetchone()["m"]
+    if not max_id:
+        return
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS message_delivered ("
+        "thread_key TEXT NOT NULL, username TEXT NOT NULL, "
+        "last_delivered_id INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (thread_key, username))")
+    db.execute(
+        "INSERT INTO message_delivered(thread_key, username, "
+        "last_delivered_id) VALUES(?, ?, ?) "
+        "ON CONFLICT(thread_key, username) DO UPDATE SET "
+        "last_delivered_id=MAX(last_delivered_id, "
+        "excluded.last_delivered_id)",
+        (key, username, max_id))
+
+
+def _peer_last_delivered_id(db, key, peer_username):
+    """The newest message id served to the peer in a thread fetch.
+    0 when the peer's client never fetched the thread — never show
+    Delivered then."""
+    row = db.execute(
+        "SELECT last_delivered_id FROM message_delivered "
+        "WHERE thread_key=? AND username=?",
+        (key, peer_username)).fetchone()
+    return row["last_delivered_id"] if row else 0
+
+
+def _peer_last_delivered_at(db, key, peer_username):
+    """created_at of the peer's delivered watermark (0 when the peer
+    never fetched). Carried in the thread response alongside the id
+    so the client can also reason in wall-clock terms."""
+    did = _peer_last_delivered_id(db, key, peer_username)
+    if not did:
+        return 0
+    row = db.execute(
+        "SELECT created_at FROM panel_messages WHERE id=?",
+        (did,)).fetchone()
+    return row["created_at"] if row else 0
 
 
 def presence_label(last_seen, now=None):
@@ -4580,7 +4663,17 @@ def api_messages_thread(key):
     pass ?read=1 (openMsgThread) or POST /api/messages/read.
     The response carries the peer's Seen clock (peer_last_read_at)
     and presence, so the client can render Seen + Online/Offline
-    without a second call."""
+    without a second call.
+    v6.2.21 (item 8): fetching DOES stamp delivery — serving the
+    thread to a participant advances THEIR delivered watermark to
+    the newest message served, so the sender can show Delivered
+    under their latest message once the peer's client fetched it.
+    The stamp is per-user (the sender's own fetch never advances
+    the peer's watermark), participants only (the admin reading a
+    reseller-to-reseller thread stamps nothing), and only on this
+    route — the threads-list fetch carries previews only and never
+    stamps. The 30s/3s polls fetch this same route, so they stamp
+    delivery too; Seen still needs the explicit open only."""
     me = current_user()
     key = _resolve_thread_key(key, me["username"])
     parts = key.split("|")
@@ -4601,17 +4694,27 @@ def api_messages_thread(key):
     writable = me["username"] in parts
     peer = None
     peer_last_read_at = 0
+    peer_last_delivered_id = 0
+    peer_last_delivered_at = 0
     peer_presence_out = None
     peer_typing_out = False
     if writable:
         peer = parts[1] if parts[0] == me["username"] else parts[0]
         peer_last_read_at = _thread_seen(db, key, peer)
+        peer_last_delivered_id = _peer_last_delivered_id(db, key, peer)
+        peer_last_delivered_at = _peer_last_delivered_at(db, key, peer)
         peer_presence_out = peer_presence(db, peer)
         # v6.2.18 (item 7): is the peer typing right now (<5s stamp)?
         peer_typing_out = _peer_typing(db, key, peer)
+        # v6.2.21 (item 8): this fetch served the thread to the
+        # caller — stamp THEIR delivered watermark (see docstring).
+        _mark_thread_delivered(db, key, me["username"])
+        db.commit()
     return jsonify({"ok": True, "key": key, "writable": writable,
                     "peer": peer,
                     "peer_last_read_at": peer_last_read_at,
+                    "peer_last_delivered_id": peer_last_delivered_id,
+                    "peer_last_delivered_at": peer_last_delivered_at,
                     "peer_presence": peer_presence_out,
                     "peer_typing": peer_typing_out,
                     "messages": [_msg_row_json(r) for r in rows]})
@@ -4670,6 +4773,11 @@ def api_messages_send():
         "INSERT INTO panel_messages(thread_key, sender, recipient, "
         "body, created_at, is_read) VALUES(?, ?, ?, ?, ?, 0)",
         (key, me["username"], peer, body, int(time.time())))
+    # v6.2.21 (item 10): sending in a thread proves you read it —
+    # stamp the thread read here, before commit, or the sender's
+    # own unread badge keeps counting every message sent before
+    # their last reply (STH: 17 shown, 8 correct).
+    _mark_thread_read(db, key, me["username"])
     # v6.2.18 (item 7): sending ends my typing — clear the stamp.
     _clear_typing(db, key, me["username"])
     db.commit()
@@ -4730,7 +4838,10 @@ def api_messages_upload():
     f = request.files.get("file")
     if f is None or not f.filename:
         return jsonify({"ok": False, "error": "no file"}), 400
-    head = f.read(16)
+    # v6.2.21 (item 5): 2048 bytes, not 16 — the EBML codec
+    # strings (A_OPUS / V_VP9) that tell a voice note apart from
+    # a WebM video sit past the 16-byte magic.
+    head = f.read(2048)
     sniffed = _sniff_media(head)
     if sniffed is None:
         # v6.2.20 (item g): generic file — no magic bytes match, so
@@ -4750,6 +4861,13 @@ def api_messages_upload():
         with open(path, "wb") as out:
             out.write(head)
             total += len(head)
+            # v6.2.21 (item 5): the head is 2048 bytes now, so a
+            # small file can fit in it entirely — the cap must be
+            # checked here too, not only after the next chunk
+            # (otherwise a file just over a shrunk cap would slip
+            # through with no chunk left to read).
+            if total > cap:
+                raise ValueError("file too large")
             while True:
                 chunk = f.read(65536)
                 if not chunk:
@@ -4779,6 +4897,9 @@ def api_messages_upload():
         "attach_name) VALUES(?, ?, ?, ?, ?, 0, ?, ?, ?)",
         (key, me["username"], peer, caption, int(time.time()),
          kind, name, label))
+    # v6.2.21 (item 10): same as text send — sending proves you
+    # read the thread (see api_messages_send).
+    _mark_thread_read(db, key, me["username"])
     # v6.2.18 (item 7): sending ends my typing — clear the stamp.
     _clear_typing(db, key, me["username"])
     db.commit()
