@@ -31,6 +31,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
@@ -55,7 +56,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.17"
+APP_VERSION = "6.2.18"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -171,8 +172,9 @@ def adopt_orphaned_rows(db, new_server_id, owner, identity):
             if table == "panel_keys":
                 db.execute(
                     "INSERT OR IGNORE INTO panel_keys"
-                    "(server_id, name, created_at, source) "
-                    "SELECT ?, name, created_at, source FROM panel_keys "
+                    "(server_id, name, created_at, source, renewed_at) "
+                    "SELECT ?, name, created_at, source, "
+                    "COALESCE(renewed_at, 0) FROM panel_keys "
                     "WHERE " + where, [new_server_id] + qparams)
             else:
                 db.execute(
@@ -474,6 +476,16 @@ def ensure_schema():
             db.execute("""CREATE TABLE IF NOT EXISTS user_presence (
                               username TEXT NOT NULL PRIMARY KEY,
                               last_seen INTEGER NOT NULL DEFAULT 0)""")
+            # v6.2.18 (item 7): thread_typing is the typing clock —
+            # WHEN a user last typed in a thread. A peer counts as
+            # typing iff their stamp is <5s old (TYPING_EXPIRY_SECS);
+            # no row cleanup is needed, stale stamps just read as
+            # not-typing. Same CREATE TABLE IF NOT EXISTS pattern.
+            db.execute("""CREATE TABLE IF NOT EXISTS thread_typing (
+                              thread_key TEXT NOT NULL,
+                              username TEXT NOT NULL,
+                              updated_at INTEGER NOT NULL DEFAULT 0,
+                              PRIMARY KEY (thread_key, username))""")
             db.execute("""CREATE TABLE IF NOT EXISTS sold_ledger (
                               sale_date TEXT NOT NULL,
                               owner TEXT NOT NULL,
@@ -519,6 +531,21 @@ def ensure_schema():
                     ("%s|%s|%s" % (_r[1], _r[2], _pw)).encode()).hexdigest()
                 db.execute("UPDATE servers SET identity=? WHERE id=?",
                            (_ident, _r[0]))
+            # v6.2.18 (item 1): renewed_at + source columns FIRST —
+            # the v6.2.15 migration below (adopt_orphaned_rows) INSERTs
+            # both columns into panel_keys, so on a pre-6.2.18 DB
+            # (restored backup, or the live DB at first v6.2.18 start)
+            # the ALTERs must land BEFORE the migration runs, or the
+            # migration fails with "no column named renewed_at" and
+            # ensure_schema aborts the whole request.
+            cols = [r[1] for r in
+                    db.execute("PRAGMA table_info(panel_keys)")]
+            if cols and "source" not in cols:
+                db.execute("ALTER TABLE panel_keys ADD COLUMN source TEXT "
+                           "NOT NULL DEFAULT 'add'")
+            if cols and "renewed_at" not in cols:
+                db.execute("ALTER TABLE panel_keys ADD COLUMN "
+                           "renewed_at INTEGER NOT NULL DEFAULT 0")
             # v6.2.15 (item 3): one-time entries for the shared JP
             # servers — ALL-JP2 for xxx09/sbh04/www93 + SBH-JP-PREMIUM
             # for xxx09/www93 — and adoption of the orphaned rows
@@ -546,11 +573,6 @@ def ensure_schema():
                 if _migrated:
                     db.execute("INSERT OR IGNORE INTO meta(key, value) "
                                "VALUES('soldkey_entries_v6215', '1')")
-            cols = [r[1] for r in
-                    db.execute("PRAGMA table_info(panel_keys)")]
-            if cols and "source" not in cols:
-                db.execute("ALTER TABLE panel_keys ADD COLUMN source TEXT "
-                           "NOT NULL DEFAULT 'add'")
             # v6.2.10: one-time Nov 29 backfill (user order 2026-11-30
             # 01:48 "အကုန်ထည့်") — the two JP keys sold on PRE7J on
             # 2026-11-29 (KiKiKaung + HTOOAUNGLWIN) have no creation
@@ -690,10 +712,15 @@ def init_db():
     # v4: keys created through THIS panel, so the server page can sort
     # "Newest" first and show a NEW badge. Keys created elsewhere (or
     # before v4) have no row here and sort after, by expiry.
+    # v6.2.18 (item 1): renewed_at — WHEN a key was last renewed /
+    # term-extended. The New badge reads it (see is_new_key): a
+    # renewal is a fresh issue for 24h, whatever the original
+    # created_at says. 0 = never renewed through this panel.
     db.execute("""CREATE TABLE IF NOT EXISTS panel_keys (
                       server_id INTEGER NOT NULL,
                       name TEXT NOT NULL,
                       created_at INTEGER NOT NULL,
+                      renewed_at INTEGER NOT NULL DEFAULT 0,
                       PRIMARY KEY (server_id, name))""")
     # v6.2.9: panel_keys.source — 'add' (a sale) vs 'swap' (a replacement
     # key for an existing customer, NOT a sale). The sold-key box
@@ -702,6 +729,10 @@ def init_db():
     if "source" not in pk_cols:
         db.execute("ALTER TABLE panel_keys ADD COLUMN source TEXT "
                    "NOT NULL DEFAULT 'add'")
+    # v6.2.18 (item 1): renewed_at — same self-heal pattern.
+    if "renewed_at" not in pk_cols:
+        db.execute("ALTER TABLE panel_keys ADD COLUMN renewed_at INTEGER "
+                   "NOT NULL DEFAULT 0")
     # v6.2.9: first-sight stamps for keys this panel did NOT create
     # (TG loop / direct panel) — the sold-key box needs a creation date
     # for every live key, but these must NOT live in panel_keys: the
@@ -746,6 +777,15 @@ def init_db():
     db.execute("""CREATE TABLE IF NOT EXISTS user_presence (
                       username TEXT NOT NULL PRIMARY KEY,
                       last_seen INTEGER NOT NULL DEFAULT 0)""")
+    # v6.2.18 (item 7): typing clock (same shape as ensure_schema()
+    # above, for fresh DBs — init_db must create the full schema,
+    # or the v6.2.17 migration test sees a table appear only on the
+    # second ensure_schema run).
+    db.execute("""CREATE TABLE IF NOT EXISTS thread_typing (
+                      thread_key TEXT NOT NULL,
+                      username TEXT NOT NULL,
+                      updated_at INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (thread_key, username))""")
     db.execute("""CREATE TABLE IF NOT EXISTS sold_ledger (
                       sale_date TEXT NOT NULL,
                       owner TEXT NOT NULL,
@@ -872,7 +912,8 @@ def note_key_deleted(server_id, name):
 def note_key_renamed(server_id, old_name, new_name):
     """Keep the original created_at when a key is renamed (renew / edit)."""
     db = get_db()
-    row = db.execute("SELECT created_at, source FROM panel_keys "
+    row = db.execute("SELECT created_at, source, "
+                     "COALESCE(renewed_at, 0) FROM panel_keys "
                      "WHERE server_id=? AND name=?",
                      (server_id, old_name)).fetchone()
     if row:
@@ -882,13 +923,92 @@ def note_key_renamed(server_id, old_name, new_name):
         # key with the same name, or a direct panel delete that bypassed
         # note_key_deleted); a plain INSERT would 500 the request even
         # though the panel rename already succeeded.
+        # v6.2.18 (item 1): renewed_at rides along — a key renewed
+        # today and renamed again tomorrow keeps its New badge.
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
-                   "source) VALUES(?, ?, ?, ?) "
+                   "source, renewed_at) VALUES(?, ?, ?, ?, ?) "
                    "ON CONFLICT(server_id, name) "
                    "DO UPDATE SET created_at=excluded.created_at, "
-                   "source=excluded.source",
-                   (server_id, new_name, row[0], row[1] or "add"))
+                   "source=excluded.source, "
+                   "renewed_at=MAX(renewed_at, excluded.renewed_at)",
+                   (server_id, new_name, row[0], row[1] or "add",
+                    row[2] or 0))
         db.commit()
+
+
+def note_key_renewed(server_id, name, now=None):
+    """v6.2.18 (item 1): stamp renewed_at=now on a key that was just
+    renewed / term-extended. The row is created if the key has none
+    (renewed outside this panel before) — created_at stays 0 so the
+    Newest sort and the sold-key box never mistake it for a sale;
+    only the renewal itself is recorded. Called AFTER
+    note_key_renamed, so the stamp lands on the NEW name."""
+    now = int(now if now is not None else time.time())
+    db = get_db()
+    db.execute(
+        "INSERT INTO panel_keys(server_id, name, created_at, source, "
+        "renewed_at) VALUES(?, ?, 0, 'renew', ?) "
+        "ON CONFLICT(server_id, name) DO UPDATE SET "
+        "renewed_at=excluded.renewed_at",
+        (server_id, name, now))
+    db.commit()
+
+
+NEW_BADGE_SECS = 86400  # a New badge lives 24h after issue / renewal
+
+
+def _within_24h(ts, now):
+    """A real timestamp within the last 24h (never the future, never 0)."""
+    return bool(ts) and 0 <= now - ts < NEW_BADGE_SECS
+
+
+def key_meta_map(server_id):
+    """name -> (created_at, source, renewed_at) for panel_keys rows.
+    The New rule needs source + renewed_at, not just created_at:
+    a first-sight stamp (source='stamp') is an observation, not an
+    issue, and must never light the badge (the v6.2.12 lesson)."""
+    rows = get_db().execute(
+        "SELECT name, created_at, source, "
+        "COALESCE(renewed_at, 0) AS renewed_at FROM panel_keys "
+        "WHERE server_id=?",
+        (server_id,)).fetchall()
+    return {r["name"]: (r["created_at"], r["source"],
+                        r["renewed_at"]) for r in rows}
+
+
+def is_new_key(meta_row, native_created_at, now=None):
+    """v6.2.18 (item 1): does this key get the green New badge?
+    New = issued in the last 24h, or renewed / term-extended in the
+    last 24h. Sources, in order:
+      - renewed_at within 24h (any key, either backend);
+      - panel-created sale ('add') or swap ('swap') within 24h;
+      - Marzban's own created_at within 24h, when this panel has no
+        real creation row for the key (created elsewhere / direct
+        panel — Marzban stamps a REAL creation time, unlike 3X-UI).
+    A first-sight stamp ('stamp') NEVER counts: v6.2.10 stamped
+    every old 3X-UI key on first sight, and the v6.2.12 badge showed
+    on keys that were not today's — that is exactly what killed it.
+    3X-UI keys created elsewhere have no native time either, so they
+    stay badge-less until this panel renews them (then renewed_at
+    lights the badge for 24h)."""
+    now = int(now if now is not None else time.time())
+    if meta_row is not None:
+        created_at, source, renewed_at = meta_row
+        if _within_24h(renewed_at, now):
+            return True
+        if source in ("add", "swap") and _within_24h(created_at, now):
+            return True
+        if source == "stamp":
+            return False
+        return _within_24h(native_created_at, now)
+    return _within_24h(native_created_at, now)
+
+
+def _is_new_for(meta, c, now):
+    """One-liner for the client-list endpoints: the panel row for
+    this key (if any) + the server's own native created_at."""
+    return is_new_key(meta.get(c["name"]),
+                      c.get("created_at") or 0, now)
 
 
 def created_map(server_id):
@@ -1781,7 +1901,7 @@ def server_all_clients(server):
     return client.list_users()
 
 
-def public_client(server_id, c, created=None):
+def public_client(server_id, c, created=None, is_new=False):
     """Client dict safe for JSON (no password, no raw link unless asked)."""
     d = {
         "name": c["name"],
@@ -1802,6 +1922,11 @@ def public_client(server_id, c, created=None):
         # v6.2.8: the caller may pass the server's own created_at
         # instead (Marzban users carry one); 3X-UI has none, so 0.
         "created_at": created or 0,
+        # v6.2.18 (item 1): the green New badge — computed by the
+        # caller from key_meta_map + the server's native created_at
+        # (is_new_key). Never derived from created_at alone: a
+        # first-sight stamp would light old keys (v6.2.12 lesson).
+        "is_new": bool(is_new),
         # v6: which protocol this key is (outline / vless / both).
         # v6.1.5: "both" = one customer holding an Outline key AND a
         # VLESS key; "protocols" lists the sides present.
@@ -2044,6 +2169,8 @@ def api_clients(server_id):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     created = created_map(server_id)
+    meta = key_meta_map(server_id)
+    _now = int(time.time())
     return jsonify({"ok": True, "server": server["name"],
                     "vless": vless_info,
                     # v6.2.8 (item 4): the panel's own created_at wins;
@@ -2051,7 +2178,8 @@ def api_clients(server_id):
                     # created_at; 3X-UI clients have none, so 0).
                     "clients": [public_client(server_id, c,
                                               created.get(c["name"]) or
-                                              c.get("created_at") or 0)
+                                              c.get("created_at") or 0,
+                                              _is_new_for(meta, c, _now))
                                 for c in clients]})
 
 
@@ -2272,6 +2400,9 @@ def api_renew_key(server_id, name):
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     if new_name != name:
         note_key_renamed(server_id, name, new_name)
+    # v6.2.18 (item 1): a renewal is a fresh issue for 24h — stamp
+    # renewed_at on the (new) name so the green New badge lights.
+    note_key_renewed(server_id, new_name)
     HEALTH_CACHE.pop(server_id, None)
     resp = {"ok": True, "old_name": name, "name": new_name,
             "link": link,
@@ -2475,6 +2606,13 @@ def api_edit_key(server_id, name):
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     if new_name != name:
         note_key_renamed(server_id, name, new_name)
+    # v6.2.18 (item 1): an Edit that EXTENDS the expiry is a renewal
+    # too — stamp it so the New badge lights for 24h. A GB-only or
+    # name-only edit is not a renewal.
+    _old_date = parse_name_date(name)[1]
+    if new_date is not None and _old_date is not None \
+            and new_date > _old_date:
+        note_key_renewed(server_id, new_name)
     HEALTH_CACHE.pop(server_id, None)
     resp = {"ok": True, "old_name": name, "name": new_name,
             "link": link,
@@ -2552,6 +2690,8 @@ def api_search():
     # pool. Same result shape, sort order and cap as before.
     servers = [get_server(s["id"]) for s in list_servers()]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
+    meta_maps = {s["id"]: key_meta_map(s["id"]) for s in servers}
+    _now = int(time.time())
 
     def scan(full):
         # v6.2.7: ONE client per server for the list AND the onlines
@@ -2566,6 +2706,7 @@ def api_search():
         except Exception:  # noqa: BLE001 - one down server must not break search
             return []
         created = created_maps[full["id"]]
+        meta = meta_maps[full["id"]]
         # v6.2.5: stamp Online/Offline on each hit (the server page
         # does the same extra call). A failure here only omits the
         # pill — the search itself never breaks.
@@ -2591,7 +2732,8 @@ def api_search():
             if hit:
                 if online is not None:
                     c["online"] = c["name"] in online
-                pc = public_client(full["id"], c, created.get(c["name"]))
+                pc = public_client(full["id"], c, created.get(c["name"]),
+                                   _is_new_for(meta, c, _now))
                 pc["server_name"] = full["name"]
                 pc["server_type"] = full["type"]
                 out.append(pc)
@@ -2622,6 +2764,7 @@ def api_expiring():
     # needs the request context, so only the network scans run in the pool.
     servers = [get_server(s["id"]) for s in list_servers()]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
+    meta_maps = {s["id"]: key_meta_map(s["id"]) for s in servers}
 
     def scan(full):
         try:
@@ -2629,11 +2772,13 @@ def api_expiring():
         except Exception:  # noqa: BLE001
             return []
         created = created_maps[full["id"]]
+        meta = meta_maps[full["id"]]
         out = []
         for c in clients:
             exp = c.get("expiry") or 0
             if exp and now <= exp <= soon:
-                pc = public_client(full["id"], c, created.get(c["name"]))
+                pc = public_client(full["id"], c, created.get(c["name"]),
+                                   _is_new_for(meta, c, now))
                 pc["server_name"] = full["name"]
                 pc["days_left"] = max(0, int((exp - now) // 86400))
                 out.append(pc)
@@ -2700,6 +2845,7 @@ def api_key_overview():
         return jsonify(cache[1])
     servers = [get_server(s["id"]) for s in list_servers()]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
+    meta_maps = {s["id"]: key_meta_map(s["id"]) for s in servers}
     # v6.2.9: TODAY'S SOLD KEY — panel sales only (swaps excluded);
     # the box shows the CALLER's own servers only (admin: his own).
     # v6.2.10 (item 2): the same scan also feeds SOLD KEYS history —
@@ -2769,6 +2915,7 @@ def api_key_overview():
         if not ok:
             any_failed = True
         created = created_maps[full["id"]]
+        meta = meta_maps[full["id"]]
         b = bucket(buckets, full["owner"])
         n_server_online = 0
         for c in clients:
@@ -2787,7 +2934,8 @@ def api_key_overview():
                 n_expired += 1
                 b["n_expired"] += 1
                 pc = public_client(full["id"], c,
-                                   created.get(c["name"]))
+                                   created.get(c["name"]),
+                                   _is_new_for(meta, c, now))
                 pc["server_name"] = full["name"]
                 pc["expired_reason"] = ("date" if exp and exp <= now
                                         else "gb")
@@ -2800,7 +2948,8 @@ def api_key_overview():
                 n_expiring += 1
                 b["n_expiring"] += 1
                 pc = public_client(full["id"], c,
-                                   created.get(c["name"]))
+                                   created.get(c["name"]),
+                                   _is_new_for(meta, c, now))
                 pc["server_name"] = full["name"]
                 pc["days_left"] = max(0, int((exp - now) // 86400))
                 b["expiring"].append(pc)
@@ -2808,7 +2957,8 @@ def api_key_overview():
                 n_low += 1
                 b["n_low"] += 1
                 pc = public_client(full["id"], c,
-                                   created.get(c["name"]))
+                                   created.get(c["name"]),
+                                   _is_new_for(meta, c, now))
                 pc["server_name"] = full["name"]
                 pc["remaining"] = limit - used
                 pc["remaining_h"] = fmt_gb(limit - used)
@@ -3117,9 +3267,12 @@ def api_vless_clients(server_id):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     created = created_map(server_id)
+    meta = key_meta_map(server_id)
+    _now = int(time.time())
     return jsonify({"ok": True, "server": server["name"],
                     "clients": [public_client(server_id, c,
-                                              created.get(c["name"]))
+                                              created.get(c["name"]),
+                                              _is_new_for(meta, c, _now))
                                 for c in clients]})
 
 
@@ -3483,6 +3636,8 @@ def api_bulk_renew_key(server_id):
                 rec, new_name = client.renew_client(name, months)
             if new_name != name:
                 note_key_renamed(server_id, name, new_name)
+            # v6.2.18 (item 1): bulk renewal stamps renewed_at too.
+            note_key_renewed(server_id, new_name)
             renewed.append({
                 "old_name": name, "name": new_name,
                 "expiry": rec.get("expiry") or 0,
@@ -4114,6 +4269,51 @@ def peer_presence(db, username, now=None):
             "last_seen": last or None, "label": label}
 
 
+TYPING_EXPIRY_SECS = 5  # a typing stamp older than this reads as idle
+TYPING_PING_MIN_SECS = 2  # server ignores pings closer than this
+
+
+def _stamp_typing(db, key, username, now=None):
+    """v6.2.18 (item 7): record that username is typing in thread
+    key right now. Throttled server-side too (a stamp <2s after the
+    last one is a no-op) so a chatty client cannot hammer the DB."""
+    now = int(now if now is not None else time.time())
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS thread_typing ("
+        "thread_key TEXT NOT NULL, username TEXT NOT NULL, "
+        "updated_at INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (thread_key, username))")
+    row = db.execute(
+        "SELECT updated_at FROM thread_typing "
+        "WHERE thread_key=? AND username=?",
+        (key, username)).fetchone()
+    if row and now - row["updated_at"] < TYPING_PING_MIN_SECS:
+        return False
+    db.execute(
+        "INSERT INTO thread_typing(thread_key, username, updated_at) "
+        "VALUES(?, ?, ?) ON CONFLICT(thread_key, username) DO UPDATE "
+        "SET updated_at=excluded.updated_at",
+        (key, username, now))
+    return True
+
+
+def _peer_typing(db, key, peer_username, now=None):
+    """Is the peer typing in this thread right now (stamp <5s old)?"""
+    now = int(now if now is not None else time.time())
+    row = db.execute(
+        "SELECT updated_at FROM thread_typing "
+        "WHERE thread_key=? AND username=?",
+        (key, peer_username)).fetchone()
+    return bool(row and now - row["updated_at"] < TYPING_EXPIRY_SECS)
+
+
+def _clear_typing(db, key, username):
+    """Typing stops the moment a message is sent — drop the stamp
+    so the peer never sees 'typing...' after the message landed."""
+    db.execute("DELETE FROM thread_typing "
+               "WHERE thread_key=? AND username=?", (key, username))
+
+
 @app.route("/api/me")
 @login_required
 def api_me():
@@ -4279,14 +4479,18 @@ def api_messages_thread(key):
     peer = None
     peer_last_read_at = 0
     peer_presence_out = None
+    peer_typing_out = False
     if writable:
         peer = parts[1] if parts[0] == me["username"] else parts[0]
         peer_last_read_at = _thread_seen(db, key, peer)
         peer_presence_out = peer_presence(db, peer)
+        # v6.2.18 (item 7): is the peer typing right now (<5s stamp)?
+        peer_typing_out = _peer_typing(db, key, peer)
     return jsonify({"ok": True, "key": key, "writable": writable,
                     "peer": peer,
                     "peer_last_read_at": peer_last_read_at,
                     "peer_presence": peer_presence_out,
+                    "peer_typing": peer_typing_out,
                     "messages": [_msg_row_json(r) for r in rows]})
 
 
@@ -4343,8 +4547,38 @@ def api_messages_send():
         "INSERT INTO panel_messages(thread_key, sender, recipient, "
         "body, created_at, is_read) VALUES(?, ?, ?, ?, ?, 0)",
         (key, me["username"], peer, body, int(time.time())))
+    # v6.2.18 (item 7): sending ends my typing — clear the stamp.
+    _clear_typing(db, key, me["username"])
     db.commit()
     return jsonify({"ok": True, "id": cur.lastrowid, "key": key})
+
+
+@app.route("/api/messages/typing", methods=["POST"])
+@login_required
+def api_messages_typing():
+    """v6.2.18 (item 7): 'I am typing in this thread'. Body: {key}.
+    Stamps thread_typing (throttled server-side to 1 ping / 2s);
+    the peer reads it on the thread poll (peer_typing in the thread
+    fetch) and the stamp expires after 5s, so a stopped typist
+    disappears on its own. Same membership rule as the thread
+    fetch — a reseller cannot type in a thread they do not belong
+    to (403), and the admin cannot type in a reseller-to-reseller
+    thread (he is not a participant)."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    key = _resolve_thread_key((data.get("key") or "").strip(),
+                              me["username"])
+    parts = key.split("|")
+    if len(parts) != 2:
+        return jsonify({"ok": False, "error": "bad thread"}), 400
+    if me["role"] != "admin" and me["username"] not in parts:
+        return jsonify({"ok": False, "error": "not your thread"}), 403
+    if me["username"] not in parts:
+        return jsonify({"ok": False, "error": "not your thread"}), 403
+    db = get_db()
+    _stamp_typing(db, key, me["username"])
+    db.commit()
+    return jsonify({"ok": True, "key": key})
 
 
 @app.route("/api/messages/upload", methods=["POST"])
@@ -4414,6 +4648,8 @@ def api_messages_upload():
         "attach_name) VALUES(?, ?, ?, ?, ?, 0, ?, ?, ?)",
         (key, me["username"], peer, caption, int(time.time()),
          kind, name, label))
+    # v6.2.18 (item 7): sending ends my typing — clear the stamp.
+    _clear_typing(db, key, me["username"])
     db.commit()
     return jsonify({"ok": True, "id": cur.lastrowid, "key": key,
                     "attach_url": "/api/messages/file/%d" % cur.lastrowid})
