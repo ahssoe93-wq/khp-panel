@@ -1163,3 +1163,102 @@ nav.bottom a.nav-circle { flex: none; width: 64px; height: 64px;
 .set-owner-servers .card, .set-user-body { margin-bottom: 8px; }
 .set-user-body { background: var(--surface); border: 1px solid var(--border);
   border-radius: 10px; padding: 12px 14px; margin-bottom: 8px; }
+
+/* ---- v6.2.15 ---- */
+/* (11) Stat cards SOLID — Sample 2 (user pick 2026-11-30): the 4
+   stat cards + the online/down strip are solid DEEP tones with WHITE
+   text throughout (no borders, no glows, no coloured numbers).
+   Servers #16A34A, active #2563EB, expiring #D97706, expired
+   #DC2626, online #16A34A, down #DC2626. Same colours in both
+   themes — the light-theme overrides below stay dead. */
+.stat.stat-green { background: #16A34A; border-color: #16A34A; box-shadow: none; }
+.stat.stat-blue { background: #2563EB; border-color: #2563EB; box-shadow: none; }
+.stat.stat-yellow { background: #D97706; border-color: #D97706; box-shadow: none; }
+.stat.stat-red { background: #DC2626; border-color: #DC2626; box-shadow: none; }
+.stat b.stat-green, .stat b.stat-blue, .stat b.stat-yellow, .stat b.stat-red { color: #fff; }
+.stat.stat-green span, .stat.stat-blue span, .stat.stat-yellow span, .stat.stat-red span { color: rgba(255, 255, 255, 0.85); }
+/* (8) the EXPIRED card is tappable (scrolls to + expands TOTAL
+   EXPIRED KEYS); the EXPIRING card stays DEAD — no pointer, no
+   hover lift (user: too many keys, 489). */
+.stat-tappable { cursor: pointer; }
+.stat-tappable:focus-visible { outline: 3px solid #fff; outline-offset: -3px; }
+.stat-dead { cursor: default; }
+/* online strip solid green, down strip solid red, white text. */
+.online-strip { background: #16A34A; border-color: #16A34A; box-shadow: none; }
+.online-strip b { color: #fff; }
+.online-strip .os-label { color: rgba(255, 255, 255, 0.85); }
+.online-strip .dot.on { background: #fff; }
+.down-strip { background: #DC2626; border-color: #DC2626; box-shadow: none; }
+.down-strip b, .down-strip .os-chev { color: #fff; }
+.down-strip .os-label { color: rgba(255, 255, 255, 0.85); }
+.down-strip .dot.off { background: #fff; }
+html[data-theme="light"] .down-strip { border-color: #DC2626; box-shadow: none; }
+html[data-theme="light"] .down-strip b, html[data-theme="light"] .down-strip .os-chev { color: #fff; }
+/* (7) FIND A KEY = WHITE #F8FAFC (dark text, reads as a search
+   bar); MY SERVERS stays cyan #22D3EE (Design E, user pick). */
+.findbox.find-key { background: #F8FAFC; color: #0B1220; }
+.findbox.find-key .findbox-head { color: #0B1220; }
+.findbox.find-key .findbox-input input { color: #0B1220; }
+.findbox.find-key .findbox-input input::placeholder { color: rgba(11, 18, 32, 0.55); }
+.findbox.find-key .findbox-x { color: #0B1220; }
+/* (9) Key-card deep-blue accents — the "All N" filter chip, the
+   "Active" pill and the usage progress bar are DEEP BLUE #2563EB
+   (white text on chip/pill). Online stays green, Offline gray. */
+.status.active { background: #2563EB; color: #fff; }
+.bar > i { background: #2563EB; }
+#filter-chips .chip-btn.sel { background: #2563EB; border-color: #2563EB; color: #fff; }
+/* (6) TODAY'S SOLD KEY — colour C (user pick): PINK #EC4899 bar,
+   dark text #500724, chevron chips on #BE185D. Design B: one
+   full-width box, title + date stacked at the left, the ‹ ›
+   chevrons side by side inside the box at the right end, the count
+   badge at the far right edge. */
+h2.sec-sold { background: #EC4899; color: #500724; }
+.badge-sold { background: #500724; color: #fff; margin-left: 0; }
+.sold-title-wrap { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.sold-date { font-size: 12px; font-weight: 700; color: rgba(80, 7, 36, 0.75); line-height: 1.3; }
+.sold-chevs { display: flex; gap: 4px; flex: none; }
+.sold-nav { background: #BE185D; color: #fff; border-radius: 6px; padding: 2px 8px; font-size: 20px; }
+.sold-nav.off { opacity: .35; }
+.sold-list { border-color: #EC4899; }
+.sold-divider { background: #EC4899; }
+.sold-day.is-viewing { border-color: #EC4899; }
+/* (10) Settings button — Design G pill, NEON LIME #BFFF00, dark
+   text/gear. Replaces the v6.2.10 floating green circle (dead CSS
+   .nav-circle stays, unmatched). The bottom nav is two pills for
+   EVERY logged-in user, admin and resellers alike (v6.2.15 items
+   10, 12, 13 — the user confirmed the reseller pills twice,
+   2026-11-30 15:46 + 15:49). */
+nav.bottom .nav-inner.nav-pills { display: flex; gap: 10px; justify-content: center; }
+.nav-pill { flex: 1 1 0; max-width: 220px; display: flex; align-items: center; justify-content: center; gap: 8px;
+  border-radius: 999px; padding: 12px 18px; font-size: 16px; font-weight: 800; text-decoration: none; }
+.nav-settings-pill { background: #BFFF00; color: #1A2E05; }
+.nav-messages-pill { background: #F8FAFC; color: #0B1220; position: relative; }
+.msg-badge { position: absolute; top: -7px; right: 6px; min-width: 22px; height: 22px;
+  background: #DC2626; color: #fff; border-radius: 11px; padding: 0 6px;
+  font-size: 12px; font-weight: 800; line-height: 22px; text-align: center; }
+/* (13/14) Messages — inbox thread list + 1:1 thread. Own messages
+   blue right, theirs dark left; the admin reading a
+   reseller-to-reseller thread sees it read-only (no input row). */
+.msg-head { display: flex; align-items: center; gap: 12px; margin: 4px 0 14px; }
+.msg-head h2 { flex: 1 1 auto; margin: 0; font-size: 20px; }
+.msg-total-badge { margin-left: auto; }
+.msg-thread-row { display: flex; align-items: center; gap: 10px; width: 100%;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  padding: 12px 14px; margin-bottom: 8px; cursor: pointer; text-align: left; color: var(--text); }
+.msg-thread-name { font-size: 16px; font-weight: 800; }
+.msg-thread-preview { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.msg-thread-text { flex: 1 1 auto; min-width: 0; }
+.msg-unread { flex: none; min-width: 22px; height: 22px; background: #DC2626; color: #fff;
+  border-radius: 11px; padding: 0 6px; font-size: 12px; font-weight: 800; line-height: 22px; text-align: center; }
+.msg-thread-title { font-size: 18px; font-weight: 800; margin: 2px 0 12px; }
+#msg-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.msg-bubble { max-width: 80%; padding: 9px 13px; border-radius: 14px; font-size: 15px; line-height: 1.45; word-break: break-word; }
+.msg-bubble.mine { align-self: flex-end; background: #2563EB; color: #fff; border-bottom-right-radius: 4px; }
+.msg-bubble.theirs { align-self: flex-start; background: var(--surface2); color: var(--text); border-bottom-left-radius: 4px; }
+.msg-time { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.msg-bubble.mine + .msg-time { text-align: right; }
+.msg-input-row { display: flex; gap: 8px; }
+.msg-input-row input { flex: 1 1 auto; min-width: 0; }
+.msg-send { flex: none; background: #2563EB; color: #fff; border: 0; border-radius: 24px;
+  padding: 10px 18px; font-size: 15px; font-weight: 800; cursor: pointer; }
+.msg-empty { color: var(--muted); font-size: 15px; padding: 18px 4px; text-align: center; }
