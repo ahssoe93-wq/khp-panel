@@ -88,8 +88,8 @@
    cut off (the v6.1.10 bug: Settings ran off the right edge). #}
 <nav class="bottom">
   <div class="nav-inner nav-pills">
-  <a href="{{ url_for('settings') }}" data-tab="settings" onclick="return navTab(this, event)" class="nav-pill nav-settings-pill" aria-label="Settings"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#1A2E05" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3.4"/><path d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.2 5.2l1.8 1.8M17 17l1.8 1.8M18.8 5.2L17 7M7 17l-1.8 1.8"/></svg><span>Settings</span></a>
-  <a href="/dashboard#messages" onclick="return goMessages(event)" class="nav-pill nav-messages-pill" aria-label="Messages"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#0B1220" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg><span>Messages</span><span class="msg-badge" id="msg-badge" hidden>0</span></a>
+  <a href="{{ url_for('settings') }}" data-tab="settings" onclick="return navTab(this, event)" class="nav-pill nav-settings-pill" aria-label="Settings"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3.4"/><path d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.2 5.2l1.8 1.8M17 17l1.8 1.8M18.8 5.2L17 7M7 17l-1.8 1.8"/></svg><span>Settings</span></a>
+  <a href="/dashboard#messages" onclick="return goMessages(event)" class="nav-pill nav-messages-pill" aria-label="Messages"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg><span>Messages</span><span class="msg-badge" id="msg-badge" hidden>0</span></a>
   </div>
 </nav>
 {% endif %}
