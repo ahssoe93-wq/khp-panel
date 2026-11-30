@@ -61,7 +61,10 @@
    (read-only — he can read them, never write in them). #}
 <div id="msg-view" hidden>
   <div class="msg-head">
-    <button type="button" class="down-back" onclick="msgBack()" aria-label="Back">‹</button>
+    {# v6.2.21 (item 9): big bold green ← (~44px, see style.css)
+       instead of the small thin ‹ — the Messages list header only;
+       the thread header keeps its own back button. #}
+    <button type="button" class="down-back" onclick="msgBack()" aria-label="Back">←</button>
     <h2 id="msg-title">Messages</h2>
     <span class="down-count-badge msg-total-badge" id="msg-total-badge" hidden>0</span>
   </div>
@@ -87,8 +90,21 @@
     <div id="msg-typing" style="display:none"><span class="msg-typing-dots"><i></i><i></i><i></i></span><span id="msg-typing-text"></span></div>
     <div class="msg-emoji-panel" id="msg-emoji-panel" hidden></div>
     <div class="msg-attach-preview" id="msg-attach-preview" hidden></div>
+    {# v6.2.21 (item 5): the voice-recording bar, like Meta
+       Messenger — red dot + timer + hint, × cancels, SEND sends.
+       Shown only while recording (startVoiceRecording). #}
+    <div class="msg-voice-bar" id="msg-voice-bar" hidden>
+      <span class="msg-voice-dot" aria-hidden="true"></span>
+      <span class="msg-voice-text">Recording… <span id="msg-voice-timer">0:00</span>
+        <span class="msg-voice-hint">Tap SEND to send, X to cancel</span></span>
+      <button type="button" class="msg-voice-cancel" onclick="cancelVoiceRecording()" aria-label="Cancel recording">×</button>
+      <button type="button" class="msg-voice-send" onclick="sendVoiceRecording()">SEND</button>
+    </div>
     {# v6.2.20 (item g): the + menu — Photo / Video / File / Audio.
-       One hidden file input; the menu only sets its accept filter. #}
+       v6.2.21 (item 5): NO shared file input any more — one hidden
+       input per kind, each with its accept FIXED in the HTML
+       (Android Chrome ignores an accept changed in JS). Audio is
+       not file-picking at all: it starts voice recording. #}
     <div class="msg-attach-menu" id="msg-attach-menu" hidden>
       <button type="button" onclick="pickAttach('photo')">Photo</button>
       <button type="button" onclick="pickAttach('video')">Video</button>
@@ -96,13 +112,18 @@
       <button type="button" onclick="pickAttach('audio')">Audio</button>
     </div>
     <div class="msg-input-row" id="msg-input-row">
-      <button type="button" class="msg-icon-btn msg-plus-btn" onclick="toggleAttachMenu()" aria-label="Attach">+</button>
-      <input type="file" id="msg-file" hidden onchange="onMsgFilePicked(this)">
-      <button type="button" class="msg-icon-btn" onclick="toggleEmojiPicker()" aria-label="Emoji"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>
+      <button type="button" class="msg-icon-btn msg-plus-btn" id="msg-plus-btn" onclick="toggleAttachMenu()" aria-label="Attach">+</button>
+      <input type="file" id="msg-file-photo" accept="image/*" multiple hidden onchange="onMsgFilePicked(this)">
+      <input type="file" id="msg-file-video" accept="video/*" multiple hidden onchange="onMsgFilePicked(this)">
+      <input type="file" id="msg-file-file" multiple hidden onchange="onMsgFilePicked(this)">
+      <button type="button" class="msg-icon-btn" id="msg-emoji-btn" onclick="toggleEmojiPicker()" aria-label="Emoji"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>
       {# v6.2.20 (item h): the composer is a textarea that grows
          while typing (up to 5 lines) — the typed text + caret stay
-         visible. Enter sends, Shift+Enter makes a new line. #}
-      <textarea id="msg-input" rows="1" placeholder="Write your message…" autocomplete="off" oninput="onMsgInput()" onkeydown="onMsgKeyDown(event)"></textarea>
+         visible. v6.2.21 (item 3): Enter is a NEW LINE now, like
+         Muse's box — send is SEND-button only. v6.2.21 (item 6):
+         focus hides + and emoji and widens the box; blur with an
+         empty box brings them back. #}
+      <textarea id="msg-input" rows="1" placeholder="Write your message…" autocomplete="off" oninput="onMsgInput()" onkeydown="onMsgKeyDown(event)" onfocus="onMsgInputFocus()" onblur="onMsgInputBlur()"></textarea>
       <button type="button" class="msg-send" onclick="sendMsg()">SEND <svg viewBox="0 0 24 24" width="16" height="16" fill="#fff"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
     </div>
   </div>
