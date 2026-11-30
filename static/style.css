@@ -995,7 +995,11 @@ footer.ver-foot {
   background: var(--bg); border-top: 1px solid var(--border);
   color: var(--muted); font-size: 13px;
 }
-footer.ver-foot b { color: var(--muted); font-weight: 700; }
+footer.ver-foot b { color: var(--muted); font-weight: 700; margin-left: 4px; }
+/* v6.2.20 (item b): the footer is display:flex, so the space in
+   "Version <b>6.2.19</b>" collapsed away (a flex item's trailing
+   whitespace is dropped) and the live footer read "Version6.2.19".
+   The margin puts the space back. */
 /* v6.2.18 (item 3): main clearance back to 52px (footer only) —
    the pills are in flow now, so the 138px fixed-bar clearance is
    gone; the nav's own 40px bottom margin clears the footer. */
@@ -1462,3 +1466,89 @@ body.msg-thread-open footer.ver-foot { display: none; }
   display: inline-flex; align-items: center; justify-content: center;
   font-size: 10px; line-height: 1; }
 .rsold-list { margin: -2px 0 8px; }
+
+/* ---- v6.2.20 ---- */
+/* (d) the mo pill — dark green pill with a green outline, beside
+   the count badge in the sold headers (main box + TOTAL box). */
+.badge-mo { background: #14532D; color: #4ADE80; border: 2px solid #22C55E;
+  border-radius: 999px; padding: 2px 10px; font-size: 13px; font-weight: 800;
+  flex: none; white-space: nowrap; }
+/* (d) the two badges ride in one group: on a 360px phone the
+   one-line header (title + 2 chevrons + 2 badges ≈ 395px) cannot
+   fit the 308px content width, so the header wraps — title on
+   line 1, chevrons + badges on line 2 — instead of truncating
+   the title. Desktop keeps the approved one-line look. */
+.sold-badges { display: inline-flex; gap: 8px; flex: none; align-items: center; }
+.sold-badges .badge-sold { margin-left: 0; }
+@media (max-width: 560px) {
+  h2.sec-sold, h2.sec-chsold { flex-wrap: wrap; }
+  h2.sec-sold .sold-title-wrap, h2.sec-chsold .sold-title-wrap { flex: 1 1 100%; }
+  h2.sec-sold .sold-chevs, h2.sec-chsold .sold-chevs { margin-left: auto; }
+}
+/* (d, B) the Total Months row — dark green, like the Total Keys
+   row is gold. */
+.sold-months { background: rgba(34, 197, 94, 0.14); border-color: #22C55E; }
+.sold-months .sold-name, .sold-months .sold-count { color: #4ADE80; }
+html[data-theme="light"] .sold-months .sold-name,
+html[data-theme="light"] .sold-months .sold-count { color: #15803D; }
+/* (a) TODAY'S SOLD KEYS inside a reseller channel — a dark box
+   with a green frame (the sample), directly under the channel
+   card and above the country groups. The NEW tag sits on the top
+   edge. The expanded list reuses the main sold box's rows. */
+.chsold-box { position: relative; margin-bottom: 10px; }
+.chsold-head { background: var(--surface); border: 2px solid #22C55E;
+  border-radius: 12px; }
+.chsold-head.chsold-open { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.chsold-head h2.sec-chsold { background: transparent; color: var(--text);
+  display: flex; align-items: center; gap: 8px; }
+.chsold-head .sold-date { color: var(--muted); }
+.chsold-head .sold-nav { color: var(--muted); border-color: var(--muted); }
+.chsold-head .sold-nav.off { opacity: .35; }
+.chsold-head .badge-sold { background: #14532D; color: #4ADE80; }
+.chsold-new { position: absolute; top: -11px; right: 16px; z-index: 1;
+  background: #22C55E; color: #052E16; font-size: 11px; font-weight: 800;
+  letter-spacing: .05em; border-radius: 999px; padding: 3px 10px; }
+.chsold-list { border-color: #22C55E; }
+.chsold-list .sold-divider { background: #22C55E; }
+/* (c) the TOTAL TODAY'S SOLD KEYS box — the lime header is the
+   main sold box's; the rows show the short name + split line, the
+   TOTAL row is dark green with the grand split. Rows are
+   display-only (no pointer). */
+.tsold-row { cursor: default; }
+.tsold-name { flex: 1 1 auto; min-width: 0; font-size: 17px; font-weight: 800; }
+.tsold-sub { display: block; font-size: 13px; color: var(--muted); font-weight: 700; }
+.tsold-total { background: #14532D; border-color: #22C55E; }
+.tsold-total .tsold-name, .tsold-total .tsold-sub, .tsold-total .sold-count { color: #4ADE80; }
+.tsold-total .sold-count { text-align: right; line-height: 1.35; }
+/* (e) the native pull-to-refresh is off — it reloads the page and
+   dumps the user at the top (dashboard) or does nothing (thread).
+   The custom pull shows this pill at the top. */
+html, body { overscroll-behavior-y: none; }
+#ptr-ind { position: fixed; top: 8px; left: 50%; transform: translateX(-50%);
+  z-index: 80; background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px;
+  font-size: 13px; font-weight: 800; box-shadow: 0 4px 16px rgba(0, 0, 0, .35);
+  pointer-events: none; }
+/* (f) the Todays Sales card must clear the fixed header when the
+   back button scrolls to it. */
+.sales-head { scroll-margin-top: 70px; }
+/* (g) the + menu — Photo / Video / File / Audio — and the audio
+   player + file chip inside message bubbles. */
+.msg-attach-menu { display: flex; gap: 8px; flex-wrap: wrap; flex: none;
+  margin-bottom: 10px; }
+.msg-attach-menu[hidden] { display: none; }
+.msg-attach-menu button { flex: 1 1 auto; background: var(--surface);
+  color: var(--text); border: 1px solid var(--border); border-radius: 999px;
+  padding: 9px 12px; font-size: 14px; font-weight: 800; cursor: pointer; }
+.msg-plus-btn { font-size: 24px; font-weight: 800; line-height: 1; }
+.msg-audio { display: block; max-width: 100%; margin-bottom: 6px; }
+.msg-file-chip { display: inline-flex; align-items: center; gap: 6px;
+  background: var(--surface2); color: var(--text); border-radius: 8px;
+  padding: 6px 10px; font-size: 14px; font-weight: 700; margin-bottom: 6px;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* (h) the composer is a textarea that grows while typing (up to 5
+   lines) — the typed text + caret stay visible. */
+.msg-input-row textarea { flex: 1 1 auto; min-width: 0; resize: none;
+  overflow-y: auto; max-height: 132px; line-height: 1.45; font-size: 15px;
+  font-family: inherit; background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
