@@ -56,7 +56,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.18"
+APP_VERSION = "6.2.19"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1696,6 +1696,12 @@ def setup():
 def login():
     if not admin_is_set():
         return redirect(url_for("setup"))
+    # v6.2.19 (item 3): a logged-in session that lands on /login
+    # (e.g. a system-back press that walked past the guard) bounces
+    # straight back to the dashboard — the login form is never
+    # shown to a live session.
+    if request.method == "GET" and session.get("logged_in"):
+        return redirect(url_for("dashboard"))
     error = None
     if request.method == "POST":
         # v6: username + password; one generic message for both an
@@ -2843,9 +2849,14 @@ def api_key_overview():
     cache = OVERVIEW_CACHE.get(owner_key())
     if cache and now - cache[0] < 60:
         return jsonify(cache[1])
-    servers = [get_server(s["id"]) for s in list_servers()]
+    _visible = list_servers()
+    servers = [get_server(s["id"]) for s in _visible]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
     meta_maps = {s["id"]: key_meta_map(s["id"]) for s in servers}
+    # v6.2.19 (item 4): owner -> channel display name, for the
+    # per-reseller sold payload (admin only, below).
+    owner_display = {s["owner"]: (s.get("owner_display") or s["owner"])
+                     for s in _visible}
     # v6.2.9: TODAY'S SOLD KEY — panel sales only (swaps excluded);
     # the box shows the CALLER's own servers only (admin: his own).
     # v6.2.10 (item 2): the same scan also feeds SOLD KEYS history —
@@ -2860,6 +2871,12 @@ def api_key_overview():
     add_owners = panel_add_owners()
     all_backend_ids = backend_entry_ids()
     sold_all = []
+    # v6.2.19 (item 4): the same sold rows, bucketed by OWNER — the
+    # admin's per-reseller TODAY'S SOLD KEY list. sold_all (the
+    # caller's own rows, below) is derived from this after the loop,
+    # so the caller's own box / history / ledger behave exactly as
+    # before.
+    sold_by_owner_rows = {}
 
     def scan(full):
         # v6.2.12: this runs once per BACKEND (see backends below),
@@ -2967,14 +2984,17 @@ def api_key_overview():
         # when the scan failed (server down) — never a fake number.
         per_server_online[full["id"]] = (
             n_server_online if ok else None)
-        # v6.2.9: TODAY'S SOLD KEY — only the CALLER's own servers,
-        # only when this scan succeeded (a failed scan must never
-        # seed or stamp). A key counts as sold today when its
-        # creation date (Yangon) is today: panel sales from
-        # panel_keys (swaps excluded), Marzban's own created_at, or
-        # the first-sight stamp for keys this panel did not create.
-        # Keys with no expiry cannot be bucketed by duration.
-        if full["owner"] == me and ok:
+        # v6.2.9: TODAY'S SOLD KEY — only when this scan succeeded
+        # (a failed scan must never seed or stamp). A key counts as
+        # sold today when its creation date (Yangon) is today: panel
+        # sales from panel_keys (swaps excluded), Marzban's own
+        # created_at, or the first-sight stamp for keys this panel
+        # did not create. Keys with no expiry cannot be bucketed by
+        # duration. v6.2.19 (item 4): collected for EVERY owner, not
+        # just the caller — the caller keeps their own rows in
+        # sold_all (derived after the loop); the admin additionally
+        # gets one bucket per reseller for the per-reseller list.
+        if ok:
             sold_map = sold_maps[full["id"]]
             swaps = swap_maps[full["id"]]
             if full["type"] == "xui":
@@ -3025,7 +3045,8 @@ def api_key_overview():
                     continue
                 if (exp - created) < 15 * 86400:
                     continue
-                sold_all.append({
+                sold_by_owner_rows.setdefault(
+                    full["owner"], []).append({
                     "name": strip_key_date(c["name"]),
                     "months": months,
                     "country": full["country"],
@@ -3036,6 +3057,10 @@ def api_key_overview():
                     "server_id": full["id"],
                     "key": c["name"],
                     "created_at": created})
+    # v6.2.19 (item 4): the caller's own sold rows — exactly the
+    # v6.2.9/10/15 set (own servers only), so staging, history and
+    # the ledger below are unchanged.
+    sold_all = sold_by_owner_rows.get(me, [])
     by_owner = {}
     for owner, b in buckets.items():
         b["expiring"].sort(key=lambda r: r["expiry"])
@@ -3099,6 +3124,28 @@ def api_key_overview():
         day_payload = sold_payload(sold_by_date[d], d)
         history_days.append(day_payload)
         total30 += day_payload["total"]
+    # v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY — admin only.
+    # Same counting rules as the caller's own box (same loop above:
+    # swaps excluded, test keys excluded, <15-day durations
+    # excluded, shared-backend attribution), today only, one bucket
+    # per owner with servers (the admin's own bucket is the main
+    # `sold` box, so it is left out here). A reseller gets null —
+    # their own box is already their `sold`, and no other owner's
+    # numbers ever leave the server for them.
+    sold_by_owner = None
+    if current_user()["role"] == "admin":
+        sold_by_owner = {}
+        for owner in sorted({s["owner"] for s in servers}):
+            if owner == me:
+                continue
+            rows = sold_by_owner_rows.get(owner, [])
+            today_rows = [b for b in rows
+                          if datetime.fromtimestamp(
+                              b["created_at"], MM).date() == today]
+            d = {"owner": owner,
+                 "display": owner_display.get(owner, owner)}
+            d.update(sold_payload(today_rows, today))
+            sold_by_owner[owner] = d
     payload = {"ok": True,
                "stats": {"total": total, "active": active,
                          "expiring_3d": n_expiring, "low_gb": n_low,
@@ -3114,7 +3161,8 @@ def api_key_overview():
                "sold": sold_payload(sold_by_date.get(today, []), today),
                # v6.2.10 (item 2): SOLD KEYS history — last 30 days.
                "sold_history": {"days": history_days,
-                                "total30": total30}}
+                                "total30": total30},
+               "sold_by_owner": sold_by_owner}
     # v6.2.12: stale-on-failure (see STALE_MAX_OVERVIEW above). A
     # partial scan must never overwrite the last good numbers: one
     # slow backend used to swing Active Keys 5,017 -> 4,409 and back
