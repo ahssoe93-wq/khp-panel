@@ -385,6 +385,9 @@ async function loadDashboard(force) {
     applySalesToServers();
     renderServers();
     snapshotTab('/dashboard');
+    // v6.2.20 (item f): a return from a SALE server lands on the
+    // Todays Sales card, not the dashboard top.
+    if (typeof maybeReturnToSales === 'function') maybeReturnToSales();
   } catch (e) {
     document.getElementById('server-list').innerHTML =
       '<div class="error">Could not load servers: ' + esc(e.message) + '</div>';
@@ -425,6 +428,121 @@ async function refreshDashboardQuiet() {
     snapshotTab('/dashboard');
     reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
   } catch (e) { /* quiet: a failed background tick just tries again next minute */ }
+}
+/* v6.2.20 (item e): pull-to-refresh that works AND stays in
+   place. The native pull-to-refresh is disabled (overscroll-
+   behavior in CSS) because on the dashboard it reloads the whole
+   page and dumps the user at the top, and inside the thread it
+   does nothing at all. This binds a custom pull on a scroller
+   (the window, or the thread's #msg-list): pull down past 70px
+   at the very top, release, and the given refresh runs in place
+   — same view, same scroll, never a jump. */
+let PTR_IND = null;
+function ensurePtrIndicator() {
+  if (PTR_IND) return PTR_IND;
+  try {
+    const d = document.createElement('div');
+    d.id = 'ptr-ind';
+    d.hidden = true;
+    document.body.appendChild(d);
+    PTR_IND = d;
+  } catch (e) { PTR_IND = null; }
+  return PTR_IND;
+}
+function bindPullToRefresh(getScroller, onRefresh, key) {
+  // key guards double-binding (the dashboard inits run on every
+  // tab swap, the thread opens many times a day).
+  bindPullToRefresh._bound = bindPullToRefresh._bound || {};
+  if (bindPullToRefresh._bound[key]) return;
+  let el = null;
+  try { el = getScroller(); } catch (e) { return; }
+  if (!el || !el.addEventListener) return;
+  bindPullToRefresh._bound[key] = true;
+  let startY = null, pulling = false, ready = false;
+  const THRESH = 70;
+  function topOf() {
+    try {
+      if (el === window) return (window.scrollY || window.pageYOffset || 0) <= 0;
+      return (el.scrollTop || 0) <= 0;
+    } catch (e) { return false; }
+  }
+  function showInd(txt) {
+    const ind = ensurePtrIndicator();
+    if (!ind) return;
+    ind.hidden = false;
+    ind.textContent = txt;
+  }
+  function hideInd() {
+    if (PTR_IND) PTR_IND.hidden = true;
+  }
+  el.addEventListener('touchstart', function (ev) {
+    if (!ev.touches || !ev.touches.length) return;
+    if (!topOf()) { startY = null; return; }
+    startY = ev.touches[0].clientY;
+    pulling = false; ready = false;
+  }, {passive: true});
+  el.addEventListener('touchmove', function (ev) {
+    if (startY === null || !ev.touches || !ev.touches.length) return;
+    const dy = ev.touches[0].clientY - startY;
+    if (dy <= 0) { pulling = false; ready = false; hideInd(); return; }
+    if (!topOf()) { startY = null; pulling = false; hideInd(); return; }
+    pulling = true;
+    // Stop the native pull-to-refresh / scroll chaining while we
+    // own the gesture (needs a non-passive listener).
+    try { ev.preventDefault(); } catch (e) {}
+    ready = dy >= THRESH;
+    showInd(ready ? 'Release to refresh' : 'Pull to refresh');
+  }, {passive: false});
+  el.addEventListener('touchend', function () {
+    if (startY === null) return;
+    startY = null;
+    hideInd();
+    if (pulling && ready) {
+      showInd('Refreshing…');
+      try {
+        const r = onRefresh();
+        if (r && r.then) r.then(hideInd, hideInd);
+        else setTimeout(hideInd, 800);
+      } catch (e) { hideInd(); }
+    }
+    pulling = false; ready = false;
+  }, {passive: true});
+}
+function bindDashPtr() {
+  bindPullToRefresh(function () { return window; }, function () {
+    const dv = document.getElementById('dash-view');
+    const mv = document.getElementById('msg-view');
+    if (!dv || dv.hidden) return;
+    if (mv && !mv.hidden) return; // Messages owns its own pull
+    return refreshDashboardQuiet();
+  }, 'dash');
+}
+function refreshMsgThread() {
+  // The same fetch the 3s poll runs — renderMsgList keeps the
+  // reader exactly where they are (bottom follows, above stays).
+  if (!MSG_STATE.key) return Promise.resolve();
+  return api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key))
+    .then(function (j) {
+      renderMsgList(j.messages || [], j.peer_last_read_at || 0);
+      MSG_TYPING = !!j.peer_typing;
+      if (typeof updateMsgTyping === 'function') updateMsgTyping();
+    }).catch(function () {});
+}
+function bindThreadPtr() {
+  bindPullToRefresh(function () { return document.getElementById('msg-list'); },
+    refreshMsgThread, 'thread');
+}
+function refreshServerPage() {
+  // Same data reload as a fresh server-page load, with the scroll
+  // position restored afterwards — never a jump to the top.
+  let y = 0;
+  try { y = window.scrollY || 0; } catch (e) {}
+  return loadServerPage().then(function () {
+    try { window.scrollTo(0, y); } catch (e) {}
+  });
+}
+function bindServerPtr() {
+  bindPullToRefresh(function () { return window; }, refreshServerPage, 'server');
 }
 /* v6.1.1: one overview payload feeds the blue/yellow/red stat cards
    (global TRUE totals) and the per-owner key sections. The server-card
@@ -467,6 +585,7 @@ function applyOverview(j) {
 function initDashboard() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
   loadDashboard();
+  bindDashPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   DASH_TIMER = setInterval(refreshDashboardQuiet, 60000);
   bindDashboardInputs();
   startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
@@ -771,6 +890,9 @@ function stopMsgThreadPoll() {
   }
 }
 function onMsgInput() {
+  // v6.2.20 (item h): grow the box while typing (the typed text
+  // must stay visible — the old one-line input let it run off).
+  if (typeof autoGrowMsgInput === 'function') autoGrowMsgInput();
   // v6.2.18 (item 7): typing ping, throttled to 1 per 3s and only
   // while there is text — fire-and-forget, never blocks typing.
   const inp = document.getElementById('msg-input');
@@ -851,6 +973,7 @@ function closeMessages() {
     document.body.classList.remove('msg-open');
   }
   hideEmojiPicker();
+  if (typeof hideAttachMenu === 'function') hideAttachMenu();
   // v6.2.18 (item 7): the 3s thread poll stops (guarded for the
   // frozen v6.2.17 harness, which lacks the poll helper).
   if (typeof stopMsgThreadPoll === 'function') stopMsgThreadPoll();
@@ -1027,6 +1150,8 @@ async function openMsgThread(key) {
   if (list) list.hidden = true;
   if (peerList) peerList.hidden = true;
   thread.hidden = false;
+  // v6.2.20 (item e): pull-to-refresh inside the thread, in place.
+  if (typeof bindThreadPtr === 'function') bindThreadPtr();
   if (titleEl) titleEl.textContent = 'Messages';
   if (threadTitle) threadTitle.textContent = title;
   // v6.2.18 (item 7): green avatar circle with the peer's initial.
@@ -1118,6 +1243,8 @@ function openNewThread(peer, title) {
   if (list) list.hidden = true;
   if (peerList) peerList.hidden = true;
   thread.hidden = false;
+  // v6.2.20 (item e): pull-to-refresh inside the thread, in place.
+  if (typeof bindThreadPtr === 'function') bindThreadPtr();
   if (threadTitle) threadTitle.textContent = title;
   // v6.2.18 (item 7): green avatar circle with the peer's initial
   // (typeof guard: the frozen v6.2.17 harness extracts this
@@ -1237,6 +1364,14 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
       media = '<a href="' + esc(m.attach_url) + '" target="_blank" rel="noopener"><img class="msg-img" src="' + esc(m.attach_url) + '" alt="Photo"></a>';
     } else if (m.attach_kind === 'video' && m.attach_url) {
       media = '<video class="msg-video" src="' + esc(m.attach_url) + '" controls preload="metadata"></video>';
+    } else if (m.attach_kind === 'audio' && m.attach_url) {
+      // v6.2.20 (item g): voice/audio note — a player in the bubble.
+      media = '<audio class="msg-audio" src="' + esc(m.attach_url) + '" controls preload="metadata"></audio>';
+    } else if (m.attach_kind === 'file' && m.attach_url) {
+      // v6.2.20 (item g): generic file — a download chip with the
+      // original filename (the label is stored, never a path).
+      media = '<a class="msg-file-chip" href="' + esc(m.attach_url) + '" target="_blank" rel="noopener" download>' +
+        '<span>&#11015;</span><span>' + esc(m.attach_name || 'File') + '</span></a>';
     }
     const text = m.body ? '<div>' + linkifyText(m.body) + '</div>' : '';
     html += '<div class="msg-row ' + (mine ? 'mine' : 'theirs') + '">' +
@@ -1306,10 +1441,50 @@ function clearMsgFile() {
   const prev = document.getElementById('msg-attach-preview');
   if (prev) { prev.hidden = true; prev.innerHTML = ''; }
 }
+/* v6.2.20 (items g/h): the composer's + menu + the growing box.
+   The + button opens Photo / Video / File / Audio (one hidden
+   file input — the menu only sets its accept filter, then opens
+   the picker). The box is a textarea that grows up to 5 lines
+   while typing, so the text being typed is always visible; Enter
+   sends, Shift+Enter makes a new line. */
+function autoGrowMsgInput() {
+  const inp = document.getElementById('msg-input');
+  if (!inp) return;
+  try {
+    inp.style.height = 'auto';
+    inp.style.height = Math.min(inp.scrollHeight, 132) + 'px';
+  } catch (e) { /* a fixed height is still usable */ }
+}
+function onMsgKeyDown(ev) {
+  if (ev.key === 'Enter' && !ev.shiftKey) {
+    ev.preventDefault();
+    sendMsg();
+  }
+}
+function toggleAttachMenu() {
+  const m = document.getElementById('msg-attach-menu');
+  if (!m) return;
+  m.hidden = !m.hidden;
+  if (!m.hidden) hideEmojiPicker();
+}
+function hideAttachMenu() {
+  const m = document.getElementById('msg-attach-menu');
+  if (m) m.hidden = true;
+}
+function pickAttach(kind) {
+  const inp = document.getElementById('msg-file');
+  if (!inp) return;
+  hideAttachMenu();
+  inp.accept = kind === 'photo' ? 'image/*'
+    : kind === 'video' ? 'video/*'
+    : kind === 'audio' ? 'audio/*' : '';
+  inp.click();
+}
 function toggleEmojiPicker() {
   const panel = document.getElementById('msg-emoji-panel');
   if (!panel) return;
   if (panel.hidden) {
+    hideAttachMenu();
     if (!panel.dataset.built) {
       panel.innerHTML = MSG_EMOJIS.map(e =>
         '<button type="button" class="msg-emoji-btn" onclick="insertMsgEmoji(\'' + e + '\')">' + e + '</button>').join('');
@@ -1333,6 +1508,7 @@ function insertMsgEmoji(e) {
   inp.focus();
   const pos = s + e.length;
   try { inp.setSelectionRange(pos, pos); } catch (err) { /* old browsers */ }
+  if (typeof autoGrowMsgInput === 'function') autoGrowMsgInput();
 }
 async function sendMsg() {
   const inp = document.getElementById('msg-input');
@@ -1341,7 +1517,9 @@ async function sendMsg() {
   const peer = MSG_STATE.peer;
   const file = MSG_FILE;
   if (inp) inp.value = '';
+  if (typeof autoGrowMsgInput === 'function') autoGrowMsgInput();
   hideEmojiPicker();
+  hideAttachMenu();
   try {
     let j;
     if (file) {
@@ -1377,7 +1555,7 @@ async function sendMsg() {
     // v6.2.18 (item 8): stay in the input — the user is mid-chat,
     // and the render above only scrolls when already at the bottom.
     if (inp) inp.focus();
-  } catch (e) { toast('Send failed: ' + e.message); if (inp) inp.value = body; }
+  } catch (e) { toast('Send failed: ' + e.message); if (inp) { inp.value = body; if (typeof autoGrowMsgInput === 'function') autoGrowMsgInput(); } }
 }
 function startMsgTimer() {
   if (MSG_TIMER) { clearInterval(MSG_TIMER); MSG_TIMER = null; }
@@ -1732,7 +1910,11 @@ function ownerGroupHtml(key, title, servers, f, persons) {
       // v6.2.19 (item 5): no SERVERS heading inside a channel
       // expansion — the servers drop down directly under the
       // channel name (the label sat above Dolly's 4 servers).
+      // v6.2.20 (item a): the channel's TODAY'S SOLD KEYS box
+      // sits first — directly under the channel card, ABOVE the
+      // country groups (the reseller's own panel layout).
       return ph + '<div class="person-body">' +
+        channelSoldBoxHtml(p.owner) +
         countryGroupsHtml(p.servers, f, pkey) +
         ownerSectionsHtml(p.owner) + '</div>';
     }).join('');
@@ -1872,15 +2054,60 @@ function ownerDisplayOf(owner) {
   return (s && s.owner_display) || owner;
 }
 function salesRowHtml(s) {
-  return '<div class="sales-row" onclick="location.href=\'/server/' + s.id + '\'"><span>' + esc(s.name) + '</span>' +
+  return '<div class="sales-row" onclick="openServerFromSales(' + s.id + ', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')"><span>' + esc(s.name) + '</span>' +
     '<span class="sale-badge">SALE</span></div>';
 }
 function totalSalesRowHtml(s) {
   // TOTAL box rows (admin only): name + country + owner, like the
   // down-servers view — the owner is what makes the TOTAL box useful.
-  return '<div class="sales-row" onclick="location.href=\'/server/' + s.id + '\'"><span>' + esc(s.name) + '</span>' +
+  return '<div class="sales-row" onclick="openServerFromSales(' + s.id + ', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')"><span>' + esc(s.name) + '</span>' +
     '<span class="muted small" style="color:rgba(11,18,32,.72)">' + esc(countryName(s.country)) + ' • ' + esc(ownerDisplayOf(s.owner)) + '</span>' +
     '<span class="sale-badge">SALE</span></div>';
+}
+/* v6.2.20 (item f): a server opened from a TODAY'S SALES box
+   remembers its box — pressing back on the server page must land
+   back on that box (the dashboard scrolled to the Todays Sales
+   card), not at the dashboard top. The flag lives in
+   sessionStorage (this tab only) and is consumed once, on the
+   next dashboard arrival. */
+function openServerFromSales(id, owner) {
+  try {
+    if (typeof sessionStorage !== 'undefined' && owner) {
+      sessionStorage.setItem('khp_return_sales', owner);
+    }
+  } catch (e) { /* no storage: back just goes to the dashboard top */ }
+  location.href = '/server/' + id;
+}
+function maybeReturnToSales() {
+  let owner = null;
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    owner = sessionStorage.getItem('khp_return_sales');
+    if (!owner) return;
+    sessionStorage.removeItem('khp_return_sales');
+  } catch (e) { return; }
+  let head = null;
+  try {
+    head = document.querySelector('.sales-head[data-sales-owner="' + owner + '"]');
+  } catch (e) { return; }
+  if (!head) return;
+  // The box may be collapsed (default) — open it, so the SALE rows
+  // are right there, exactly as the user left them.
+  if (typeof salesBoxCollapsed === 'function' && salesBoxCollapsed(owner)) {
+    try {
+      localStorage.setItem('khp_sales_' + BODY_USER + '_' + owner + '_collapsed', '0');
+    } catch (e) {}
+    if (typeof renderServers === 'function') renderServers();
+    try {
+      head = document.querySelector('.sales-head[data-sales-owner="' + owner + '"]');
+    } catch (e) { return; }
+    if (!head) return;
+  }
+  try {
+    if (head.scrollIntoView) head.scrollIntoView({block: 'start'});
+  } catch (e) {
+    try { head.scrollIntoView(); } catch (e2) { /* scroll is best-effort */ }
+  }
 }
 function salesBoxInner(title, rowsHtml, open, key, canManage, emptyText) {
   // Shared bar + list for the owner box and the TOTAL box.
@@ -1894,7 +2121,8 @@ function salesBoxInner(title, rowsHtml, open, key, canManage, emptyText) {
       '</span>'
     : '';
   let html = '<div class="sec-head sales-head' + (open ? ' sales-open' : '') +
-    '" onclick="toggleSalesBoxKey(\'' + k + '\')">' +
+    '" data-sales-owner="' + k + '"' +
+    ' onclick="toggleSalesBoxKey(\'' + k + '\')">' +
     '<h2 class="sec sec-sale"><span class="sales-title">' + esc(title) + '</span>' +
     actions + '</h2>' + badge + '</div>';
   if (open) {
@@ -1949,12 +2177,6 @@ let SOLD_DATE = null; // v6.2.10 (item 2): ISO date being viewed; null = today
 // owner -> sold_payload for today, from /api/key-overview.
 let SOLD_BY_OWNER = null;
 let SOLD_BY_OWNER_LOADED = false;
-// The user's order for the reseller rows (verified against the
-// live panel users table: mk10 Dolly VPN KEY, sbh04 SBH - NET
-// SHIELD, sth28 STH - PREMIUM - KEY, www93 WWW - Outline VPN,
-// xxx09 X - Outline VPN, mt95 MAY THU - KEY SHOP). A future
-// reseller not in this list renders after them, sorted by name.
-const RESELLER_SOLD_ORDER = ['mk10', 'sbh04', 'sth28', 'www93', 'xxx09', 'mt95'];
 function soldKeyCollapsed() {
   try {
     return localStorage.getItem('khp_soldkey_' + BODY_USER + '_collapsed') !== '0';
@@ -1966,6 +2188,207 @@ function toggleSoldKeyBox() {
       soldKeyCollapsed() ? '0' : '1');
   } catch (e) {}
   renderSoldKeyBox();
+}
+/* v6.2.20 (item a): TODAY'S SOLD KEYS inside one reseller channel
+   (OTHERS' -> tap a channel), directly under the channel card and
+   ABOVE the country groups — the layout of the reseller's own
+   panel. Admin only; a reseller's own dashboard already has the
+   main box at the top. Today + 30-day history ride the
+   sold_by_owner payload (same counting rules as the main box:
+   swaps + test keys excluded); the ‹ › arrows navigate days
+   exactly like the main box, and the expanded list is the same
+   buyers + Summary + Total Keys + Total Months. The v6.2.19
+   per-reseller rows on the admin dashboard are gone (user order
+   2026-12-01: they were never what he asked for). */
+let SOLD_CH_DATE = {}; // owner -> viewed ISO date (null = today)
+function channelSoldCollapsed(owner) {
+  try {
+    return localStorage.getItem('khp_chsold_' + BODY_USER + '_' + owner + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleChannelSold(owner, ev) {
+  if (ev) ev.stopPropagation();
+  try {
+    localStorage.setItem('khp_chsold_' + BODY_USER + '_' + owner + '_collapsed',
+      channelSoldCollapsed(owner) ? '0' : '1');
+  } catch (e) {}
+  renderServers();
+}
+function channelSoldDayPayload(owner, iso) {
+  const p = SOLD_BY_OWNER ? SOLD_BY_OWNER[owner] : null;
+  if (!p) return null;
+  if (!iso || iso === p.date) return p;
+  const days = (p.history && p.history.days) || [];
+  return days.find(x => x.date === iso) || null;
+}
+function viewChannelSoldDate(owner, iso, ev) {
+  if (ev) ev.stopPropagation();
+  const p = SOLD_BY_OWNER ? SOLD_BY_OWNER[owner] : null;
+  if (!p || !p.date) return;
+  const todayIso = p.date;
+  const earliest = soldShiftDay(todayIso, -29);
+  if (iso < earliest) iso = earliest;
+  if (iso > todayIso) iso = todayIso;
+  SOLD_CH_DATE[owner] = iso;
+  renderServers();
+}
+function channelSoldBoxHtml(owner) {
+  if (!IS_ADMIN || !SOLD_BY_OWNER_LOADED || !SOLD_BY_OWNER) return '';
+  const p = SOLD_BY_OWNER[owner];
+  if (!p) return '';
+  const todayIso = p.date || '';
+  const viewIso = SOLD_CH_DATE[owner] || todayIso;
+  const day = channelSoldDayPayload(owner, viewIso);
+  const total = day ? (day.total || 0) : 0;
+  const open = !channelSoldCollapsed(owner);
+  const isToday = !viewIso || viewIso === todayIso;
+  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
+  const canPrev = !!viewIso && viewIso > earliest;
+  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  const title = isToday ? "TODAY'S SOLD KEYS" : 'SOLD KEYS';
+  const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
+  let html = '<div class="chsold-box">' +
+    '<div class="sec-head chsold-head' + (open ? ' chsold-open' : '') +
+    '" onclick="toggleChannelSold(\'' + esc(owner) + '\', event)">' +
+    '<span class="chsold-new">NEW</span>' +
+    '<h2 class="sec sec-chsold"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
+    (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
+    '<span class="sold-chevs"><button type="button" class="sold-nav chsold-nav' + (canPrev ? '' : ' off') +
+    '" onclick="viewChannelSoldDate(\'' + esc(owner) + '\', soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
+    '<button type="button" class="sold-nav chsold-nav' + (canNext ? '' : ' off') +
+    '" onclick="viewChannelSoldDate(\'' + esc(owner) + '\', soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
+    '<span class="sold-badges"><span class="badge-sold">' + total + '</span></span></h2></div>';
+  if (open) {
+    const buyers = day ? (day.buyers || []) : [];
+    const summary = day ? (day.summary || []) : [];
+    let inner = '';
+    if (!buyers.length) {
+      inner = '<div class="sold-empty">' + (isToday ? 'Nothing sold yet today.'
+        : 'Nothing sold on ' + fmtSoldDate(viewIso) + '.') + '</div>';
+    } else {
+      inner = '<div class="sold-label">' + (isToday ? "Today's buyers"
+          : fmtSoldDate(viewIso) + ' buyers') + '</div>' +
+        buyers.map(soldBuyerRowHtml).join('') +
+        (total > buyers.length
+          ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers ' +
+            (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
+          : '') +
+        soldSummaryRowsHtml(summary, total);
+    }
+    const days = (p.history && p.history.days) || [];
+    const total30 = (p.history && p.history.total30) || 0;
+    if (days.length) {
+      inner += '<div class="sold-divider"></div>' +
+        '<div class="sold-label">Last 30 days</div>' +
+        days.map(dy => '<div class="sold-row sold-day' +
+          (dy.date === viewIso ? ' is-viewing' : '') +
+          '" onclick="viewChannelSoldDate(\'' + esc(owner) + '\', \'' + dy.date + '\', event)">' +
+          '<span class="sold-name">' + fmtSoldDate(dy.date) + '</span>' +
+          '<span class="sold-count">' + dy.total +
+          ' key' + (dy.total === 1 ? '' : 's') + '</span></div>').join('') +
+        '<div class="sold-row sold-total"><span class="sold-name">30 days total</span>' +
+        '<span class="sold-count">' + total30 + ' key' + (total30 === 1 ? '' : 's') +
+        '</span></div>';
+    }
+    html += '<div class="sold-list chsold-list">' + inner + '</div>';
+  }
+  return html + '</div>';
+}
+/* v6.2.20 (item c): TOTAL TODAY'S SOLD KEYS — admin only, the lime
+   box at the TOP of the TOTAL sections (totalSectionsHtml), above
+   TOTAL TODAY'S SALES. One row per owner in the user's order —
+   KHP (himself) first, then STH SBH WW MK XX MT — each with that
+   day's count + 1M/2M/3M split + months total; the bottom TOTAL
+   row has the grand keys + grand months + grand split. Rows are
+   display-only (no onclick anywhere — the user's words). The ‹ ›
+   arrows navigate days like the main box (per-owner history rides
+   the sold_by_owner payload); the header carries the mo pill
+   (item d, A) and the TOTAL row carries the months (item d, B). */
+const TOTAL_SOLD_ORDER = ['admin', 'sth28', 'sbh04', 'www93', 'mk10', 'xxx09', 'mt95'];
+const TOTAL_SOLD_SHORT = {admin: 'KHP', sth28: 'STH', sbh04: 'SBH', www93: 'WW', mk10: 'MK', xxx09: 'XX', mt95: 'MT'};
+let SOLD_TOTAL_DATE = null;
+function totalSoldCollapsed() {
+  try {
+    return localStorage.getItem('khp_tsold_' + BODY_USER + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleTotalSoldBox(ev) {
+  if (ev) ev.stopPropagation();
+  try {
+    localStorage.setItem('khp_tsold_' + BODY_USER + '_collapsed',
+      totalSoldCollapsed() ? '0' : '1');
+  } catch (e) {}
+  renderServers();
+}
+function totalSoldDayPayload(owner, iso) {
+  if (owner === 'admin') {
+    if (!iso || (SOLD && iso === SOLD.date)) return SOLD;
+    const days = (SOLD_HIST && SOLD_HIST.days) || [];
+    return days.find(x => x.date === iso) || null;
+  }
+  return channelSoldDayPayload(owner, iso);
+}
+function viewTotalSoldDate(iso, ev) {
+  if (ev) ev.stopPropagation();
+  const todayIso = SOLD ? SOLD.date : '';
+  if (!iso || !todayIso) return;
+  const earliest = soldShiftDay(todayIso, -29);
+  if (iso < earliest) iso = earliest;
+  if (iso > todayIso) iso = todayIso;
+  SOLD_TOTAL_DATE = iso;
+  renderServers();
+}
+function totalSoldBoxHtml() {
+  if (!IS_ADMIN || !SOLD_LOADED) return '';
+  const todayIso = SOLD ? SOLD.date : '';
+  const viewIso = SOLD_TOTAL_DATE || todayIso;
+  const isToday = !viewIso || viewIso === todayIso;
+  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
+  const canPrev = !!viewIso && viewIso > earliest;
+  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  let grandKeys = 0, grandMo = 0;
+  const grandSummary = {};
+  const rows = TOTAL_SOLD_ORDER.map(owner => {
+    const day = totalSoldDayPayload(owner, viewIso);
+    const total = day ? (day.total || 0) : 0;
+    const summary = day ? (day.summary || []) : [];
+    const mo = soldMonthsOf(summary);
+    grandKeys += total; grandMo += mo;
+    summary.forEach(s => { grandSummary[s.months] = (grandSummary[s.months] || 0) + s.count; });
+    return {short: TOTAL_SOLD_SHORT[owner] || owner.toUpperCase(),
+            total: total, summary: summary, mo: mo};
+  });
+  const grandSplit = Object.keys(grandSummary).sort((a, b) => a - b)
+    .map(m => m + 'M x' + grandSummary[m]).join(' • ');
+  const open = !totalSoldCollapsed();
+  const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
+  let html = '<div class="tsold-box">' +
+    '<div class="sec-head sold-head' + (open ? ' sold-open' : '') +
+    '" onclick="toggleTotalSoldBox(event)">' +
+    '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">TOTAL TODAY\'S SOLD KEYS</span>' +
+    (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
+    '<span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
+    '" onclick="viewTotalSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
+    '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
+    '" onclick="viewTotalSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
+    '<span class="sold-badges"><span class="badge-sold">' + grandKeys + '</span>' +
+    '<span class="badge-mo">' + grandMo + ' mo</span></span></h2></div>';
+  if (open) {
+    let inner = '<div class="sold-label">' + (isToday ? "Today's sold keys" : fmtSoldDate(viewIso) + ' sold keys') + '</div>';
+    inner += rows.map(r => {
+      const split = soldSplitText(r.summary);
+      const sub = r.total ? split + ' = ' + r.mo + ' mo' : '';
+      return '<div class="sold-row tsold-row"><span class="tsold-name">' + esc(r.short) +
+        (sub ? '<span class="tsold-sub">' + esc(sub) + '</span>' : '') + '</span>' +
+        '<span class="sold-count">' + r.total + ' key' + (r.total === 1 ? '' : 's') + '</span></div>';
+    }).join('');
+    inner += '<div class="sold-row sold-total tsold-total"><span class="tsold-name">TOTAL' +
+      (grandSplit ? '<span class="tsold-sub">' + esc(grandSplit) + '</span>' : '') + '</span>' +
+      '<span class="sold-count">' + grandKeys + ' key' + (grandKeys === 1 ? '' : 's') +
+      '<br>' + grandMo + ' mo</span></div>';
+    html += '<div class="sold-list">' + inner + '</div>';
+  }
+  return html + '</div>';
 }
 function fmtSoldDate(iso) {
   // "2026-11-29" -> "Nov 29" (English short month, as the panel
@@ -1988,6 +2411,35 @@ function soldDayPayload(iso) {
   if (!iso || (SOLD && iso === SOLD.date)) return SOLD;
   const days = (SOLD_HIST && SOLD_HIST.days) || [];
   return days.find(x => x.date === iso) || null;
+}
+/* v6.2.20 (item d): months are the sum of each sale's duration
+   (1M=1, 2M=2, 3M=3) — the summary already buckets by duration,
+   so the months total is sum(months * count). The split line is
+   the same buckets as text ("1M x3 • 3M x2"). */
+function soldMonthsOf(summary) {
+  return (summary || []).reduce((t, s) =>
+    t + (s.months || 0) * (s.count || 0), 0);
+}
+function soldSplitText(summary) {
+  // Only durations actually sold, ascending.
+  return (summary || []).map(s =>
+    s.months + 'M x' + s.count).join(' • ');
+}
+function soldSummaryRowsHtml(summary, total) {
+  // The shared Summary block: per-duration rows, the Total Keys
+  // row, then the Total Months row (item d, B). Used by the main
+  // box and every channel box so the numbers can never drift.
+  const mo = soldMonthsOf(summary);
+  return '<div class="sold-divider"></div>' +
+    '<div class="sold-label">Summary</div>' +
+    (summary || []).map(s => '<div class="sold-row"><span class="sold-name">' +
+      s.months + 'M key</span><span class="sold-count">' + s.count +
+      ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('') +
+    '<div class="sold-row sold-total"><span class="sold-name">Total Keys</span>' +
+    '<span class="sold-count">' + total + ' key' + (total === 1 ? '' : 's') +
+    '</span></div>' +
+    '<div class="sold-row sold-months"><span class="sold-name">Total Months</span>' +
+    '<span class="sold-count">' + mo + ' mo</span></div>';
 }
 function viewSoldDate(iso, ev) {
   // v6.2.10 (item 2): jump the sold box to one day — clamped to the
@@ -2032,6 +2484,13 @@ function renderSoldKeyBox() {
   const day = soldDayPayload(viewIso);
   const total = day ? (day.total || 0) : 0;
   const badge = SOLD_LOADED ? '<span class="badge-sold">' + total + '</span>' : '';
+  // v6.2.20 (item d, A): the months total rides in the header as a
+  // pill beside the count — the day arrows stay exactly as they are.
+  const moBadge = SOLD_LOADED
+    ? '<span class="badge-mo">' + soldMonthsOf(day ? (day.summary || []) : []) + ' mo</span>' : '';
+  // v6.2.20 (item d): the two badges ride in one group so the
+  // header can wrap cleanly on a 360px phone (title + chevrons on
+  // line 1, badges on line 2) instead of truncating the title.
   const open = !soldKeyCollapsed();
   const isToday = !viewIso || viewIso === todayIso;
   // v6.2.10 (item 2): date navigator in the bar — ‹ › move one day,
@@ -2055,7 +2514,7 @@ function renderSoldKeyBox() {
     '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
     '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
     '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
-    badge + '</h2></div>';
+    '<span class="sold-badges">' + badge + moBadge + '</span></h2></div>';
   if (open) {
     const buyers = day ? (day.buyers || []) : [];
     const summary = day ? (day.summary || []) : [];
@@ -2073,14 +2532,7 @@ function renderSoldKeyBox() {
           ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers ' +
             (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
           : '') +
-        '<div class="sold-divider"></div>' +
-        '<div class="sold-label">Summary</div>' +
-        summary.map(s => '<div class="sold-row"><span class="sold-name">' +
-          s.months + 'M key</span><span class="sold-count">' + s.count +
-          ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('') +
-        '<div class="sold-row sold-total"><span class="sold-name">Total Keys</span>' +
-        '<span class="sold-count">' + total + ' key' + (total === 1 ? '' : 's') +
-        '</span></div>';
+        soldSummaryRowsHtml(summary, total);
     }
     // v6.2.10 (item 2): Last 30 days — one row per day with sales
     // (tap to jump to that day) plus the gold 30-day total.
@@ -2102,72 +2554,6 @@ function renderSoldKeyBox() {
     html += '<div class="sold-list">' + inner + '</div>';
   }
   if (el._soldHtml !== html) { el.innerHTML = html; el._soldHtml = html; }
-}
-/* v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY — admin only.
-   One row per reseller in the user's order, each with today's sold
-   count; tapping a row expands that reseller's sold keys for today
-   (same buyer rows / summary / total as the main TODAY'S SOLD KEY
-   box). Counts come from the same scan and the same rules as the
-   main box (swaps + test keys excluded) — the client never counts
-   anything itself. Rows start collapsed; the choice is per device
-   + user, like the sold box. Owners with no sales today still get
-   a row (count 0) so the admin can see at a glance who sold
-   nothing. */
-function resellerSoldCollapsed(owner) {
-  try {
-    return localStorage.getItem('khp_rsold_' + BODY_USER + '_' + owner + '_collapsed') !== '0';
-  } catch (e) { return true; } // default collapsed
-}
-function toggleResellerSold(owner) {
-  try {
-    localStorage.setItem('khp_rsold_' + BODY_USER + '_' + owner + '_collapsed',
-      resellerSoldCollapsed(owner) ? '0' : '1');
-  } catch (e) {}
-  renderServers();
-}
-function resellerSoldHtml() {
-  if (!IS_ADMIN || !SOLD_BY_OWNER_LOADED || !SOLD_BY_OWNER) return '';
-  const known = RESELLER_SOLD_ORDER.filter(o => SOLD_BY_OWNER[o]);
-  const extra = Object.keys(SOLD_BY_OWNER)
-    .filter(o => RESELLER_SOLD_ORDER.indexOf(o) < 0).sort();
-  const owners = known.concat(extra);
-  if (!owners.length) return '';
-  const dateLine = (SOLD && SOLD.date) ? fmtSoldDate(SOLD.date) : '';
-  let html = '<div class="rsold-sec">' +
-    '<div class="rsold-label">Resellers — today\'s sold key' +
-    (dateLine ? ' • ' + dateLine : '') + '</div>';
-  owners.forEach(owner => {
-    const p = SOLD_BY_OWNER[owner] || null;
-    const total = p ? (p.total || 0) : 0;
-    const open = !resellerSoldCollapsed(owner);
-    const short = (typeof ownerShort === 'function')
-      ? ownerShort(owner) : (owner || '').toUpperCase();
-    html += '<div class="rsold-row" onclick="toggleResellerSold(\'' +
-      esc(owner) + '\')">' +
-      '<span class="rsold-name">' + esc(short) + '</span>' +
-      '<span class="badge-sold rsold-count">' + total + '</span>' +
-      '<span class="rsold-chev">' + (open ? '▲' : '▼') + '</span></div>';
-    if (open) {
-      const buyers = p ? (p.buyers || []) : [];
-      const summary = p ? (p.summary || []) : [];
-      let inner = '';
-      if (!buyers.length) {
-        inner = '<div class="sold-empty">Nothing sold yet today.</div>';
-      } else {
-        inner = buyers.map(soldBuyerRowHtml).join('') +
-          '<div class="sold-divider"></div>' +
-          '<div class="sold-label">Summary</div>' +
-          summary.map(s => '<div class="sold-row"><span class="sold-name">' +
-            s.months + 'M key</span><span class="sold-count">' + s.count +
-            ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('') +
-          '<div class="sold-row sold-total"><span class="sold-name">Total Keys</span>' +
-          '<span class="sold-count">' + total + ' key' +
-          (total === 1 ? '' : 's') + '</span></div>';
-      }
-      html += '<div class="sold-list rsold-list">' + inner + '</div>';
-    }
-  });
-  return html + '</div>';
 }
 /* v6.2.4: "my box" shortcuts — the logged-in user's own owner box.
    Nothing in the dashboard calls these any more (ownerSectionsHtml
@@ -2303,13 +2689,11 @@ function ownerSectionsHtml(owner) {
   if (!owner) return '';
   const o = OV_BY_OWNER[owner];
   const totals = o ? o.totals : {expiring_3d: 0, low_gb: 0, expired: 0};
-  // v6.2.19 (item 4): the per-reseller sold list sits directly
-  // below MY SERVERS' country groups, above the admin's own
-  // TODAY'S SALES box. (typeof guard: the frozen old harnesses
-  // extract this function without the reseller renderer.)
-  const rsold = (owner === 'admin' && IS_ADMIN &&
-    typeof resellerSoldHtml === 'function') ? resellerSoldHtml() : '';
-  return rsold + ownerSalesBoxHtml(owner) + SEC_WHICH.map(which => {
+  // v6.2.20 (item a): the v6.2.19 per-reseller rows section is GONE
+  // from the admin dashboard (it was never what the user asked
+  // for) — the per-reseller sold box now lives INSIDE each channel
+  // view (channelSoldBoxHtml, above the country groups).
+  return ownerSalesBoxHtml(owner) + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     // the payload lists are keyed 'expiring' / 'low_gb' / 'expired',
@@ -2331,7 +2715,9 @@ function ownerSectionsHtml(owner) {
 function totalSectionsHtml() {
   const totals = OV_TOTAL ? OV_TOTAL.totals : {expiring_3d: 0, low_gb: 0, expired: 0};
   // v6.2.4: the admin TOTAL TODAY'S SALES box sits above EXPIRING.
-  return totalSalesBoxHtml() + SEC_WHICH.map(which => {
+  // v6.2.20 (item c): the TOTAL TODAY'S SOLD KEYS box sits above
+  // it — every TOTAL bar shifts down one step to free the top spot.
+  return totalSoldBoxHtml() + totalSalesBoxHtml() + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     const list = OV_TOTAL ? (OV_TOTAL[m.listKey] || []) : [];
@@ -2868,6 +3254,7 @@ function selectedTier(containerId) {
               gb: parseFloat(b.dataset.gb)} : null;
 }
 async function loadServerPage() {
+  bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   loadMyPresets();
   // v4.2: health and keys load IN PARALLEL — the old code awaited
   // /api/health first, so the key list waited behind the slowest of 12
@@ -3801,6 +4188,7 @@ function initDashboardQuiet() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
   DASH_TIMER = setInterval(refreshDashboardQuiet, 60000);
   bindDashboardInputs();
+  bindDashPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
   refreshDashboardQuiet();
   setTimeout(() => prefetchTab('/settings'), 800);
@@ -3829,6 +4217,9 @@ function initDashboardSmart() {
       renderServers();
     }
     initDashboardQuiet();
+    // v6.2.20 (item f): a return from a SALE server lands on the
+    // Todays Sales card, not the dashboard top.
+    if (typeof maybeReturnToSales === 'function') maybeReturnToSales();
   } else {
     initDashboard();
   }
@@ -3888,6 +4279,9 @@ function swapMain(url, data, push) {
   // a {tab} entry, and the guard must sit ABOVE it, never below).
   BACK_GUARD = false;
   armBackGuard();
+  // v6.2.20 (item f): a return from a SALE server lands on the
+  // Todays Sales card, not the dashboard top.
+  if (url === '/dashboard' && typeof maybeReturnToSales === 'function') maybeReturnToSales();
   return true;
 }
 async function goTab(url, push) {
