@@ -115,6 +115,66 @@ let SERVERS = [], HEALTH = {};
 const BODY_ROLE = (document.body && document.body.dataset.role) || '';
 const BODY_USER = (document.body && document.body.dataset.user) || '';
 let IS_ADMIN = BODY_ROLE === 'admin';
+/* v6.2.18 (item 6): Android SYSTEM back button — the history guard.
+   LOGGED_IN is true on every page the session serves (the login
+   page has no role, so it never arms the guard and back there
+   behaves normally). armBackGuard() pushes one guard entry on top
+   of the stack; every popstate consumes it and onSystemBack()
+   re-pushes it, so rapid repeated presses can never drain the
+   stack past the dashboard to the login page. Only Logout (a full
+   navigation to /login) leaves the app. */
+const LOGGED_IN = !!BODY_ROLE;
+let BACK_GUARD = false;
+function armBackGuard() {
+  if (!LOGGED_IN || BACK_GUARD) return;
+  try {
+    history.pushState({khpGuard: 1}, '', location.href);
+    BACK_GUARD = true;
+  } catch (e) { /* history unavailable: back just works normally */ }
+}
+function settingsSectionOpen() {
+  if (typeof SET_SECTIONS === 'undefined') return false;
+  return SET_SECTIONS.some(function (n) {
+    const s = document.getElementById('set-sec-' + n);
+    return s && s.style.display !== 'none';
+  });
+}
+function onSystemBack() {
+  // One logical back step, then the guard goes back on top.
+  if (!LOGGED_IN) return; // login page: never hijack the back button
+  const view = document.getElementById('msg-view');
+  const down = document.getElementById('down-view');
+  if (typeof MSG_STATE !== 'undefined' && MSG_STATE && MSG_STATE.key) {
+    backToMsgList(); // thread -> Messages list
+    armBackGuard();
+    return;
+  }
+  if (view && !view.hidden) { closeMessages(); armBackGuard(); return; }
+  if (down && !down.hidden) { closeDownView(); armBackGuard(); return; }
+  const path = location.pathname;
+  if (path.indexOf('/server/') === 0) {
+    goTab('/dashboard'); // swapMain re-arms the guard on arrival
+    return;
+  }
+  if (path === '/settings') {
+    if (settingsSectionOpen()) {
+      showSettingsMenu();
+      armBackGuard();
+    } else {
+      goTab('/dashboard'); // swapMain re-arms the guard on arrival
+    }
+    return;
+  }
+  if (location.hash === '#search') {
+    closeFindBox('key');
+    history.replaceState(null, '', '/dashboard');
+    armBackGuard();
+    return;
+  }
+  // Dashboard root (or '/'): stay put — the guard re-arms below,
+  // so no number of presses ever walks back to the login page.
+  armBackGuard();
+}
 // v6.1.1: the key-overview scan (one pass) feeds the 4 stat cards +
 // the per-owner key sections. OV_BY_OWNER[owner] = {totals, expiring,
 // low_gb, expired} — one bucket per owner, lists capped at 100, totals
@@ -336,6 +396,7 @@ async function refreshDashboardQuiet() {
     applySalesToServers();
     renderServers();
     snapshotTab('/dashboard');
+    reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
   } catch (e) { /* quiet: a failed background tick just tries again next minute */ }
 }
 /* v6.1.1: one overview payload feeds the blue/yellow/red stat cards
@@ -370,6 +431,7 @@ function applyOverview(j) {
   setStat('stat-online', (j.stats.online || 0).toLocaleString('en-US'));
   renderServers(); // sections live inside the server list now
   renderSoldKeyBox(); // v6.2.9: the box above the server list
+  reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
 }
 function initDashboard() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
@@ -501,6 +563,108 @@ function goExpiredSection(ev) {
    (60s) or when the inbox is opened. */
 let MSG_TIMER = null;
 let MSG_STATE = {key: null, peer: null, title: '', writable: true};
+/* v6.2.18 (item 1): the green New badge — the server decides
+   (c.is_new from is_new_key); the client only renders it, under
+   Active/Offline in the right-hand status column. */
+function newBadgeHtml(c) {
+  return c && c.is_new ? '<span class="pill-new">New</span>' : '';
+}
+/* v6.2.18 (item 7): message clocks — 12-hour times like the
+   sample ("7:08 PM"), and day labels for the date separators. */
+function fmtMsgClock(ts) {
+  return new Date(ts * 1000).toLocaleTimeString('en-US',
+    {hour: 'numeric', minute: '2-digit'});
+}
+function fmtMsgTimeShort(ts) {
+  const d = new Date(ts * 1000);
+  if (d.toDateString() === new Date().toDateString()) return fmtMsgClock(ts);
+  return d.toLocaleDateString('en-GB', {day: 'numeric', month: 'short'});
+}
+function msgDayKey(ts) {
+  const d = new Date(ts * 1000);
+  return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+}
+function msgDayLabel(ts) {
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const day = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diff = Math.round((today - day) / 86400000);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  return d.toLocaleDateString('en-GB',
+    {day: 'numeric', month: 'short', year: 'numeric'});
+}
+function msgAvatarLetter(name) {
+  const s = (name || '').trim();
+  return s ? s.charAt(0).toUpperCase() : '?';
+}
+/* v6.2.18 (item 8): scroll-stability helpers. The thread list
+   lives in the PAGE flow (no inner scroll container), so "at the
+   bottom" means the window is near the document bottom. Every
+   guard is wrapped: the old node harness has no window scroll. */
+function isNearPageBottom() {
+  try {
+    return (window.innerHeight + window.scrollY) >=
+      (document.body.scrollHeight - 80);
+  } catch (e) { return true; }
+}
+function scrollPageTo(y) {
+  try { window.scrollTo(0, y); } catch (e) { /* no window (tests) */ }
+}
+let MSG_LIST_SIG = ''; // last rendered thread signature (item 8)
+let MSG_THREADS_SIG = ''; // last rendered thread-list signature
+let MSG_TYPING = false; // the peer is typing right now (item 7)
+let MSG_THREAD_TIMER = null; // 3s thread poll while a thread is open
+let MSG_TYPING_LAST_PING = 0; // client throttle: 1 ping / 3s
+function updateMsgTyping() {
+  const row = document.getElementById('msg-typing');
+  if (!row) return;
+  if (!MSG_TYPING || !MSG_STATE.key) { row.style.display = 'none'; return; }
+  const label = (typeof ownerShort === 'function')
+    ? ownerShort(MSG_STATE.peer) : (MSG_STATE.peer || '?');
+  const txt = document.getElementById('msg-typing-text');
+  if (txt) txt.textContent = label + ' is typing...';
+  row.style.display = '';
+}
+function startMsgThreadPoll() {
+  // v6.2.18 (item 7): while a thread is open, poll it every 3s —
+  // the 30s dashboard poll is far too slow for a typing indicator
+  // that expires after 5s. renderMsgList's signature skip makes
+  // the re-render a no-op when nothing changed (item 8).
+  stopMsgThreadPoll();
+  MSG_THREAD_TIMER = setInterval(async () => {
+    if (!MSG_STATE.key || MSG_STATE.key === 'admin|KHP') return;
+    try {
+      const j = await api('/api/messages/thread/' +
+        encodeURIComponent(MSG_STATE.key));
+      renderMsgList(j.messages || [], j.peer_last_read_at || 0);
+      MSG_TYPING = !!j.peer_typing;
+      updateMsgTyping();
+    } catch (e) { /* a failed tick just tries again in 3s */ }
+  }, 3000);
+}
+function stopMsgThreadPoll() {
+  if (MSG_THREAD_TIMER) {
+    clearInterval(MSG_THREAD_TIMER);
+    MSG_THREAD_TIMER = null;
+  }
+}
+function onMsgInput() {
+  // v6.2.18 (item 7): typing ping, throttled to 1 per 3s and only
+  // while there is text — fire-and-forget, never blocks typing.
+  const inp = document.getElementById('msg-input');
+  if (!inp || !inp.value.trim() || !MSG_STATE.key) return;
+  const now = Date.now();
+  if (now - MSG_TYPING_LAST_PING < 3000) return;
+  MSG_TYPING_LAST_PING = now;
+  try {
+    const p = api('/api/messages/typing', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: MSG_STATE.key})});
+    if (p && p.catch) p.catch(function () {});
+  } catch (e) { /* typing is best-effort */ }
+}
 function goMessages(ev) {
   if (ev) ev.preventDefault();
   if (document.getElementById('msg-view')) {
@@ -520,12 +684,38 @@ function openMessages() {
   // v6.2.16 (item 1): the stat cards live OUTSIDE #dash-view, so
   // they must be hidden here too — the Messages page shows ONLY
   // Messenger content.
+  // v6.2.18 (item 2): the ROOT CAUSE of the v6.2.16 failure —
+  // `.stats { display: grid }` in style.css BEATS the browser's
+  // `[hidden] { display: none }` rule, so `stats.hidden = true`
+  // did nothing visible on the real phone (the node harness fakes
+  // `hidden` as truth, so its test passed while the phone still
+  // showed the cards). Fixed in style.css with
+  // `.stats[hidden] { display: none }`; the body class below is a
+  // second layer (it survives snapshot restores, which rebuild
+  // <main> from innerHTML), and reassertMsgView() re-hides the
+  // cards on every quiet refresh while Messages is open.
   const stats = document.querySelector('.stats');
   if (stats) stats.hidden = true;
+  if (document.body && document.body.classList) {
+    document.body.classList.add('msg-open');
+  }
   view.hidden = false;
   backToMsgList();
   history.replaceState(null, '', '/dashboard#messages');
   window.scrollTo(0, 0);
+}
+function reassertMsgView() {
+  // v6.2.18 (item 2): while the Messages view is open, the stat
+  // cards (and the bottom pills, via body.msg-open) stay hidden —
+  // called at the end of every quiet refresh + overview apply, so
+  // no re-render can ever re-show them mid-conversation.
+  const view = document.getElementById('msg-view');
+  if (!view || view.hidden) return;
+  const stats = document.querySelector('.stats');
+  if (stats) stats.hidden = true;
+  if (document.body && document.body.classList) {
+    document.body.classList.add('msg-open');
+  }
 }
 function closeMessages() {
   const main = document.getElementById('dash-view');
@@ -535,7 +725,13 @@ function closeMessages() {
   if (main) main.hidden = false;
   const stats = document.querySelector('.stats');
   if (stats) stats.hidden = false;
+  if (document.body && document.body.classList) {
+    document.body.classList.remove('msg-open');
+  }
   hideEmojiPicker();
+  // v6.2.18 (item 7): the 3s thread poll stops (guarded for the
+  // frozen v6.2.17 harness, which lacks the poll helper).
+  if (typeof stopMsgThreadPoll === 'function') stopMsgThreadPoll();
   MSG_STATE = {key: null, peer: null, title: '', writable: true};
   history.replaceState(null, '', '/dashboard');
 }
@@ -596,15 +792,27 @@ async function renderMsgThreads() {
     MSG_THREADS = {};
     threads.forEach(t => { MSG_THREADS[t.key] = t; });
     if (!threads.length) {
+      MSG_THREADS_SIG = '';
       list.innerHTML = '<div class="msg-empty">' +
         (IS_ADMIN ? 'No messages yet.' : 'No messages yet — tap below to message KHP.') + '</div>' +
         (IS_ADMIN ? '' : '<button type="button" class="btn block" onclick="openNewKHPThread()">Message KHP</button>');
       return;
     }
+    // v6.2.18 (item 8): skip the rewrite when the list is
+    // unchanged — the 30s poll rebuilt it every tick (same jump
+    // as the thread view). v6.2.18 (item 7): each row shows the
+    // last message AND its time under the (green) name.
+    // (typeof guard for fmtMsgTimeShort: the frozen v6.2.17
+    // harness extracts this function without the new helper.)
+    const _short = typeof fmtMsgTimeShort === 'function' ? fmtMsgTimeShort : function () { return ''; };
+    const sig = threads.map(t => t.key + ':' + t.last_at + ':' +
+      (t.unread || 0)).join('|');
+    if (typeof MSG_THREADS_SIG !== 'undefined' && sig === MSG_THREADS_SIG) return;
+    MSG_THREADS_SIG = sig;
     list.innerHTML = '<div class="msg-sec-label">Chats</div>' + threads.map(t =>
       '<button type="button" class="msg-thread-row" onclick="openMsgThread(\'' + esc(t.key) + '\')">' +
       '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(t.title) + '</span><br>' +
-      '<span class="msg-thread-preview">' + esc(t.last_sender) + ': ' + esc(t.last_body) + '</span></span>' +
+      '<span class="msg-thread-preview">' + esc(t.last_sender) + ': ' + esc(t.last_body) + ' • ' + _short(t.last_at) + '</span></span>' +
       (t.unread ? '<span class="msg-unread">' + (t.unread > 99 ? '99+' : t.unread) + '</span>' : '') +
       '</button>').join('');
   } catch (e) {
@@ -615,10 +823,19 @@ function backToMsgList() {
   MSG_STATE = {key: null, peer: null, title: '', writable: true};
   hideEmojiPicker();
   clearMsgFile();
+  // v6.2.18 (item 7/8): typeof guards — the frozen v6.2.17 harness
+  // extracts this function without the new poll/typing helpers.
+  if (typeof stopMsgThreadPoll === 'function') stopMsgThreadPoll();
+  MSG_TYPING = false;
+  MSG_LIST_SIG = ''; // v6.2.18 (item 8): next open re-renders fresh
+  if (typeof updateMsgTyping === 'function') updateMsgTyping();
   // v6.2.17 (item 3): the thread header status belongs to the
   // open thread only — hide it back on the list.
   const st = document.getElementById('msg-thread-status');
   if (st) { st.hidden = true; st.innerHTML = ''; }
+  // v6.2.18 (item 7): the header avatar belongs to the thread too.
+  const av = document.getElementById('msg-thread-avatar');
+  if (av) av.style.display = 'none';
   const list = document.getElementById('msg-thread-list');
   const peerList = document.getElementById('msg-peer-list');
   const thread = document.getElementById('msg-thread');
@@ -652,8 +869,18 @@ async function openMsgThread(key) {
   thread.hidden = false;
   if (titleEl) titleEl.textContent = 'Messages';
   if (threadTitle) threadTitle.textContent = title;
+  // v6.2.18 (item 7): green avatar circle with the peer's initial.
+  // (typeof guard: the frozen v6.2.17 harness extracts this
+  // function without msgAvatarLetter.)
+  const _avLetter = typeof msgAvatarLetter === 'function' ? msgAvatarLetter : function (n) { const s = (n || '').trim(); return s ? s.charAt(0).toUpperCase() : '?'; };
+  const av = document.getElementById('msg-thread-avatar');
+  if (av) { av.style.display = ''; av.textContent = _avLetter(title); }
   if (inputRow) inputRow.style.display = writable ? '' : 'none';
   if (msgList) msgList.innerHTML = '<div class="spin">Loading…</div>';
+  MSG_LIST_SIG = ''; // v6.2.18 (item 8): fresh open re-renders
+  // v6.2.18 (item 7): 3s poll for typing + new msgs (guarded for
+  // the frozen v6.2.17 harness, which lacks the poll helper).
+  if (typeof startMsgThreadPoll === 'function') startMsgThreadPoll();
   try {
     const j = await api('/api/messages/thread/' + encodeURIComponent(key));
     // v6.2.17 (item 2): the fetch above does NOT mark the thread
@@ -676,7 +903,12 @@ async function openMsgThread(key) {
           esc(j.peer_presence.label) + '</span>';
       } else { st.hidden = true; st.innerHTML = ''; }
     }
-    renderMsgList(j.messages || [], j.peer_last_read_at || 0);
+    renderMsgList(j.messages || [], j.peer_last_read_at || 0, true);
+    // v6.2.18 (item 7): the peer's typing state rides the thread
+    // fetch — show the indicator under the messages. (typeof
+    // guard: the frozen v6.2.17 harness lacks updateMsgTyping.)
+    MSG_TYPING = !!j.peer_typing;
+    if (typeof updateMsgTyping === 'function') updateMsgTyping();
     if (j.writable === false && inputRow) inputRow.style.display = 'none';
     refreshMsgBadge();
   } catch (e) {
@@ -707,8 +939,18 @@ function openNewThread(peer, title) {
   if (peerList) peerList.hidden = true;
   thread.hidden = false;
   if (threadTitle) threadTitle.textContent = title;
+  // v6.2.18 (item 7): green avatar circle with the peer's initial
+  // (typeof guard: the frozen v6.2.17 harness extracts this
+  // function without msgAvatarLetter).
+  const _avLetter2 = typeof msgAvatarLetter === 'function' ? msgAvatarLetter : function (n) { const s = (n || '').trim(); return s ? s.charAt(0).toUpperCase() : '?'; };
+  const av = document.getElementById('msg-thread-avatar');
+  if (av) { av.style.display = ''; av.textContent = _avLetter2(title); }
   if (inputRow) inputRow.style.display = '';
   if (msgList) msgList.innerHTML = '';
+  MSG_LIST_SIG = ''; // v6.2.18 (item 8): fresh open re-renders
+  // v6.2.18 (item 7): 3s poll for typing + new msgs (guarded for
+  // the frozen v6.2.17 harness, which lacks the poll helper).
+  if (typeof startMsgThreadPoll === 'function') startMsgThreadPoll();
   // v6.2.17 (item 3): peer presence under the title, from the
   // cached peer row (a fresh thread has no fetch to carry it).
   // A fresh thread has no messages, so no read is stamped here —
@@ -745,10 +987,42 @@ function linkifyText(s) {
     return '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>' + tail;
   });
 }
-function renderMsgList(messages, peerLastReadAt) {
+function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
   const msgList = document.getElementById('msg-list');
   if (!msgList) return;
-  if (!messages.length) { msgList.innerHTML = '<div class="msg-empty">No messages yet.</div>'; return; }
+  // v6.2.18 (item 7/8): the new helpers below are separate
+  // functions in the real file — but the FROZEN v6.2.17 harness
+  // extracts functions selectively, so resolve them defensively
+  // (typeof never throws for a missing function). In the real app
+  // they are always present; the fallbacks only keep the old
+  // harness green.
+  const _nearBottom = typeof isNearPageBottom === 'function' ? isNearPageBottom : function () { return true; };
+  const _scrollTo = typeof scrollPageTo === 'function' ? scrollPageTo : function (y) { try { window.scrollTo(0, y); } catch (e) {} };
+  const _typing = typeof updateMsgTyping === 'function' ? updateMsgTyping : function () {};
+  const _clock = typeof fmtMsgClock === 'function' ? fmtMsgClock : function (ts) { return new Date(ts * 1000).toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit'}); };
+  const _dayKey = typeof msgDayKey === 'function' ? msgDayKey : function (ts) { const d = new Date(ts * 1000); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
+  const _dayLabel = typeof msgDayLabel === 'function' ? msgDayLabel : function () { return 'Today'; };
+  const _avatar = typeof msgAvatarLetter === 'function' ? msgAvatarLetter : function (n) { const s = (n || '').trim(); return s ? s.charAt(0).toUpperCase() : '?'; };
+  // v6.2.18 (item 8): SKIP the rewrite when nothing changed — the
+  // 30s poll and the 3s thread poll used to rebuild the whole list
+  // innerHTML on every tick, and renderMsgList ended with an
+  // unconditional `scrollTop = scrollHeight` yank. Together they
+  // are the page-jumping bug: the list rebuilt + jumped to the
+  // bottom while the user was typing or reading above. The
+  // signature is (count, last id, last time, Seen clock) — any new
+  // message, or a Seen change, still re-renders.
+  const last = messages.length ? messages[messages.length - 1] : null;
+  const sig = messages.length + ':' +
+    (last ? last.id + ':' + last.created_at : '0') + ':' +
+    (peerLastReadAt || 0);
+  if (typeof MSG_LIST_SIG !== 'undefined' && sig === MSG_LIST_SIG) { _typing(); return; }
+  // Capture the scroll position BEFORE the rebuild: a user at (or
+  // near) the bottom follows new messages down; a user reading
+  // above keeps their exact position — never yanked.
+  const atBottom = _nearBottom();
+  let prevY = 0;
+  try { prevY = window.scrollY || 0; } catch (e) { prevY = 0; }
+  MSG_LIST_SIG = sig;
   // v6.2.17 (item 2): Seen under MY latest message only, and only
   // when the peer opened the thread at or after that message was
   // created (peerLastReadAt from the thread fetch) AND it is still
@@ -758,11 +1032,24 @@ function renderMsgList(messages, peerLastReadAt) {
   // the peer never opened (peerLastReadAt 0) shows none at all.
   let seenIdx = -1;
   if (peerLastReadAt && messages.length) {
-    const last = messages[messages.length - 1];
-    if (last.sender === BODY_USER && last.created_at <= peerLastReadAt)
+    const lastM = messages[messages.length - 1];
+    if (lastM.sender === BODY_USER && lastM.created_at <= peerLastReadAt)
       seenIdx = messages.length - 1;
   }
-  msgList.innerHTML = messages.map((m, i) => {
+  // v6.2.18 (item 7): cooler thread — avatar circles on their
+  // messages, bubbles (mine blue right, theirs grey left), the
+  // time INSIDE the bubble, a "Today" date separator when the day
+  // changes, photo messages as images. The sender name line is
+  // gone (the avatar identifies the sender, like the sample).
+  let html = '';
+  let lastDay = '';
+  messages.forEach((m, i) => {
+    const day = _dayKey(m.created_at);
+    if (day !== lastDay) {
+      html += '<div class="msg-date-sep"><span>' +
+        esc(_dayLabel(m.created_at)) + '</span></div>';
+      lastDay = day;
+    }
     const mine = m.sender === BODY_USER;
     let media = '';
     if (m.attach_kind === 'photo' && m.attach_url) {
@@ -771,11 +1058,33 @@ function renderMsgList(messages, peerLastReadAt) {
       media = '<video class="msg-video" src="' + esc(m.attach_url) + '" controls preload="metadata"></video>';
     }
     const text = m.body ? '<div>' + linkifyText(m.body) + '</div>' : '';
-    return '<div class="msg-bubble ' + (mine ? 'mine' : 'theirs') + '">' + media + text + '</div>' +
-      '<div class="msg-time">' + (mine ? 'You' : esc(m.sender_name)) + ' • ' + fmtMsgTime(m.created_at) + '</div>' +
-      (i === seenIdx ? '<div class="msg-seen">Seen</div>' : '');
-  }).join('');
-  msgList.scrollTop = msgList.scrollHeight;
+    html += '<div class="msg-row ' + (mine ? 'mine' : 'theirs') + '">' +
+      (mine ? '' : '<span class="msg-avatar">' +
+        esc(_avatar(m.sender_name)) + '</span>') +
+      '<div class="msg-bubble-wrap">' +
+      '<div class="msg-bubble ' + (mine ? 'mine' : 'theirs') + '">' +
+      media + text +
+      '<span class="msg-bubble-time">' + _clock(m.created_at) +
+      '</span></div>' +
+      (i === seenIdx ? '<div class="msg-seen">Seen</div>' : '') +
+      '</div></div>';
+  });
+  if (!messages.length) {
+    html = '<div class="msg-empty">No messages yet.</div>';
+  }
+  msgList.innerHTML = html;
+  _typing();
+  // v6.2.18 (item 8): scroll ONLY when the user was already at
+  // the bottom (or the caller asked for it, e.g. opening a
+  // thread); otherwise restore the exact pre-render position.
+  // The old unconditional scrollTop jump is gone.
+  if (scrollToBottom || atBottom) {
+    let h = 0;
+    try { h = document.body.scrollHeight || 0; } catch (e) { h = 0; }
+    _scrollTo(h);
+  } else {
+    _scrollTo(prevY);
+  }
 }
 /* v6.2.16 (items 6-7): photo/video attach + emoji picker. The
    picked file rides with the caption in one multipart POST to
@@ -866,7 +1175,18 @@ async function sendMsg() {
     if (j.key) MSG_STATE.key = j.key;
     const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
     renderMsgList(j2.messages || [], j2.peer_last_read_at || 0);
+    // v6.2.18 (item 7): typing state from the thread fetch.
+    // (typeof guard: the frozen v6.2.16/17 harnesses extract sendMsg
+    // without updateMsgTyping — an unguarded call would throw here,
+    // land in the catch below, and restore the input as "failed".)
+    if (typeof updateMsgTyping === 'function') {
+      MSG_TYPING = !!j2.peer_typing;
+      updateMsgTyping();
+    }
     refreshMsgBadge();
+    // v6.2.18 (item 8): stay in the input — the user is mid-chat,
+    // and the render above only scrolls when already at the bottom.
+    if (inp) inp.focus();
   } catch (e) { toast('Send failed: ' + e.message); if (inp) inp.value = body; }
 }
 function startMsgTimer() {
@@ -1774,7 +2094,8 @@ function expiringRowHtml(c) {
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • expires ' + esc(c.expiry_h) +
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
-    '<span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
+    '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
+    newBadgeHtml(c) + '</div></div>' +
     '<div class="actions">' + keyRowActions(c) + '</div></div>';
 }
 function lowGbRowHtml(c) {
@@ -1783,7 +2104,8 @@ function lowGbRowHtml(c) {
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.remaining_h) + ' left of ' + esc(c.limit_h) +
     ' • exp ' + esc(c.expiry_h) + '</div></div>' +
-    '<span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
+    '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
+    newBadgeHtml(c) + '</div></div>' +
     '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
     '<div class="actions">' + keyRowActions(c) + '</div></div>';
 }
@@ -2005,7 +2327,7 @@ async function renewExpiringSelected(owner, btn) {
           // from the expiring lists and decrements the totals.
           applyKeyPatch(parseInt(serverId, 10), r.old_name,
             {name: r.name, expiry: r.expiry, expiry_h: r.expiry_h,
-             limit: (r.gb || 0) * 1073741824}, true);
+             limit: (r.gb || 0) * 1073741824, is_new: true}, true);
           renewed++;
         });
         (j.failed || []).forEach(f => failed.push(f.name));
@@ -2046,7 +2368,7 @@ function renderSearchResults() {
       // inside the row height the name + 2-line meta already sets, so
       // the card does NOT grow.
       '<div class="badges compact"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-      onlinePillHtml(c) +
+      onlinePillHtml(c) + newBadgeHtml(c) +
       // v6.2.8: the protocol pill is a solid box too — Outline blue,
       // VLESS purple (pill-proto-outline / pill-proto-vless).
       '<button class="pill-proto ' + (proto === 'vless' ? 'pill-proto-vless' : 'pill-proto-outline') + '" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>';
@@ -2160,6 +2482,8 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
         if (patch.enable != null) c.enable = patch.enable;
         if (patch.status) c.status = patch.status;
         if (patch.created_at != null) c.created_at = patch.created_at;
+        // v6.2.18 (item 1): a renewal lights the New badge at once.
+        if (patch.is_new != null) c.is_new = patch.is_new;
       }
     }
     renderClients();
@@ -2180,6 +2504,8 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
         if (patch.used != null) { c.used = patch.used; c.used_h = fmtGB(patch.used); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
         if (patch.enable != null) c.enable = patch.enable;
         if (patch.status) c.status = patch.status;
+        // v6.2.18 (item 1): a renewal lights the New badge at once.
+        if (patch.is_new != null) c.is_new = patch.is_new;
       }
       return arr;
     };
@@ -2457,7 +2783,7 @@ async function submitBulkCreate() {
       const c = {name: k.name, server_id: SERVER_ID, status: 'active', enable: true,
         used: 0, used_h: '0 GB', limit: j.limit, limit_h: fmtGB(j.limit),
         expiry: 0, expiry_h: j.expiry_h, pct: 0, created_at: now,
-        protocol: k.protocol};
+        is_new: true, protocol: k.protocol};
       if (typeof ALL_CLIENTS !== 'undefined') ALL_CLIENTS.unshift(c);
     });
     if (typeof ALL_CLIENTS !== 'undefined') {
@@ -2596,7 +2922,7 @@ function renderClients() {
       '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
       '</div></div>' +
       '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-      onlinePillHtml(c) + '</div></div>' +
+      onlinePillHtml(c) + newBadgeHtml(c) + '</div></div>' +
       '<div class="muted small" style="margin-top:4px">' + esc(c.used_h) + ' / ' + esc(c.limit_h) + ' • exp ' + esc(c.expiry_h) + '</div>' +
       '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
       '<div class="actions">' + copyBtns +
@@ -2889,7 +3215,7 @@ async function submitRenew(serverId, name, months, btn, proto) {
     }
     toast('Renewed → ' + j.name);
     applyKeyPatch(serverId, name, {name: j.name, expiry: j.expiry,
-      expiry_h: j.expiry_h, limit: j.gb * 1073741824});
+      expiry_h: j.expiry_h, limit: j.gb * 1073741824, is_new: true});
     scheduleQuietSync(serverId);
   } catch (e) { toast('Renew failed: ' + e.message); }
   btn.disabled = false;
@@ -3000,8 +3326,14 @@ async function submitEdit(serverId, name, btn, proto) {
       toast('Updated • ' + j.gb + ' GB • exp ' + j.expiry_h);
       closeActionModal();
     }
+    // v6.2.18 (item 1): an Edit that EXTENDS the expiry is a
+    // renewal — the server stamps renewed_at, and the badge lights
+    // here at once. Compare the name-encoded dates (ISO sorts).
+    const _ext = nameDateISO(j.name) && nameDateISO(name) &&
+      nameDateISO(j.name) > nameDateISO(name);
     applyKeyPatch(serverId, name, {name: j.name, expiry: j.expiry,
-      expiry_h: j.expiry_h, limit: j.gb * 1073741824});
+      expiry_h: j.expiry_h, limit: j.gb * 1073741824,
+      is_new: _ext ? true : undefined});
     scheduleQuietSync(serverId);
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false; btn.textContent = 'Save changes';
@@ -3087,7 +3419,7 @@ async function submitAddKey() {
         used: 0, used_h: '0 GB', limit: j.limit, limit_h: fmtGB(j.limit),
         expiry: j.expiry_ts, expiry_h: j.expiry_h, pct: 0,
         created_at: j.created_at || Math.floor(Date.now() / 1000),
-        protocol: proto,
+        is_new: true, protocol: proto,
       });
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
       resetListToNewest();
@@ -3122,6 +3454,12 @@ function prefetchTab(url) {
 function snapshotTab(url) {
   const main = document.querySelector('main');
   if (!main) return;
+  // v6.2.18 (item 2): never snapshot while the Messages view is
+  // open — the snapshot would freeze the inbox as the dashboard's
+  // restored state (stats hidden, msg-view visible), and a later
+  // tab restore would resurrect it without the #messages hash.
+  const mv = document.getElementById('msg-view');
+  if (mv && !mv.hidden) return;
   // v5: never overwrite a good dashboard snapshot with one whose stats
   // are still "–" (a slow/failed health fetch on first load) — that is
   // how the stat boxes once showed blank after a restore.
@@ -3226,6 +3564,12 @@ function setActiveTab(tab) {
 function swapMain(url, data, push) {
   const main = document.querySelector('main');
   if (!main) return false;
+  // v6.2.18 (item 5): a tab swap leaves the Messages view — the
+  // pills come back with the new page (openMessages re-hides them
+  // if the new view IS Messages, via the #messages hash).
+  if (document.body && document.body.classList) {
+    document.body.classList.remove('msg-open');
+  }
   // v4: the renderers skip DOM writes when the HTML is unchanged — but a
   // tab swap replaces the DOM with the template's spinner HTML, so the
   // "unchanged" cache is stale here and must be reset.
@@ -3258,6 +3602,11 @@ function swapMain(url, data, push) {
   } else if (data.populated) initDashboardQuiet();
   else initDashboard();
   window.scrollTo(0, 0);
+  // v6.2.18 (item 6): every in-app navigation re-arms the back
+  // guard on top of the new entry (forced: the swap itself pushed
+  // a {tab} entry, and the guard must sit ABOVE it, never below).
+  BACK_GUARD = false;
+  armBackGuard();
   return true;
 }
 async function goTab(url, push) {
@@ -3307,12 +3656,19 @@ function navTab(link, ev) {
   goTab(path);
   return false;
 }
+/* v6.2.18 (item 6): the Android SYSTEM back button never leaves
+   the app while the session is alive. Each press pops the guard
+   entry; the handler takes ONE in-app back step and re-pushes the
+   guard, so the history stack can never drain past the dashboard
+   to the login page — however fast or often back is pressed.
+   (The old handler just re-ran goTab for dashboard/settings and
+   let any other pop — e.g. server page -> dashboard -> login —
+   walk straight through the history.) */
 window.addEventListener('popstate', () => {
-  const path = location.pathname;
-  if (path === '/settings' || path === '/dashboard' || path === '/') {
-    goTab(path === '/' ? '/dashboard' : path, false);
-  }
+  BACK_GUARD = false; // the guard entry was just consumed
+  onSystemBack();
 });
+armBackGuard(); // first guard entry, on top of the loaded page
 
 /* v6.2.10 (item 6): Settings opens on BUTTONS first — six menu
    buttons, one section at a time; the Back arrow on every section
