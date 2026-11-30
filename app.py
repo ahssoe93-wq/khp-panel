@@ -56,7 +56,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.19"
+APP_VERSION = "6.2.20"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -3132,6 +3132,11 @@ def api_key_overview():
     # `sold` box, so it is left out here). A reseller gets null —
     # their own box is already their `sold`, and no other owner's
     # numbers ever leave the server for them.
+    # v6.2.20 (items a/c): each bucket also carries its 30-day
+    # history (same shape as the caller's sold_history: days +
+    # total30, frozen ledger rows winning for their dates) — the
+    # channel TODAY'S SOLD KEYS boxes and the TOTAL box navigate
+    # days exactly like the main box, so their ‹ › arrows are real.
     sold_by_owner = None
     if current_user()["role"] == "admin":
         sold_by_owner = {}
@@ -3145,6 +3150,23 @@ def api_key_overview():
             d = {"owner": owner,
                  "display": owner_display.get(owner, owner)}
             d.update(sold_payload(today_rows, today))
+            owner_by_date = {}
+            for b in rows:
+                owner_by_date.setdefault(
+                    datetime.fromtimestamp(b["created_at"], MM).date(),
+                    []).append(b)
+            owner_frozen = ledger_rows_for(
+                owner, today - timedelta(days=29), today)
+            for fd, frows in owner_frozen.items():
+                owner_by_date[fd] = frows
+            owner_days = []
+            owner_total30 = 0
+            for od in sorted(owner_by_date, reverse=True):
+                od_payload = sold_payload(owner_by_date[od], od)
+                owner_days.append(od_payload)
+                owner_total30 += od_payload["total"]
+            d["history"] = {"days": owner_days,
+                            "total30": owner_total30}
             sold_by_owner[owner] = d
     payload = {"ok": True,
                "stats": {"total": total, "active": active,
@@ -4101,13 +4123,21 @@ CHAT_GROUP = {"sbh04", "www93", "mk10"}
 MSG_UPLOAD_DIR = os.path.join(BASE_DIR, "uploads", "messages")
 MSG_PHOTO_MAX = 10 * 1024 * 1024
 MSG_VIDEO_MAX = 50 * 1024 * 1024
+# v6.2.20 (item g): voice/audio notes + generic files from the
+# composer's + menu. Audio is sniffed like photo/video; anything
+# else rides as "file" (size-capped, stored under a random name +
+# a sanitised original extension — the extension is never trusted
+# for the kind, only for the served MIME).
+MSG_AUDIO_MAX = 20 * 1024 * 1024
+MSG_FILE_MAX = 20 * 1024 * 1024
 MSG_BACKUP_MAX = 100 * 1024 * 1024
 
 
 def _sniff_media(head):
-    """(kind, ext) for image/video magic bytes, else None. JPEG, PNG,
-    GIF, WebP, WebM, MP4, MOV. A renamed .exe/.zip/text file fails —
-    the extension is never trusted."""
+    """(kind, ext) for image/video/audio magic bytes, else None.
+    JPEG, PNG, GIF, WebP, WebM, MP4, MOV, MP3, OGG, WAV, M4A,
+    AAC. A renamed .exe/.zip/text file fails — the extension is
+    never trusted."""
     if head[:3] == b"\xff\xd8\xff":
         return ("photo", "jpg")
     if head[:8] == b"\x89PNG\r\n\x1a\n":
@@ -4124,7 +4154,34 @@ def _sniff_media(head):
             return ("video", "mp4")
         if head[8:12] == b"qt  ":
             return ("video", "mov")
+        if head[8:12] in (b"M4A ", b"M4B "):
+            return ("audio", "m4a")
+    # v6.2.20 (item g): audio — MP3 (ID3 tag or frame sync), OGG
+    # (Opus/Vorbis share the OggS header), WAV, AAC (ADTS sync).
+    # ADTS is checked before the generic MP3 frame sync: 0xF1/0xF9
+    # would also pass the sync mask.
+    if head[:3] == b"ID3":
+        return ("audio", "mp3")
+    if len(head) >= 2 and head[0] == 0xFF and head[1] in (0xF1, 0xF9):
+        return ("audio", "aac")
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        return ("audio", "mp3")
+    if head[:4] == b"OggS":
+        return ("audio", "ogg")
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return ("audio", "wav")
     return None
+
+
+def _sniff_file_ext(filename):
+    """Sanitised original extension for a generic "file" upload:
+    lowercase alphanumerics only, max 10 chars — anything else
+    falls back to "bin". Used ONLY for the served MIME, never as
+    a path or a kind."""
+    ext = (os.path.splitext(filename or "")[1].lstrip(".").lower()
+           or "bin")
+    ext = "".join(c for c in ext if c.isalnum())[:10] or "bin"
+    return ext
 
 
 _MSG_MIME = {("photo", "jpg"): "image/jpeg",
@@ -4133,18 +4190,28 @@ _MSG_MIME = {("photo", "jpg"): "image/jpeg",
              ("photo", "webp"): "image/webp",
              ("video", "mp4"): "video/mp4",
              ("video", "webm"): "video/webm",
-             ("video", "mov"): "video/quicktime"}
+             ("video", "mov"): "video/quicktime",
+             ("audio", "mp3"): "audio/mpeg",
+             ("audio", "ogg"): "audio/ogg",
+             ("audio", "wav"): "audio/wav",
+             ("audio", "m4a"): "audio/mp4",
+             ("audio", "aac"): "audio/aac"}
 
 
-def _msg_preview(body, attach_kind):
+def _msg_preview(body, attach_kind, attach_name=None):
     """Thread-list preview: the caption when there is one, else the
-    attachment type (a photo-only message previews as 'Photo')."""
+    attachment type (a photo-only message previews as 'Photo').
+    A file-only message previews with its filename."""
     if (body or "").strip():
         return body.strip()
     if attach_kind == "photo":
         return "Photo"
     if attach_kind == "video":
         return "Video"
+    if attach_kind == "audio":
+        return "Audio"
+    if attach_kind == "file":
+        return attach_name or "File"
     return ""
 
 
@@ -4155,9 +4222,12 @@ def _msg_row_json(r):
          "sender_name": _display_of(r["sender"]),
          "body": r["body"] or "", "created_at": r["created_at"]}
     kind = r["attach_kind"] if "attach_kind" in r.keys() else None
-    if kind in ("photo", "video"):
+    if kind in ("photo", "video", "audio", "file"):
         d["attach_kind"] = kind
         d["attach_url"] = "/api/messages/file/%d" % r["id"]
+        # v6.2.20 (item g): the file chip needs the original name.
+        if "attach_name" in r.keys() and r["attach_name"]:
+            d["attach_name"] = r["attach_name"]
     return d
 
 
@@ -4469,7 +4539,8 @@ def api_messages_threads():
         if me["role"] != "admin" and me["username"] not in parts:
             continue
         last = db.execute(
-            "SELECT id, sender, body, created_at, attach_kind "
+            "SELECT id, sender, body, created_at, attach_kind, "
+            "attach_name "
             "FROM panel_messages "
             "WHERE thread_key=? ORDER BY id DESC LIMIT 1",
             (k,)).fetchone()
@@ -4486,7 +4557,10 @@ def api_messages_threads():
             writable = False
         out.append({"key": k, "title": title,
                     "last_body": _msg_preview(last["body"],
-                                             last["attach_kind"]),
+                                             last["attach_kind"],
+                                             last["attach_name"]
+                                             if "attach_name" in last.keys()
+                                             else None),
                     "last_at": last["created_at"],
                     "last_sender": _display_of(last["sender"]),
                     "unread": _thread_unread(db, k, me["username"]),
@@ -4516,7 +4590,8 @@ def api_messages_thread(key):
         return jsonify({"ok": False, "error": "not your thread"}), 403
     db = get_db()
     rows = db.execute(
-        "SELECT id, sender, body, created_at, attach_kind, attach_path "
+        "SELECT id, sender, body, created_at, attach_kind, attach_path, "
+        "attach_name "
         "FROM panel_messages "
         "WHERE thread_key=? ORDER BY id ASC LIMIT 500",
         (key,)).fetchall()
@@ -4633,11 +4708,14 @@ def api_messages_typing():
 @login_required
 def api_messages_upload():
     """v6.2.16 (item 6): send a photo/video with an optional caption.
-    Multipart form: peer, caption (optional), file (required). Same
-    can_message() pairs as text; the file is sniffed by magic bytes
-    (never the extension), size-capped per kind, and stored under a
-    random name — the caller's filename is kept only as a display
-    label, never used as a path."""
+    v6.2.20 (item g): audio notes + generic files too (the composer's
+    + menu). Multipart form: peer, caption (optional), file
+    (required). Same can_message() pairs as text; the file is sniffed
+    by magic bytes (never the extension), size-capped per kind, and
+    stored under a random name — the caller's filename is kept only
+    as a display label, never used as a path. A file no sniff
+    recognises rides as kind "file" with its sanitised original
+    extension (for the served MIME only)."""
     me = current_user()
     peer = (request.form.get("peer") or "").strip()
     caption = (request.form.get("caption") or "").strip()
@@ -4655,10 +4733,15 @@ def api_messages_upload():
     head = f.read(16)
     sniffed = _sniff_media(head)
     if sniffed is None:
-        return jsonify({"ok": False,
-                        "error": "not a photo or video"}), 400
-    kind, ext = sniffed
-    cap = MSG_PHOTO_MAX if kind == "photo" else MSG_VIDEO_MAX
+        # v6.2.20 (item g): generic file — no magic bytes match, so
+        # the kind is "file" and only the sanitised extension rides
+        # along (MIME only; the stored name stays random).
+        kind, ext = "file", _sniff_file_ext(f.filename)
+        cap = MSG_FILE_MAX
+    else:
+        kind, ext = sniffed
+        cap = (MSG_PHOTO_MAX if kind == "photo" else
+               MSG_VIDEO_MAX if kind == "video" else MSG_AUDIO_MAX)
     os.makedirs(MSG_UPLOAD_DIR, exist_ok=True)
     name = secrets.token_hex(16) + "." + ext
     path = os.path.join(MSG_UPLOAD_DIR, name)
@@ -4726,8 +4809,15 @@ def api_messages_file(mid):
     if not os.path.isfile(path):
         return jsonify({"ok": False, "error": "file gone"}), 404
     ext = os.path.splitext(r["attach_path"])[1].lstrip(".").lower()
-    mtype = _MSG_MIME.get((r["attach_kind"], ext),
-                          "application/octet-stream")
+    mtype = _MSG_MIME.get((r["attach_kind"], ext))
+    if mtype is None and r["attach_kind"] == "file":
+        # v6.2.20 (item g): generic file — the stored extension is
+        # sanitised at upload, so guessing the MIME from it is safe.
+        import mimetypes
+        mtype = mimetypes.guess_type(path)[0] or \
+            "application/octet-stream"
+    if mtype is None:
+        mtype = "application/octet-stream"
     resp = send_file(path, mimetype=mtype, as_attachment=False,
                      download_name=r["attach_name"] or "file")
     resp.headers["X-Content-Type-Options"] = "nosniff"
