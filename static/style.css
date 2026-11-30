@@ -377,13 +377,20 @@ h2.sec:first-child { margin-top: 0; }
   font-family: ui-monospace, monospace;
 }
 
-/* bottom nav */
+/* bottom nav — v6.2.16 (item 4): the pills are NO LONGER fixed to
+   the viewport bottom. nav.bottom is in normal flow, directly after
+   <main>, so the pills sit under the page content (dashboard: right
+   below TOTAL EXPIRED KEYS) and scroll with the page — the user
+   asked for them to live with the page, not as a separate floating
+   bar. The version footer stays fixed; main keeps only the footer's
+   clearance (52px), not the old 138px (nav + footer). The nav is
+   still in base.html, so EVERY page keeps its pills, in flow. */
 nav.bottom {
-  position: fixed; left: 0; right: 0; bottom: 0;
-  background: var(--bg2);
-  border-top: 1px solid var(--border);
+  background: transparent;
+  border-top: 0;
   display: flex;
-  z-index: 10;
+  z-index: 1;
+  padding-top: 14px;
 }
 nav.bottom a {
   flex: 1; text-align: center; padding: 14px 0 18px;
@@ -833,8 +840,8 @@ body[data-role="reseller"] #toast { bottom: 24px; }
 }
 .down-strip b { font-size: 28px; color: var(--red); }
 .down-strip .os-chev { margin-left: auto; color: var(--red); font-size: 20px; font-weight: 800; line-height: 1; }
-html[data-theme="light"] .down-strip { border-color: #b91c1c; box-shadow: 0 0 14px rgba(185, 28, 28, 0.15); }
-html[data-theme="light"] .down-strip b, html[data-theme="light"] .down-strip .os-chev { color: #b91c1c; }
+html[data-theme="light"] .down-strip { border-color: #EC4899; box-shadow: 0 0 14px rgba(236, 72, 153, 0.15); }
+html[data-theme="light"] .down-strip b, html[data-theme="light"] .down-strip .os-chev { color: #500724; }
 /* Down-only view header: big back arrow, title, red count badge. */
 .down-view-head { display: flex; align-items: center; gap: 10px; margin: 6px 0 8px; }
 .down-back { font: inherit; font-size: 30px; font-weight: 800; line-height: 1; color: var(--emerald-ink); background: none; border: none; cursor: pointer; padding: 0 6px 0 0; }
@@ -960,8 +967,7 @@ footer.ver-foot {
   color: var(--muted); font-size: 13px;
 }
 footer.ver-foot b { color: var(--gold); font-weight: 700; }
-nav.bottom { bottom: calc(28px + env(safe-area-inset-bottom, 0px)); }
-main { padding-bottom: calc(138px + env(safe-area-inset-bottom, 0px)); }
+main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 body[data-role="reseller"] main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 #toast { bottom: calc(118px + env(safe-area-inset-bottom, 0px)); }
 body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
@@ -1183,17 +1189,19 @@ nav.bottom a.nav-circle { flex: none; width: 64px; height: 64px;
 .stat-tappable { cursor: pointer; }
 .stat-tappable:focus-visible { outline: 3px solid #fff; outline-offset: -3px; }
 .stat-dead { cursor: default; }
-/* online strip solid green, down strip solid red, white text. */
+/* online strip solid green, down strip takes SOLD KEY's PINK
+   #EC4899 (colour A rotation, user pick 2026-11-30), dark text
+   #500724, white dot — sample khp-panel-v6216-colors-A.png. */
 .online-strip { background: #16A34A; border-color: #16A34A; box-shadow: none; }
 .online-strip b { color: #fff; }
 .online-strip .os-label { color: rgba(255, 255, 255, 0.85); }
 .online-strip .dot.on { background: #fff; }
-.down-strip { background: #DC2626; border-color: #DC2626; box-shadow: none; }
-.down-strip b, .down-strip .os-chev { color: #fff; }
-.down-strip .os-label { color: rgba(255, 255, 255, 0.85); }
+.down-strip { background: #EC4899; border-color: #EC4899; box-shadow: none; }
+.down-strip b, .down-strip .os-chev { color: #500724; }
+.down-strip .os-label { color: rgba(80, 7, 36, 0.85); }
 .down-strip .dot.off { background: #fff; }
-html[data-theme="light"] .down-strip { border-color: #DC2626; box-shadow: none; }
-html[data-theme="light"] .down-strip b, html[data-theme="light"] .down-strip .os-chev { color: #fff; }
+html[data-theme="light"] .down-strip { border-color: #EC4899; box-shadow: none; }
+html[data-theme="light"] .down-strip b, html[data-theme="light"] .down-strip .os-chev { color: #500724; }
 /* (7) FIND A KEY = WHITE #F8FAFC (dark text, reads as a search
    bar); MY SERVERS stays cyan #22D3EE (Design E, user pick). */
 .findbox.find-key { background: #F8FAFC; color: #0B1220; }
@@ -1207,41 +1215,51 @@ html[data-theme="light"] .down-strip b, html[data-theme="light"] .down-strip .os
 .status.active { background: #2563EB; color: #fff; }
 .bar > i { background: #2563EB; }
 #filter-chips .chip-btn.sel { background: #2563EB; border-color: #2563EB; color: #fff; }
-/* (6) TODAY'S SOLD KEY — colour C (user pick): PINK #EC4899 bar,
-   dark text #500724, chevron chips on #BE185D. Design B: one
-   full-width box, title + date stacked at the left, the ‹ ›
-   chevrons side by side inside the box at the right end, the count
-   badge at the far right edge. */
-h2.sec-sold { background: #EC4899; color: #500724; }
-.badge-sold { background: #500724; color: #fff; margin-left: 0; }
+/* (6) TODAY'S SOLD KEY — colour A rotation (user pick 2026-11-30):
+   the box takes Settings' LIME #BFFF00, dark text #1A2E05, dark
+   chevron chips + dark count badge (sample
+   khp-panel-v6216-colors-A.png). Design B: one full-width box,
+   title (+ date under it) at the left, the ‹ › chevrons side by side
+   inside the box at the right end, the count badge at the far right
+   edge. (8) the chevron chips are FILLED TRIANGLES ◀ ▶ (user pick
+   2026-11-30 ~17:46, option 2) with a 12px gap — finger-friendly. */
+h2.sec-sold { background: #BFFF00; color: #1A2E05; }
+.badge-sold { background: #1A2E05; color: #fff; margin-left: 0; }
 .sold-title-wrap { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.sold-date { font-size: 12px; font-weight: 700; color: rgba(80, 7, 36, 0.75); line-height: 1.3; }
-.sold-chevs { display: flex; gap: 4px; flex: none; }
-.sold-nav { background: #BE185D; color: #fff; border-radius: 6px; padding: 2px 8px; font-size: 20px; }
+.sold-date { font-size: 12px; font-weight: 700; color: rgba(26, 46, 5, 0.75); line-height: 1.3; }
+.sold-chevs { display: flex; gap: 12px; flex: none; }
+.sold-nav { background: #1A2E05; color: #fff; border-radius: 6px; padding: 8px 14px; font-size: 16px; }
 .sold-nav.off { opacity: .35; }
-.sold-list { border-color: #EC4899; }
-.sold-divider { background: #EC4899; }
-.sold-day.is-viewing { border-color: #EC4899; }
-/* (10) Settings button — Design G pill, NEON LIME #BFFF00, dark
-   text/gear. Replaces the v6.2.10 floating green circle (dead CSS
-   .nav-circle stays, unmatched). The bottom nav is two pills for
-   EVERY logged-in user, admin and resellers alike (v6.2.15 items
-   10, 12, 13 — the user confirmed the reseller pills twice,
-   2026-11-30 15:46 + 15:49). */
+.sold-list { border-color: #BFFF00; }
+.sold-divider { background: #BFFF00; }
+.sold-day.is-viewing { border-color: #BFFF00; }
+/* (10) Settings button — Design G pill. v6.2.16 (item 3, colour A
+   rotation, user pick): the pill is GRAY #9CA3AF with BLACK text/gear
+   — the lime moved to the SOLD KEY box. Messages pill stays white,
+   text BLACK. (2) the unread badge sticks 7px above the pill, so the
+   pill needs overflow:visible — `nav.bottom a { overflow:hidden }`
+   clipped it (the half-cut "1" in the user's screenshot); the
+   `nav.bottom a.` prefix is required, plain `.nav-messages-pill`
+   loses to it on specificity. */
 nav.bottom .nav-inner.nav-pills { display: flex; gap: 10px; justify-content: center; }
 .nav-pill { flex: 1 1 0; max-width: 220px; display: flex; align-items: center; justify-content: center; gap: 8px;
   border-radius: 999px; padding: 12px 18px; font-size: 16px; font-weight: 800; text-decoration: none; }
-.nav-settings-pill { background: #BFFF00; color: #1A2E05; }
-.nav-messages-pill { background: #F8FAFC; color: #0B1220; position: relative; }
+.nav-settings-pill { background: #9CA3AF; color: #000; }
+.nav-messages-pill { background: #F8FAFC; color: #000; position: relative; }
+nav.bottom a.nav-messages-pill { overflow: visible; }
 .msg-badge { position: absolute; top: -7px; right: 6px; min-width: 22px; height: 22px;
   background: #DC2626; color: #fff; border-radius: 11px; padding: 0 6px;
   font-size: 12px; font-weight: 800; line-height: 22px; text-align: center; }
 /* (13/14) Messages — inbox thread list + 1:1 thread. Own messages
    blue right, theirs dark left; the admin reading a
-   reseller-to-reseller thread sees it read-only (no input row). */
+   reseller-to-reseller thread sees it read-only (no input row).
+   v6.2.16 (items 5-7): peer list to start a chat, linkified bodies,
+   photo/video attachments, emoji picker, SEND pill button. */
 .msg-head { display: flex; align-items: center; gap: 12px; margin: 4px 0 14px; }
 .msg-head h2 { flex: 1 1 auto; margin: 0; font-size: 20px; }
 .msg-total-badge { margin-left: auto; }
+.msg-sec-label { font-size: 13px; font-weight: 800; color: var(--muted);
+  text-transform: uppercase; letter-spacing: 0.04em; margin: 4px 0 8px; }
 .msg-thread-row { display: flex; align-items: center; gap: 10px; width: 100%;
   background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
   padding: 12px 14px; margin-bottom: 8px; cursor: pointer; text-align: left; color: var(--text); }
@@ -1257,8 +1275,32 @@ nav.bottom .nav-inner.nav-pills { display: flex; gap: 10px; justify-content: cen
 .msg-bubble.theirs { align-self: flex-start; background: var(--surface2); color: var(--text); border-bottom-left-radius: 4px; }
 .msg-time { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .msg-bubble.mine + .msg-time { text-align: right; }
-.msg-input-row { display: flex; gap: 8px; }
+.msg-input-row { display: flex; gap: 8px; align-items: center; }
 .msg-input-row input { flex: 1 1 auto; min-width: 0; }
-.msg-send { flex: none; background: #2563EB; color: #fff; border: 0; border-radius: 24px;
-  padding: 10px 18px; font-size: 15px; font-weight: 800; cursor: pointer; }
+/* v6.2.16 (item 5b): the Send button is a BLUE pill #2563EB with
+   "SEND" text FIRST then a white paper-plane icon (variant 2, user
+   pick 2026-11-30 ~17:38 — sample khp-panel-v6216-send-pill.png). */
+.msg-send { flex: none; background: #2563EB; color: #fff; border: 0; border-radius: 999px;
+  padding: 10px 18px; font-size: 15px; font-weight: 800; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px; }
+.msg-send svg { flex: none; }
+/* v6.2.16 (items 6-7): attach + emoji buttons beside the input,
+   the emoji grid panel, and the picked-file preview row. */
+.msg-icon-btn { flex: none; width: 44px; height: 44px; border-radius: 50%;
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.msg-emoji-panel { display: flex; flex-wrap: wrap; gap: 4px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 12px; padding: 10px; margin-bottom: 10px; }
+.msg-emoji-panel[hidden] { display: none; }
+.msg-emoji-btn { font-size: 24px; line-height: 1; background: none; border: 0; padding: 6px; cursor: pointer; }
+.msg-attach-preview { display: flex; align-items: center; gap: 10px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin-bottom: 10px; font-size: 14px; }
+.msg-attach-preview[hidden] { display: none; }
+.msg-attach-x { margin-left: auto; flex: none; background: none; border: 0; color: var(--muted);
+  font-size: 20px; line-height: 1; cursor: pointer; padding: 4px 8px; }
+.msg-img { display: block; max-width: 100%; border-radius: 10px; margin-bottom: 6px; }
+.msg-video { display: block; max-width: 100%; border-radius: 10px; margin-bottom: 6px; }
+.msg-bubble a { text-decoration: underline; }
+.msg-bubble.mine a { color: #fff; }
+.msg-bubble.theirs a { color: #2563EB; }
 .msg-empty { color: var(--muted); font-size: 15px; padding: 18px 4px; text-align: center; }
