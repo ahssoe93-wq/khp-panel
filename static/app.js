@@ -126,8 +126,21 @@ let IS_ADMIN = BODY_ROLE === 'admin';
 const LOGGED_IN = !!BODY_ROLE;
 let BACK_GUARD = false;
 function armBackGuard() {
-  if (!LOGGED_IN || BACK_GUARD) return;
+  if (!LOGGED_IN) return;
   try {
+    // v6.2.19 (item 3): the FLAG alone lied on the real phone — it
+    // could say "guarded" while the guard entry was already gone
+    // (a view step threw before re-arming, or replaceState wiped
+    // the entry's state). The top entry's own STATE is the truth:
+    // if it already carries khpGuard there is nothing to push; if
+    // it carries anything else (or nothing — the plain dashboard
+    // entry), a guard goes on top whatever the flag says. The flag
+    // is trusted only where history.state does not exist at all
+    // (old test harness), where it is the only signal.
+    var st = null;
+    try { st = history.state; } catch (e) { st = undefined; }
+    if (st && st.khpGuard) { BACK_GUARD = true; return; }
+    if (st === undefined && BACK_GUARD) return;
     history.pushState({khpGuard: 1}, '', location.href);
     BACK_GUARD = true;
   } catch (e) { /* history unavailable: back just works normally */ }
@@ -142,6 +155,7 @@ function settingsSectionOpen() {
 function onSystemBack() {
   // One logical back step, then the guard goes back on top.
   if (!LOGGED_IN) return; // login page: never hijack the back button
+  try {
   const view = document.getElementById('msg-view');
   const down = document.getElementById('down-view');
   if (typeof MSG_STATE !== 'undefined' && MSG_STATE && MSG_STATE.key) {
@@ -167,13 +181,23 @@ function onSystemBack() {
   }
   if (location.hash === '#search') {
     closeFindBox('key');
-    history.replaceState(null, '', '/dashboard');
+    // v6.2.19 (item 3): preserve the entry's state — a null here
+    // used to wipe the guard marker off the top entry.
+    history.replaceState((typeof history.state !== 'undefined' && history.state) || null, '', '/dashboard');
     armBackGuard();
     return;
   }
   // Dashboard root (or '/'): stay put — the guard re-arms below,
   // so no number of presses ever walks back to the login page.
   armBackGuard();
+  } finally {
+    // v6.2.19 (item 3): the re-arm is in a finally — a throw in the
+    // view step used to skip the re-arm entirely, and the next press
+    // walked straight to the login page. (The login entry itself is
+    // gone too now — fetch login + location.replace — so even a dead
+    // guard cannot reach it; this is the second layer.)
+    armBackGuard();
+  }
 }
 // v6.1.1: the key-overview scan (one pass) feeds the 4 stat cards +
 // the per-owner key sections. OV_BY_OWNER[owner] = {totals, expiring,
@@ -245,6 +269,8 @@ try {
     OVERVIEW_LOADED = !!_s.ovLoaded;
     SOLD = _s.sold || null; // v6.2.9: today's sold keys (own servers)
     SOLD_LOADED = !!_s.sold;
+    SOLD_BY_OWNER = _s.soldByOwner || null; // v6.2.19 (item 4)
+    SOLD_BY_OWNER_LOADED = !!_s.soldByOwner;
     EXPANDED = new Set(_s.expanded || []);
     EXP_COUNTS = {};
     Object.values(OV_BY_OWNER).forEach(o => {
@@ -259,6 +285,7 @@ function persistTabCache() {
       nav: NAV_CACHE, servers: SERVERS, health: HEALTH,
       checkedAt: CHECKED_AT, byOwner: OV_BY_OWNER, ovTotal: OV_TOTAL,
       ovStats: OV_STATS, ovLoaded: OVERVIEW_LOADED, sold: SOLD,
+      soldByOwner: SOLD_BY_OWNER, // v6.2.19 (item 4)
       expanded: [...EXPANDED]}));
   } catch (e) { /* ignore */ }
 }
@@ -413,6 +440,10 @@ function applyOverview(j) {
   SOLD = j.sold || null;
   SOLD_LOADED = !!j.sold;
   SOLD_HIST = j.sold_history || null;
+  // v6.2.19 (item 4): per-reseller sold (admin only; null for a
+  // reseller — their own box is already their `sold`).
+  SOLD_BY_OWNER = j.sold_by_owner || null;
+  SOLD_BY_OWNER_LOADED = !!j.sold_by_owner;
   // v6.1.4: per-server online counts (same scan as the strip).
   OV_PER_SERVER_ONLINE = j.per_server_online || null;
   EXP_COUNTS = {};
@@ -599,19 +630,108 @@ function msgAvatarLetter(name) {
   const s = (name || '').trim();
   return s ? s.charAt(0).toUpperCase() : '?';
 }
-/* v6.2.18 (item 8): scroll-stability helpers. The thread list
-   lives in the PAGE flow (no inner scroll container), so "at the
-   bottom" means the window is near the document bottom. Every
-   guard is wrapped: the old node harness has no window scroll. */
+/* v6.2.19 (item 1): scroll helpers — the thread list is its OWN
+   scroll container now (a fixed 100dvh chat box; the page itself
+   never scrolls while a thread is open), so "at the bottom" means
+   the LIST is near its bottom, and "scroll to y" scrolls the LIST.
+   The v6.2.18 versions read window.scrollY / document.body height
+   and scrolled the WINDOW — that is the typing-box jump: with the
+   Android keyboard open the window's height and scroll position
+   shift under the thread, so every poll re-render yanked the page.
+   The names stay (old harness + callers), the meaning changes. */
 function isNearPageBottom() {
   try {
-    return (window.innerHeight + window.scrollY) >=
-      (document.body.scrollHeight - 80);
+    const l = document.getElementById('msg-list');
+    if (!l) return true;
+    return ((l.scrollTop || 0) + (l.clientHeight || 0)) >=
+      ((l.scrollHeight || 0) - 80);
   } catch (e) { return true; }
 }
 function scrollPageTo(y) {
-  try { window.scrollTo(0, y); } catch (e) { /* no window (tests) */ }
+  try {
+    const l = document.getElementById('msg-list');
+    if (l) l.scrollTop = y;
+  } catch (e) { /* no list (tests) */ }
 }
+/* v6.2.19 (item 2): the open thread survives a page reload — a
+   reload used to drop the user to the Messages LIST (the thread
+   lived only in MSG_STATE, and the #messages hash restores the
+   list, never the thread). The key + scroll position ride in
+   sessionStorage (per user, this tab only) and restoreMsgThread()
+   reopens them on load. Every access is guarded: the frozen old
+   harnesses have no sessionStorage, and a throw here must never
+   break a send or an open. */
+let MSG_RESTORE_SCROLL = null; // {top, atBottom} consumed by the next open
+function msgThreadStoreKey() { return 'khp_msg_thread_' + BODY_USER; }
+function persistMsgThread() {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    if (!MSG_STATE || !MSG_STATE.key) {
+      sessionStorage.removeItem(msgThreadStoreKey());
+      sessionStorage.removeItem(msgThreadStoreKey() + '_scroll');
+      return;
+    }
+    sessionStorage.setItem(msgThreadStoreKey(), JSON.stringify({
+      key: MSG_STATE.key, peer: MSG_STATE.peer,
+      title: MSG_STATE.title, writable: MSG_STATE.writable}));
+  } catch (e) { /* private mode / quota: the thread just won't restore */ }
+}
+function persistMsgScroll() {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    const l = document.getElementById('msg-list');
+    if (!l || !MSG_STATE || !MSG_STATE.key) return;
+    sessionStorage.setItem(msgThreadStoreKey() + '_scroll',
+      JSON.stringify({top: l.scrollTop || 0,
+                      atBottom: isNearPageBottom()}));
+  } catch (e) { /* scroll restore is best-effort */ }
+}
+function readStoredMsgThread() {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    return JSON.parse(sessionStorage.getItem(msgThreadStoreKey()) || 'null');
+  } catch (e) { return null; }
+}
+function restoreMsgThread() {
+  const st = readStoredMsgThread();
+  if (!st || !st.key) return;
+  // Seed the thread cache so openMsgThread finds its title /
+  // writable without a thread-list fetch (the list has not loaded
+  // yet on a fresh page load).
+  if (typeof MSG_THREADS !== 'undefined') {
+    MSG_THREADS[st.key] = {key: st.key, title: st.title || 'Messages',
+                           writable: st.writable !== false};
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const sc = JSON.parse(
+        sessionStorage.getItem(msgThreadStoreKey() + '_scroll') || 'null');
+      if (sc) MSG_RESTORE_SCROLL = sc;
+    }
+  } catch (e) { /* no stored scroll: open at the bottom */ }
+  openMsgThread(st.key);
+}
+/* v6.2.19 (item 1): when the Android keyboard opens/closes, the
+   visual viewport resizes — re-anchor the list so it never jumps:
+   at the bottom stays at the bottom, scrolled-up stays exactly
+   where it was. (The viewport meta's interactive-widget tag does
+   the same for the fixed box; this is the second layer.) */
+function onMsgViewportResize() {
+  try {
+    const t = document.getElementById('msg-thread');
+    const list = document.getElementById('msg-list');
+    if (!t || t.hidden || !list) return;
+    if (isNearPageBottom()) list.scrollTop = list.scrollHeight;
+  } catch (e) { /* resize anchoring is best-effort */ }
+}
+try {
+  if (typeof window !== 'undefined' && window.visualViewport &&
+      window.visualViewport.addEventListener) {
+    window.visualViewport.addEventListener('resize', function () {
+      if (typeof onMsgViewportResize === 'function') onMsgViewportResize();
+    });
+  }
+} catch (e) { /* no visualViewport (tests / old browsers) */ }
 let MSG_LIST_SIG = ''; // last rendered thread signature (item 8)
 let MSG_THREADS_SIG = ''; // last rendered thread-list signature
 let MSG_TYPING = false; // the peer is typing right now (item 7)
@@ -701,7 +821,9 @@ function openMessages() {
   }
   view.hidden = false;
   backToMsgList();
-  history.replaceState(null, '', '/dashboard#messages');
+  // v6.2.19 (item 3): preserve the entry's state — replaceState
+  // with null used to wipe the guard marker off the top entry.
+  history.replaceState((typeof history.state !== 'undefined' && history.state) || null, '', '/dashboard#messages');
   window.scrollTo(0, 0);
 }
 function reassertMsgView() {
@@ -732,8 +854,21 @@ function closeMessages() {
   // v6.2.18 (item 7): the 3s thread poll stops (guarded for the
   // frozen v6.2.17 harness, which lacks the poll helper).
   if (typeof stopMsgThreadPoll === 'function') stopMsgThreadPoll();
+  // v6.2.19 (items 1+2, reload-restore fix — same as backToMsgList):
+  // only forget the stored thread when one was actually open in
+  // this page session; a fresh load must not wipe it before the
+  // restore runs.
+  const _hadThread = !!(typeof MSG_STATE !== 'undefined' && MSG_STATE && MSG_STATE.key);
   MSG_STATE = {key: null, peer: null, title: '', writable: true};
-  history.replaceState(null, '', '/dashboard');
+  // v6.2.19 (items 1+2): the thread overlay goes away with the
+  // Messages view, and the stored thread is forgotten — a reload
+  // after closing returns to the dashboard, never a stale thread.
+  if (document.body && document.body.classList) {
+    document.body.classList.remove('msg-thread-open');
+  }
+  if (_hadThread && typeof persistMsgThread === 'function') persistMsgThread();
+  // v6.2.19 (item 3): preserve the entry's state (see openMessages).
+  history.replaceState((typeof history.state !== 'undefined' && history.state) || null, '', '/dashboard');
 }
 function msgBack() {
   if (MSG_STATE.key) backToMsgList();
@@ -820,9 +955,26 @@ async function renderMsgThreads() {
   }
 }
 function backToMsgList() {
+  // v6.2.19 (items 1+2, reload-restore fix): only FORGET the stored
+  // thread when a thread was actually open in THIS page session.
+  // openMessages() calls backToMsgList() on every load — including a
+  // reload into #messages — and the unconditional persist below used
+  // to wipe the stored thread BEFORE restoreMsgThread() could read
+  // it, so a reload never restored the thread at all. When no thread
+  // was open (fresh load, or already back on the list) there is
+  // nothing to forget and the stored thread survives for the restore.
+  const _hadThread = !!(typeof MSG_STATE !== 'undefined' && MSG_STATE && MSG_STATE.key);
   MSG_STATE = {key: null, peer: null, title: '', writable: true};
   hideEmojiPicker();
   clearMsgFile();
+  // v6.2.19 (items 1+2): leave the thread overlay + forget the
+  // stored thread — a reload now returns to the list, never to the
+  // thread that was just closed. (typeof guard: the frozen old
+  // harnesses extract this function without the persist helper.)
+  if (document.body && document.body.classList) {
+    document.body.classList.remove('msg-thread-open');
+  }
+  if (_hadThread && typeof persistMsgThread === 'function') persistMsgThread();
   // v6.2.18 (item 7/8): typeof guards — the frozen v6.2.17 harness
   // extracts this function without the new poll/typing helpers.
   if (typeof stopMsgThreadPoll === 'function') stopMsgThreadPoll();
@@ -856,6 +1008,14 @@ async function openMsgThread(key) {
   const writable = t.writable !== false;
   const peer = (key.split('|').filter(p => p !== BODY_USER)[0]) || 'admin';
   MSG_STATE = {key: key, peer: peer, title: title, writable: writable};
+  // v6.2.19 (items 1+2): the thread opens as the fixed chat box
+  // (body.msg-thread-open), and the open thread is stored so a
+  // reload reopens it. (typeof guard: the frozen old harnesses
+  // extract this function without the persist helper.)
+  if (document.body && document.body.classList) {
+    document.body.classList.add('msg-thread-open');
+  }
+  if (typeof persistMsgThread === 'function') persistMsgThread();
   const list = document.getElementById('msg-thread-list');
   const peerList = document.getElementById('msg-peer-list');
   const thread = document.getElementById('msg-thread');
@@ -904,6 +1064,19 @@ async function openMsgThread(key) {
       } else { st.hidden = true; st.innerHTML = ''; }
     }
     renderMsgList(j.messages || [], j.peer_last_read_at || 0, true);
+    // v6.2.19 (item 2): a reload restores the exact scroll position
+    // the user was reading at (scrolled-up stays scrolled-up); a
+    // fresh open pins to the bottom (the true above). Consumed once.
+    if (typeof MSG_RESTORE_SCROLL !== 'undefined' && MSG_RESTORE_SCROLL) {
+      const _rs = MSG_RESTORE_SCROLL;
+      MSG_RESTORE_SCROLL = null;
+      const _ml = document.getElementById('msg-list');
+      if (_ml) {
+        try {
+          _ml.scrollTop = _rs.atBottom ? _ml.scrollHeight : (_rs.top || 0);
+        } catch (e) { /* restore is best-effort */ }
+      }
+    }
     // v6.2.18 (item 7): the peer's typing state rides the thread
     // fetch — show the indicator under the messages. (typeof
     // guard: the frozen v6.2.17 harness lacks updateMsgTyping.)
@@ -912,6 +1085,7 @@ async function openMsgThread(key) {
     if (j.writable === false && inputRow) inputRow.style.display = 'none';
     refreshMsgBadge();
   } catch (e) {
+    if (typeof MSG_RESTORE_SCROLL !== 'undefined') MSG_RESTORE_SCROLL = null;
     if (msgList) msgList.innerHTML = '<div class="msg-empty">Could not load this thread: ' + esc(e.message) + '</div>';
   }
 }
@@ -928,6 +1102,12 @@ function openNewThread(peer, title) {
   // the right thread with no synthetic key.
   const key = [BODY_USER, peer].sort().join('|');
   MSG_STATE = {key: key, peer: peer, title: title, writable: true};
+  // v6.2.19 (items 1+2): fixed chat box + stored thread (see
+  // openMsgThread — same guards, same reason).
+  if (document.body && document.body.classList) {
+    document.body.classList.add('msg-thread-open');
+  }
+  if (typeof persistMsgThread === 'function') persistMsgThread();
   const list = document.getElementById('msg-thread-list');
   const peerList = document.getElementById('msg-peer-list');
   const thread = document.getElementById('msg-thread');
@@ -997,7 +1177,7 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
   // they are always present; the fallbacks only keep the old
   // harness green.
   const _nearBottom = typeof isNearPageBottom === 'function' ? isNearPageBottom : function () { return true; };
-  const _scrollTo = typeof scrollPageTo === 'function' ? scrollPageTo : function (y) { try { window.scrollTo(0, y); } catch (e) {} };
+  const _scrollTo = typeof scrollPageTo === 'function' ? scrollPageTo : function (y) { try { var l = document.getElementById('msg-list'); if (l) l.scrollTop = y; } catch (e) {} };
   const _typing = typeof updateMsgTyping === 'function' ? updateMsgTyping : function () {};
   const _clock = typeof fmtMsgClock === 'function' ? fmtMsgClock : function (ts) { return new Date(ts * 1000).toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit'}); };
   const _dayKey = typeof msgDayKey === 'function' ? msgDayKey : function (ts) { const d = new Date(ts * 1000); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
@@ -1018,10 +1198,11 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
   if (typeof MSG_LIST_SIG !== 'undefined' && sig === MSG_LIST_SIG) { _typing(); return; }
   // Capture the scroll position BEFORE the rebuild: a user at (or
   // near) the bottom follows new messages down; a user reading
-  // above keeps their exact position — never yanked.
+  // above keeps their exact position — never yanked. The position
+  // lives on the LIST (v6.2.19 item 1), never on the window.
   const atBottom = _nearBottom();
   let prevY = 0;
-  try { prevY = window.scrollY || 0; } catch (e) { prevY = 0; }
+  try { prevY = msgList.scrollTop || 0; } catch (e) { prevY = 0; }
   MSG_LIST_SIG = sig;
   // v6.2.17 (item 2): Seen under MY latest message only, and only
   // when the peer opened the thread at or after that message was
@@ -1074,17 +1255,22 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom) {
   }
   msgList.innerHTML = html;
   _typing();
-  // v6.2.18 (item 8): scroll ONLY when the user was already at
-  // the bottom (or the caller asked for it, e.g. opening a
-  // thread); otherwise restore the exact pre-render position.
-  // The old unconditional scrollTop jump is gone.
+  // v6.2.19 (item 1): scroll ONLY when the user was already at the
+  // bottom (or the caller asked for it, e.g. opening a thread);
+  // otherwise restore the exact pre-render position — on the LIST,
+  // not the window (the v6.2.18 window scroll is what yanked the
+  // page behind the thread when the keyboard was open).
   if (scrollToBottom || atBottom) {
     let h = 0;
-    try { h = document.body.scrollHeight || 0; } catch (e) { h = 0; }
+    try { h = msgList.scrollHeight || 0; } catch (e) { h = 0; }
     _scrollTo(h);
   } else {
     _scrollTo(prevY);
   }
+  // v6.2.19 (item 2): remember where the user was reading, so a
+  // reload restores it. (typeof guard: the frozen old harnesses
+  // extract this function without the persist helper.)
+  if (typeof persistMsgScroll === 'function') persistMsgScroll();
 }
 /* v6.2.16 (items 6-7): photo/video attach + emoji picker. The
    picked file rides with the caption in one multipart POST to
@@ -1173,6 +1359,10 @@ async function sendMsg() {
     }
     clearMsgFile();
     if (j.key) MSG_STATE.key = j.key;
+    // v6.2.19 (item 2): the first send fixes the thread's real key
+    // (a fresh thread starts with a derived key) — store it, so a
+    // reload after sending still restores this thread.
+    if (typeof persistMsgThread === 'function') persistMsgThread();
     const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
     renderMsgList(j2.messages || [], j2.peer_last_read_at || 0);
     // v6.2.18 (item 7): typing state from the thread fetch.
@@ -1444,9 +1634,10 @@ function renderServers() {
    servers) collapsed by default; inside it one collapsed sub-group
    per reseller, headed by their channel name. Tapping a top group
    opens SG / JP / TH country groups inside it (collapsed by default);
-   tapping a channel opens a SERVERS heading with that channel's
-   country groups. Below each owner/channel's country groups sit the
-   three key sections, scoped to ALL of that owner's servers. */
+   tapping a channel drops its country groups down directly (v6.2.19
+   item 5: no SERVERS heading inside a channel expansion). Below each
+   owner/channel's country groups sit the three key sections, scoped
+   to ALL of that owner's servers. */
 function renderServersByOwner(el, list, f) {
   const mine = list.filter(s => s.owner === 'admin');
   const others = list.filter(s => s.owner !== 'admin');
@@ -1538,8 +1729,10 @@ function ownerGroupHtml(key, title, servers, f, persons) {
         (IS_ADMIN ? '<button class="group-add" title="Add server for ' + esc(p.servers[0].owner_display || p.owner) + '" onclick="event.stopPropagation();addServerForOwner(\'' + esc(p.owner).replace(/'/g, "\\'") + '\')">+</button>' : '') +
         '<span class="chev chev-l2">' + pchev + '</span></span></div>';
       if (pCollapsed) return ph;
+      // v6.2.19 (item 5): no SERVERS heading inside a channel
+      // expansion — the servers drop down directly under the
+      // channel name (the label sat above Dolly's 4 servers).
       return ph + '<div class="person-body">' +
-        '<div class="person-servers-h">SERVERS</div>' +
         countryGroupsHtml(p.servers, f, pkey) +
         ownerSectionsHtml(p.owner) + '</div>';
     }).join('');
@@ -1752,6 +1945,16 @@ let SOLD = null;
 let SOLD_LOADED = false;
 let SOLD_HIST = null; // v6.2.10 (item 2): {days: [...], total30}
 let SOLD_DATE = null; // v6.2.10 (item 2): ISO date being viewed; null = today
+// v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY (admin only) —
+// owner -> sold_payload for today, from /api/key-overview.
+let SOLD_BY_OWNER = null;
+let SOLD_BY_OWNER_LOADED = false;
+// The user's order for the reseller rows (verified against the
+// live panel users table: mk10 Dolly VPN KEY, sbh04 SBH - NET
+// SHIELD, sth28 STH - PREMIUM - KEY, www93 WWW - Outline VPN,
+// xxx09 X - Outline VPN, mt95 MAY THU - KEY SHOP). A future
+// reseller not in this list renders after them, sorted by name.
+const RESELLER_SOLD_ORDER = ['mk10', 'sbh04', 'sth28', 'www93', 'xxx09', 'mt95'];
 function soldKeyCollapsed() {
   try {
     return localStorage.getItem('khp_soldkey_' + BODY_USER + '_collapsed') !== '0';
@@ -1900,6 +2103,72 @@ function renderSoldKeyBox() {
   }
   if (el._soldHtml !== html) { el.innerHTML = html; el._soldHtml = html; }
 }
+/* v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY — admin only.
+   One row per reseller in the user's order, each with today's sold
+   count; tapping a row expands that reseller's sold keys for today
+   (same buyer rows / summary / total as the main TODAY'S SOLD KEY
+   box). Counts come from the same scan and the same rules as the
+   main box (swaps + test keys excluded) — the client never counts
+   anything itself. Rows start collapsed; the choice is per device
+   + user, like the sold box. Owners with no sales today still get
+   a row (count 0) so the admin can see at a glance who sold
+   nothing. */
+function resellerSoldCollapsed(owner) {
+  try {
+    return localStorage.getItem('khp_rsold_' + BODY_USER + '_' + owner + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleResellerSold(owner) {
+  try {
+    localStorage.setItem('khp_rsold_' + BODY_USER + '_' + owner + '_collapsed',
+      resellerSoldCollapsed(owner) ? '0' : '1');
+  } catch (e) {}
+  renderServers();
+}
+function resellerSoldHtml() {
+  if (!IS_ADMIN || !SOLD_BY_OWNER_LOADED || !SOLD_BY_OWNER) return '';
+  const known = RESELLER_SOLD_ORDER.filter(o => SOLD_BY_OWNER[o]);
+  const extra = Object.keys(SOLD_BY_OWNER)
+    .filter(o => RESELLER_SOLD_ORDER.indexOf(o) < 0).sort();
+  const owners = known.concat(extra);
+  if (!owners.length) return '';
+  const dateLine = (SOLD && SOLD.date) ? fmtSoldDate(SOLD.date) : '';
+  let html = '<div class="rsold-sec">' +
+    '<div class="rsold-label">Resellers — today\'s sold key' +
+    (dateLine ? ' • ' + dateLine : '') + '</div>';
+  owners.forEach(owner => {
+    const p = SOLD_BY_OWNER[owner] || null;
+    const total = p ? (p.total || 0) : 0;
+    const open = !resellerSoldCollapsed(owner);
+    const short = (typeof ownerShort === 'function')
+      ? ownerShort(owner) : (owner || '').toUpperCase();
+    html += '<div class="rsold-row" onclick="toggleResellerSold(\'' +
+      esc(owner) + '\')">' +
+      '<span class="rsold-name">' + esc(short) + '</span>' +
+      '<span class="badge-sold rsold-count">' + total + '</span>' +
+      '<span class="rsold-chev">' + (open ? '▲' : '▼') + '</span></div>';
+    if (open) {
+      const buyers = p ? (p.buyers || []) : [];
+      const summary = p ? (p.summary || []) : [];
+      let inner = '';
+      if (!buyers.length) {
+        inner = '<div class="sold-empty">Nothing sold yet today.</div>';
+      } else {
+        inner = buyers.map(soldBuyerRowHtml).join('') +
+          '<div class="sold-divider"></div>' +
+          '<div class="sold-label">Summary</div>' +
+          summary.map(s => '<div class="sold-row"><span class="sold-name">' +
+            s.months + 'M key</span><span class="sold-count">' + s.count +
+            ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('') +
+          '<div class="sold-row sold-total"><span class="sold-name">Total Keys</span>' +
+          '<span class="sold-count">' + total + ' key' +
+          (total === 1 ? '' : 's') + '</span></div>';
+      }
+      html += '<div class="sold-list rsold-list">' + inner + '</div>';
+    }
+  });
+  return html + '</div>';
+}
 /* v6.2.4: "my box" shortcuts — the logged-in user's own owner box.
    Nothing in the dashboard calls these any more (ownerSectionsHtml
    calls ownerSalesBoxHtml(owner) directly), but they stay: the v6.2.2
@@ -2034,7 +2303,13 @@ function ownerSectionsHtml(owner) {
   if (!owner) return '';
   const o = OV_BY_OWNER[owner];
   const totals = o ? o.totals : {expiring_3d: 0, low_gb: 0, expired: 0};
-  return ownerSalesBoxHtml(owner) + SEC_WHICH.map(which => {
+  // v6.2.19 (item 4): the per-reseller sold list sits directly
+  // below MY SERVERS' country groups, above the admin's own
+  // TODAY'S SALES box. (typeof guard: the frozen old harnesses
+  // extract this function without the reseller renderer.)
+  const rsold = (owner === 'admin' && IS_ADMIN &&
+    typeof resellerSoldHtml === 'function') ? resellerSoldHtml() : '';
+  return rsold + ownerSalesBoxHtml(owner) + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     // the payload lists are keyed 'expiring' / 'low_gb' / 'expired',
@@ -3511,7 +3786,13 @@ function bindDashboardInputs() {
   }
   // v6.2.15 (item 13): /dashboard#messages opens the inbox (the
   // Messages pill links here, and a reload keeps it open).
-  if (location.hash === '#messages') openMessages();
+  // v6.2.19 (item 2): a reload mid-thread reopens the thread
+  // itself, not just the list (restoreMsgThread reads the stored
+  // thread; a load with no stored thread just shows the list).
+  if (location.hash === '#messages') {
+    openMessages();
+    if (typeof restoreMsgThread === 'function') restoreMsgThread();
+  }
 }
 /* Quiet re-init used when a tab is restored from a populated snapshot:
    no full load, no spinner — just restart the 60s timer and refresh
@@ -3635,7 +3916,7 @@ function navTab(link, ev) {
       openFindBox('key');
       q.focus();
       q.scrollIntoView({behavior: 'smooth', block: 'start'});
-      history.replaceState(null, '', '/dashboard#search');
+      history.replaceState((typeof history.state !== 'undefined' && history.state) || null, '', '/dashboard#search');
     } else {
       goTab('/dashboard').then(() => {
         // swapMain rings Servers from the URL — re-ring Search, since
