@@ -46,7 +46,6 @@ html[data-theme="light"] .alert-banner .retry { color: #b91c1c; }
 html[data-theme="light"] .error { color: #991b1b; }
 html[data-theme="light"] input[type="date"] { color-scheme: light; }
 html[data-theme="light"] nav.bottom a.on { box-shadow: 0 0 0 2px #0b1220; }
-html[data-theme="light"] footer.ver-foot b { color: #b45309; }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
   background: var(--bg);
@@ -896,7 +895,7 @@ html[data-theme="light"] .server.down-row .down-seen { color: #b91c1c; }
    L2 stays 14px, L3 is new (server rows had no arrow before).
    Section-header chevrons (.sec-head .chev) are NOT touched. */
 .group-h .chev.chev-l1 { color: #00ff81; font-size: 18px; }
-.group-h .chev.chev-l2, .person-h .chev.chev-l2 { color: #38bdf8; font-size: 14px; }
+.group-h .chev.chev-l2, .person-h .chev.chev-l2 { color: #38bdf8; font-size: 12px; }
 .server .chev.chev-l3 { color: #94a3b8; font-size: 13px; flex: none; }
 /* v6.1.4 — per-server online count on dashboard server rows:
    "● N online" green bold + "of N keys" small grey, on the row's
@@ -927,9 +926,9 @@ html[data-theme="light"] .server.down-row .down-seen { color: #b91c1c; }
    same size, border and colour, opening the form with that reseller
    as the Owner. */
 .group-h .group-add, .person-h .group-add {
-  flex: none; width: 34px; height: 34px; border-radius: 50%;
+  flex: none; width: 30px; height: 30px; border-radius: 50%;
   border: 2px solid #38bdf8; background: transparent; color: #38bdf8;
-  font-size: 20px; font-weight: 800; line-height: 1; margin-left: 8px;
+  font-size: 18px; font-weight: 800; line-height: 1;
 }
 .group-h .group-add:hover, .person-h .group-add:hover { background: rgba(56, 189, 248, .12); }
 
@@ -996,7 +995,7 @@ footer.ver-foot {
   background: var(--bg); border-top: 1px solid var(--border);
   color: var(--muted); font-size: 13px;
 }
-footer.ver-foot b { color: var(--gold); font-weight: 700; }
+footer.ver-foot b { color: var(--muted); font-weight: 700; }
 /* v6.2.18 (item 3): main clearance back to 52px (footer only) —
    the pills are in flow now, so the 138px fixed-bar clearance is
    gone; the nav's own 40px bottom margin clears the footer. */
@@ -1014,7 +1013,9 @@ body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bott
    pushing, so their wrapper only needs the 6px gap the chevron
    had before. The chevron rules stay (L1 green 18px, L2 blue 14px)
    — only the position changes. */
-.g-actions { display: flex; align-items: center; gap: 14px; flex: none; }
+/* v6.2.19 (item 6): + on TOP, chevron BELOW, slightly smaller —
+   the two controls stack vertically (approved sample). */
+.g-actions { display: flex; flex-direction: column; align-items: center; gap: 6px; flex: none; }
 .group-h.country .g-actions, .person-h .g-actions { margin-left: auto; }
 .group-h .g-actions { margin-left: 6px; }
 .g-actions .chev { margin-left: 0; }
@@ -1261,7 +1262,10 @@ h2.sec-sold { background: #BFFF00; color: #1A2E05; }
 .sold-title-wrap { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .sold-date { font-size: 12px; font-weight: 700; color: rgba(26, 46, 5, 0.75); line-height: 1.3; }
 .sold-chevs { display: flex; gap: 12px; flex: none; }
-.sold-nav { background: #1A2E05; color: #fff; border-radius: 6px; padding: 8px 14px; font-size: 16px; }
+/* v6.2.19 (item 7): chevron style C (user pick) — small round
+   OUTLINE buttons with small filled triangles inside (the old
+   filled dark chips with big ◀ ▶ were too big and ugly). */
+.sold-nav { background: transparent; color: #1A2E05; border: 2px solid #1A2E05; border-radius: 50%; width: 36px; height: 36px; padding: 0; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
 .sold-nav.off { opacity: .35; }
 .sold-list { border-color: #BFFF00; }
 .sold-divider { background: #BFFF00; }
@@ -1279,6 +1283,13 @@ nav.bottom .nav-inner.nav-pills { display: flex; gap: 10px; justify-content: cen
   border-radius: 999px; padding: 12px 18px; font-size: 16px; font-weight: 800; text-decoration: none; }
 .nav-settings-pill { background: #9CA3AF; color: #000; }
 .nav-messages-pill { background: #F8FAFC; color: #000; position: relative; }
+/* v6.2.19 (item 8c): the REAL cause of the faint Settings text —
+   `nav.bottom a { color: var(--muted) }` (specificity 0,1,1) BEAT
+   `.nav-settings-pill { color: #000 }` (0,1,0), so BOTH pills'
+   text rendered muted grey — grey-on-grey on the #9CA3AF
+   Settings pill (the gear SVG carries an explicit black stroke,
+   so only the text faded). These triple selectors win. */
+nav.bottom a.nav-settings-pill, nav.bottom a.nav-messages-pill { color: #000; }
 nav.bottom a.nav-messages-pill { overflow: visible; }
 .msg-badge { position: absolute; top: -7px; right: 6px; min-width: 22px; height: 22px;
   background: #DC2626; color: #fff; border-radius: 11px; padding: 0 6px;
@@ -1393,9 +1404,61 @@ nav.bottom a.nav-messages-pill { overflow: visible; }
   0%, 60%, 100% { transform: translateY(0); opacity: .5; }
   30% { transform: translateY(-4px); opacity: 1; }
 }
-/* ---- v6.2.18 (item 8): the input bar stays FIXED while the
-   thread scrolls — sticky to the viewport bottom (clearing the
-   28px fixed version footer), so typing never chases a moving
-   input. The emoji panel + attach preview sit above it in flow. */
-.msg-input-row { position: sticky; bottom: calc(28px + env(safe-area-inset-bottom, 0px));
-  background: var(--bg); padding: 8px 0; z-index: 5; }
+/* ---- v6.2.19 (item 1): FB-web-Messenger-style chat box. The
+   thread is a FIXED full-screen flex column: the header (back +
+   avatar + name) is pinned at the top, the message list is the ONLY
+   scroller (its own overflow-y), and the composer (attach + emoji
+   + input + SEND) is pinned at the bottom from the moment the chat
+   opens. The page itself never scrolls in a thread, the fixed
+   version footer never shows inside it, and the Android keyboard
+   resizing the viewport cannot shift the list (the visualViewport
+   handler re-anchors it; the meta interactive-widget tag resizes
+   the box with the keyboard). The v6.2.18 page-scroll thread +
+   sticky input is gone: sticky bottom + fixed footer + keyboard
+   resize fought over the same viewport, and the typing box jumped
+   (user video v1). [hidden] MUST beat the flex display (the
+   v6.2.16/.stats lesson: an author display rule beats the
+   browser's [hidden] rule). */
+#msg-thread {
+  position: fixed; inset: 0; z-index: 40;
+  height: 100dvh; /* v6.2.19 (item 1): full viewport height, dynamic so the Android keyboard resizing never leaves a gap */
+  left: 0; right: 0; margin: 0 auto; max-width: 720px;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+  padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+}
+#msg-thread[hidden] { display: none; }
+body.msg-thread-open { overflow: hidden; }
+body.msg-thread-open footer.ver-foot { display: none; }
+#msg-thread .msg-thread-head { flex: none; margin: 2px 0 8px; }
+#msg-thread #msg-list {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+  margin-bottom: 8px; padding-bottom: 4px;
+}
+#msg-thread #msg-typing { flex: none; }
+#msg-thread .msg-emoji-panel { flex: none; }
+#msg-thread .msg-attach-preview { flex: none; }
+#msg-thread .msg-input-row { flex: none; background: var(--bg); padding: 8px 0 0; }
+.msg-thread-back { flex: none; }
+/* ---- v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY — admin
+   only, below MY SERVERS' country groups, above the admin's own
+   TODAY'S SALES box. One row per reseller: short name + dark count
+   badge + small round outline chevron (style C shape, muted on
+   the surface). The expanded list reuses the main sold box's rows
+   (.sold-list / .sold-row / .sold-divider / .sold-label /
+   .sold-total). */
+.rsold-sec { margin-bottom: 10px; }
+.rsold-label { color: var(--muted); font-size: 13px; font-weight: 800;
+  text-transform: uppercase; letter-spacing: 0.04em; margin: 4px 0 8px; }
+.rsold-row { display: flex; align-items: center; gap: 10px; width: 100%;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 10px 14px; margin-bottom: 8px;
+  cursor: pointer; font-size: 16px; font-weight: 800; color: var(--text); }
+.rsold-name { flex: 1 1 auto; min-width: 0; }
+.rsold-count { margin-left: auto; }
+.rsold-chev { flex: none; width: 28px; height: 28px; border-radius: 50%;
+  border: 2px solid var(--muted); color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; line-height: 1; }
+.rsold-list { margin: -2px 0 8px; }
