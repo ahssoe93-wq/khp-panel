@@ -55,7 +55,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.16"
+APP_VERSION = "6.2.17"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -461,6 +461,19 @@ def ensure_schema():
                               username TEXT NOT NULL,
                               last_read_id INTEGER NOT NULL DEFAULT 0,
                               PRIMARY KEY (thread_key, username))""")
+            # v6.2.17 (items 2-3): thread_reads is the Seen clock —
+            # WHEN the user last opened a thread (not just how far
+            # they read); user_presence is the last-seen clock for
+            # the Online/Offline status. Both are CREATE TABLE IF
+            # NOT EXISTS, same pattern as message_reads above.
+            db.execute("""CREATE TABLE IF NOT EXISTS thread_reads (
+                              thread_key TEXT NOT NULL,
+                              username TEXT NOT NULL,
+                              last_read_at INTEGER NOT NULL DEFAULT 0,
+                              PRIMARY KEY (thread_key, username))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS user_presence (
+                              username TEXT NOT NULL PRIMARY KEY,
+                              last_seen INTEGER NOT NULL DEFAULT 0)""")
             db.execute("""CREATE TABLE IF NOT EXISTS sold_ledger (
                               sale_date TEXT NOT NULL,
                               owner TEXT NOT NULL,
@@ -723,6 +736,16 @@ def init_db():
                       username TEXT NOT NULL,
                       last_read_id INTEGER NOT NULL DEFAULT 0,
                       PRIMARY KEY (thread_key, username))""")
+    # v6.2.17 (items 2-3): Seen clock + last-seen clock (same
+    # shape as ensure_schema() above, for fresh DBs).
+    db.execute("""CREATE TABLE IF NOT EXISTS thread_reads (
+                      thread_key TEXT NOT NULL,
+                      username TEXT NOT NULL,
+                      last_read_at INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (thread_key, username))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS user_presence (
+                      username TEXT NOT NULL PRIMARY KEY,
+                      last_seen INTEGER NOT NULL DEFAULT 0)""")
     db.execute("""CREATE TABLE IF NOT EXISTS sold_ledger (
                       sale_date TEXT NOT NULL,
                       owner TEXT NOT NULL,
@@ -1455,6 +1478,16 @@ def login_required(fn):
             if request.path.startswith("/api/"):
                 return jsonify({"ok": False, "error": "login required"}), 401
             return redirect(url_for("login"))
+        # v6.2.17 (item 3): authenticated API activity stamps the
+        # caller's last_seen (throttled to ~1 write/min per user
+        # inside _touch_presence). Pages are excluded — only API
+        # activity counts as "using the panel".
+        if request.path.startswith("/api/"):
+            try:
+                _touch_presence(get_db(),
+                                session.get("username") or "admin")
+            except Exception:  # noqa: BLE001 — presence must never
+                pass           # break an API call (old DB, locked DB)
         return fn(*args, **kwargs)
     return wrapper
 
@@ -3967,6 +4000,118 @@ def _mark_thread_read(db, key, username):
             "ON CONFLICT(thread_key, username) DO UPDATE SET "
             "last_read_id=MAX(last_read_id, excluded.last_read_id)",
             (key, username, last))
+    # v6.2.17 (item 2): the same explicit open also stamps the
+    # Seen clock — WHEN this user last opened the thread. The
+    # stamp is the wall-clock time, so the peer's client can show
+    # Seen under a message iff it was created before this stamp.
+    _record_thread_read(db, key, username)
+
+
+# ---------------------------------------------------------------- v6.2.17 (items 2-3): Seen + presence
+PRESENCE_ONLINE_SECS = 300      # active within the last 5 minutes
+PRESENCE_TOUCH_SECS = 60        # at most one DB write per user/min
+_PRESENCE_TOUCHED = {}          # username -> epoch of last DB write
+
+
+def _resolve_thread_key(key, me_username):
+    """The synthetic 'admin|KHP' key (a reseller's fresh KHP thread,
+    before any message exists) is not a real thread key — KHP is a
+    display name, not a username. Resolve it to the real sorted key
+    before recording a read, or the read would land on a thread
+    that can never exist."""
+    if key == "admin|KHP":
+        return thread_key_for(me_username, "admin")
+    return key
+
+
+def _record_thread_read(db, key, username, now=None):
+    """Stamp thread_reads: username opened thread key at now.
+    Monotonic — an older stamp never overwrites a newer one."""
+    now = int(now if now is not None else time.time())
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS thread_reads ("
+        "thread_key TEXT NOT NULL, username TEXT NOT NULL, "
+        "last_read_at INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (thread_key, username))")
+    db.execute(
+        "INSERT INTO thread_reads(thread_key, username, "
+        "last_read_at) VALUES(?, ?, ?) "
+        "ON CONFLICT(thread_key, username) DO UPDATE SET "
+        "last_read_at=MAX(last_read_at, excluded.last_read_at)",
+        (key, username, now))
+
+
+def _peer_last_read_at(db, key, username):
+    row = db.execute(
+        "SELECT last_read_at FROM thread_reads "
+        "WHERE thread_key=? AND username=?",
+        (key, username)).fetchone()
+    return row["last_read_at"] if row else 0
+
+
+def _thread_seen(db, key, peer_username):
+    """The created_at of the peer's latest read, for the Seen flag:
+    the caller's own latest message counts as Seen iff the peer
+    opened the thread at or after that message was created. 0 when
+    the peer never opened the thread — never show Seen then."""
+    return _peer_last_read_at(db, key, peer_username)
+
+
+def presence_label(last_seen, now=None):
+    """(online, label) for a last_seen epoch. Online within 5 min;
+    otherwise 'Offline • N min/hr/day ago' (<60 min -> min,
+    <24 hr -> hr, else day/days). Never seen -> plain 'Offline'."""
+    now = int(now if now is not None else time.time())
+    if not last_seen:
+        return (False, "Offline")
+    age = now - int(last_seen)
+    if age <= PRESENCE_ONLINE_SECS:
+        return (True, "Online")
+    if age < 3600:
+        return (False, "Offline • %d min ago" % max(1, age // 60))
+    if age < 86400:
+        return (False, "Offline • %d hr ago" % (age // 3600))
+    days = age // 86400
+    return (False, "Offline • %d day%s ago" % (
+        days, "" if days == 1 else "s"))
+
+
+def _ensure_user_presence_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS user_presence (
+                      username TEXT NOT NULL PRIMARY KEY,
+                      last_seen INTEGER NOT NULL DEFAULT 0)""")
+
+
+def _touch_presence(db, username, now=None):
+    """Stamp the caller's last_seen on authenticated API activity,
+    throttled to one DB write per user per ~60s so the 30s thread
+    poll does not hammer the DB. The in-memory throttle is per
+    process; a restart just writes once more, which is harmless."""
+    now = int(now if now is not None else time.time())
+    last = _PRESENCE_TOUCHED.get(username, 0)
+    if now - last < PRESENCE_TOUCH_SECS:
+        return
+    _PRESENCE_TOUCHED[username] = now
+    _ensure_user_presence_table(db)
+    db.execute(
+        "INSERT INTO user_presence(username, last_seen) "
+        "VALUES(?, ?) ON CONFLICT(username) DO UPDATE SET "
+        "last_seen=excluded.last_seen", (username, now))
+    db.commit()
+
+
+def peer_presence(db, username, now=None):
+    """The presence dict a peer list / thread fetch carries:
+    username, online bool, last_seen epoch (None when never
+    seen), and the display label."""
+    _ensure_user_presence_table(db)
+    row = db.execute(
+        "SELECT last_seen FROM user_presence WHERE username=?",
+        (username,)).fetchone()
+    last = row["last_seen"] if row else 0
+    online, label = presence_label(last, now)
+    return {"username": username, "online": online,
+            "last_seen": last or None, "label": label}
 
 
 @app.route("/api/me")
@@ -4050,7 +4195,9 @@ def api_messages_peers():
             continue
         out.append({"username": u["username"],
                     "display_name": _display_of(u["username"]),
-                    "role": u["role"]})
+                    "role": u["role"],
+                    # v6.2.17 (item 3): peer presence for the list.
+                    "presence": peer_presence(get_db(), u["username"])})
     out.sort(key=lambda p: p["display_name"].lower())
     return jsonify({"ok": True, "peers": out})
 
@@ -4103,10 +4250,17 @@ def api_messages_threads():
 @app.route("/api/messages/thread/<path:key>")
 @login_required
 def api_messages_thread(key):
-    """One thread's messages (oldest first). Opening it marks it
-    read for the caller. Resellers may only open their own threads;
-    the admin may open any thread (read access)."""
+    """One thread's messages (oldest first). Resellers may only open
+    their own threads; the admin may open any thread (read access).
+    v6.2.17 (item 2): fetching does NOT mark the thread read — the
+    30s background poll fetches this same route, and polling must
+    never count as reading. Only an EXPLICIT open marks it read:
+    pass ?read=1 (openMsgThread) or POST /api/messages/read.
+    The response carries the peer's Seen clock (peer_last_read_at)
+    and presence, so the client can render Seen + Online/Offline
+    without a second call."""
     me = current_user()
+    key = _resolve_thread_key(key, me["username"])
     parts = key.split("|")
     if len(parts) != 2:
         return jsonify({"ok": False, "error": "bad thread"}), 400
@@ -4118,11 +4272,46 @@ def api_messages_thread(key):
         "FROM panel_messages "
         "WHERE thread_key=? ORDER BY id ASC LIMIT 500",
         (key,)).fetchall()
+    if request.args.get("read") == "1":
+        _mark_thread_read(db, key, me["username"])
+        db.commit()
+    writable = me["username"] in parts
+    peer = None
+    peer_last_read_at = 0
+    peer_presence_out = None
+    if writable:
+        peer = parts[1] if parts[0] == me["username"] else parts[0]
+        peer_last_read_at = _thread_seen(db, key, peer)
+        peer_presence_out = peer_presence(db, peer)
+    return jsonify({"ok": True, "key": key, "writable": writable,
+                    "peer": peer,
+                    "peer_last_read_at": peer_last_read_at,
+                    "peer_presence": peer_presence_out,
+                    "messages": [_msg_row_json(r) for r in rows]})
+
+
+@app.route("/api/messages/read", methods=["POST"])
+@login_required
+def api_messages_read():
+    """v6.2.17 (item 2): EXPLICIT open — mark a thread read for the
+    caller (unread count + Seen clock). Body: {key}. The background
+    poll never calls this; only openMsgThread / openNewThread do,
+    so Seen is only ever stamped when the peer actually opened the
+    thread. The synthetic 'admin|KHP' key resolves to the real
+    sorted key before anything is recorded."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    key = _resolve_thread_key((data.get("key") or "").strip(),
+                              me["username"])
+    parts = key.split("|")
+    if len(parts) != 2:
+        return jsonify({"ok": False, "error": "bad thread"}), 400
+    if me["role"] != "admin" and me["username"] not in parts:
+        return jsonify({"ok": False, "error": "not your thread"}), 403
+    db = get_db()
     _mark_thread_read(db, key, me["username"])
     db.commit()
-    writable = me["username"] in parts
-    return jsonify({"ok": True, "key": key, "writable": writable,
-                    "messages": [_msg_row_json(r) for r in rows]})
+    return jsonify({"ok": True, "key": key})
 
 
 @app.route("/api/messages/send", methods=["POST"])
