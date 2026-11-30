@@ -71,6 +71,10 @@
     {# v6.2.18 (item 7): green avatar circle beside the peer name
        (cooler-thread sample) + typing indicator under the list. #}
     <div class="msg-thread-head">
+      {# v6.2.19 (item 1): the thread is a full-screen chat box now —
+         its own back button lives here (the list's ‹ sits behind the
+         overlay). Same msgBack() as the list header. #}
+      <button type="button" class="down-back msg-thread-back" onclick="msgBack()" aria-label="Back">‹</button>
       <span class="msg-avatar" id="msg-thread-avatar" style="display:none">?</span>
       <div class="msg-thread-head-text">
         <div class="msg-thread-title" id="msg-thread-title">KHP</div>
@@ -96,9 +100,9 @@
 {# v6.1.1: the three per-owner key sections (EXPIRING IN 3 DAYS /
    LOW GB / EXPIRED KEYS) no longer live at the dashboard bottom.
    They are rendered by app.js INSIDE each owner group — below the
-   SG/JP/TH country groups in MY SERVERS, and below the SERVERS
-   heading's country groups in each channel — scoped to that owner's
-   servers.
+   SG/JP/TH country groups in MY SERVERS, and below the country
+   groups in each channel (v6.2.19 item 5: no SERVERS heading inside
+   a channel expansion) — scoped to that owner's servers.
    v6.1.2: the TOTAL sections (same three lists aggregated across ALL
    visible servers) DO live at the dashboard bottom, below the MY
    SERVERS / OTHERS' groups — admin only, rendered by app.js
