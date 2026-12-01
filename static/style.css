@@ -1048,7 +1048,13 @@ body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bott
 .badge-lowgb { background: #f97316; color: #0b1220; }
 .badge-expired { background: var(--red); color: #fff; }
 @media (max-width: 560px) {
-  .sec-head h2.sec { font-size: 19px; padding: 10px 10px; }
+  /* v6.2.22 (coordinator): DejaVu Bold runs wider than the Liberation
+     Sans Bold the v6.1.14 one-line measurements used (TOTAL EXPIRING
+     IN 3 DAYS 288px, TOTAL UNDER 10GB LEFT 269.5px vs the ~256px text
+     budget at 19px), so the two longest TOTAL bars would wrap to two
+     lines. 16px keeps every TOTAL/status bar one line at 360px
+     (worst: TOTAL EXPIRING 242.7px). Desktop 19px untouched. */
+  .sec-head h2.sec { font-size: 16px; padding: 10px 10px; }
 }
 
 /* ---- v6.2.3 ---- */
@@ -1655,3 +1661,138 @@ html[data-theme="light"] .client .name { color: #fff; background: #2563EB; }
   color: var(--muted); border-radius: 999px; }
 .card.client.collapsed .actions { display: none; }
 .card.client.collapsed .show-strip { display: block; }
+
+/* v6.2.22 W3: speed + font */
+/* FONT — DejaVu Sans (user pick B from khp-panel-font-compare.png).
+   The files are local (static/fonts/DejaVuSans.woff2 13,132 bytes +
+   DejaVuSans-Bold.woff2 12,392 bytes, 25.5 KB total, Latin subset —
+   the → ▲ ▼ ● ☎ ◀ ▶ × • — glyphs the panel uses are all in it).
+   DejaVu has NO Burmese glyphs, so the stack below ALWAYS ends in
+   the system fonts: Burmese text falls back per-glyph to the
+   phone's own font. Applied to HEADINGS AND BARS ONLY — never to
+   body text and never to chat message text, so Burmese messages
+   keep rendering in the system font exactly as before. */
+@font-face {
+  font-family: 'DejaVu Sans';
+  src: url('/static/fonts/DejaVuSans.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'DejaVu Sans';
+  src: url('/static/fonts/DejaVuSans-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+/* Headings + bars: every section bar (TOTAL / SOLD KEYS / sales /
+   find boxes), the key-card name box, buttons and pills. The
+   .client .name-text size is still driven by fitKeyNames(), which
+   measures the live width — DejaVu Bold runs wider than Roboto,
+   so a long name just shrinks one step sooner. */
+h2.sec, .findbox-head,
+.client .name, .client .name-text,
+button, .nav-pill, .sale-badge,
+.pill, .badge, [class^="pill-"], [class^="badge-"] {
+  font-family: 'DejaVu Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+@media (max-width: 560px) {
+  /* v6.2.22 (W3): DejaVu Bold is wider than the Liberation Sans
+     Bold the v6.2.21 one-line SOLD KEYS header was measured with —
+     at 15px the Nov 30 header needs 326px vs the 308px content
+     width at 360px, so it would wrap. 13px needs 305px, so the
+     one-line rule holds (same numbers, same chevrons/badges).
+     The TOTAL header still wraps as the approved fallback (its
+     line 1 fits at 13px). Desktop (19px) is untouched. */
+  h2.sec-sold .sales-title, h2.sec-chsold .sales-title { font-size: 13px; }
+}
+/* v6.2.22 W2: change server + moved keys */
+/* Item 2 — Change Server: full-width BLUE button, ROW 4 under the
+   3-row .actions grid (same blue as the key-name box, #2563EB, white
+   text). Hidden with the grid when the card is collapsed, so the
+   collapsed card still ends after the usage bar + Show strip. */
+.move-btn { display: block; width: 100%; margin-top: 8px; padding: 10px 6px;
+  font-size: 15px; font-weight: 800; color: #fff; background: #2563EB;
+  border: 0; border-radius: 10px; cursor: pointer; }
+.card.client.collapsed .move-btn { display: none; }
+/* The picker drops in under the button: a bordered panel with one
+   row per own server (country code + name, server name in muted
+   small text — several servers can share one country). The current
+   server is greyed out and disabled; an armed row (first tap) goes
+   green-edged with "Tap again to move". */
+.move-picker { display: none; margin-top: 8px; border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px; background: var(--surface2); }
+.move-picker.open { display: block; }
+.card.client.collapsed .move-picker { display: none; }
+.move-pick-title { font-size: 15px; font-weight: 800; color: var(--text);
+  margin-bottom: 6px; }
+.move-pick { display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; width: 100%; padding: 9px 10px; margin-bottom: 6px;
+  font-size: 15px; font-weight: 700; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; cursor: pointer; text-align: left; }
+.move-pick:last-of-type { margin-bottom: 0; }
+.move-pick-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.move-pick .move-hint { flex: none; font-size: 13px; font-weight: 700; color: var(--muted); }
+.move-pick.current { opacity: 0.55; cursor: default; }
+.move-pick.current .move-hint { color: var(--muted); }
+.move-pick.armed { border-color: #22C55E; background: rgba(34, 197, 94, 0.12); }
+.move-pick.armed .move-hint { color: #22C55E; }
+.move-pick-note { font-size: 13px; color: var(--muted); margin-top: 8px; line-height: 1.4; }
+.move-pick-loading { font-size: 14px; color: var(--muted); padding: 4px 0; }
+/* Item 2 — the moved-key tag: 4th pill in the .badges column, UNDER
+   the lifecycle badge (same 84px width, same shape). Slate like the
+   plan pill (the moved-key sample's slate tag); format B "SG → JP"
+   — country codes only, never the long server name. Tappable: the
+   tap toasts the full origin + date. */
+.badges .pill-moved { width: 84px; text-align: center; }
+.pill-moved { background: #64748B; color: #fff; font-size: 12px;
+  font-weight: 800; padding: 3px 9px; border-radius: 12px;
+  white-space: nowrap; cursor: pointer; }
+/* Item 4 — MOVED KEYS bars: solid CYAN #06B6D4 with DARK text, never
+   blue (blue is the Active key-name colour). Same bar shape as the
+   TOTAL bars (one line, 19px label, count pill at the far right);
+   the pill is dark cyan with white text (the admin sample's darker
+   cyan pill). The expanded list reuses the sold-list rows. */
+h2.sec-moved { color: #0b1220; background: #06B6D4;
+  display: flex; align-items: center; gap: 8px; }
+.badge-moved { background: #155E75; color: #fff;
+  font-size: 13px; font-weight: 800;
+  border-radius: 12px; padding: 2px 9px; margin-left: auto; }
+.moved-head.moved-open h2.sec-moved { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.moved-list { border-color: #06B6D4; }
+.moved-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.moved-main .sold-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.moved-sub { font-size: 13px; font-weight: 600; color: var(--muted); }
+/* v6.2.22 W1: voice calls */
+.msg-call-btn { flex: none; width: 40px; height: 40px; border-radius: 50%;
+  border: 2px solid #22C55E; background: transparent; color: #22C55E;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; align-self: center; }
+.msg-call-btn:active { background: rgba(34, 197, 94, 0.15); }
+/* The overlay is a full-screen dim; the card is capped at 340px so
+   it fits a 360px phone with 16px margins each side (308px card at
+   360px wide). Buttons are 48px tall touch targets. */
+#call-overlay { position: fixed; inset: 0; z-index: 60;
+  background: rgba(0, 0, 0, 0.6); display: flex; align-items: center;
+  justify-content: center; padding: 16px; }
+#call-overlay[hidden] { display: none; }
+.call-card { width: 100%; max-width: 340px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 16px; padding: 24px 20px;
+  text-align: center; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5); }
+.call-avatar { width: 64px; height: 64px; border-radius: 50%; margin: 0 auto 12px;
+  background: #22C55E; color: #fff; font-size: 30px; font-weight: 800;
+  display: flex; align-items: center; justify-content: center; }
+.call-name { font-size: 18px; font-weight: 800; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-status { font-size: 14px; color: var(--muted); margin: 6px 0 18px; }
+.call-status #call-timer { font-size: 18px; font-weight: 800; color: var(--text); }
+.call-actions { display: flex; gap: 12px; justify-content: center; }
+.call-btn { min-width: 104px; height: 48px; padding: 0 18px; border-radius: 999px;
+  border: 0; font-size: 16px; font-weight: 800; color: #fff; cursor: pointer; }
+.call-accept { background: #22C55E; }
+.call-decline { background: #EF4444; }
+.call-mute { background: var(--surface2); color: var(--text);
+  border: 1px solid var(--border); }
+.call-mute.muted { background: #F59E0B; color: #fff; border-color: #F59E0B; }
