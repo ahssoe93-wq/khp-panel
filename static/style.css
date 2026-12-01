@@ -50,7 +50,11 @@ html[data-theme="light"] nav.bottom a.on { box-shadow: 0 0 0 2px #0b1220; }
 body {
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  /* v6.2.23 (item 3): DejaVu Sans for the WHOLE panel — the phone
+     font + DejaVu mix on headings/bars looked ugly, so the base
+     stack is DejaVu-first now. DejaVu has NO Burmese glyphs, so
+     Burmese text still falls back per-glyph to the phone's font. */
+  font-family: 'DejaVu Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   font-size: 16px;
   line-height: 1.45;
   min-height: 100vh;
@@ -1669,9 +1673,10 @@ html[data-theme="light"] .client .name { color: #fff; background: #2563EB; }
    the → ▲ ▼ ● ☎ ◀ ▶ × • — glyphs the panel uses are all in it).
    DejaVu has NO Burmese glyphs, so the stack below ALWAYS ends in
    the system fonts: Burmese text falls back per-glyph to the
-   phone's own font. Applied to HEADINGS AND BARS ONLY — never to
-   body text and never to chat message text, so Burmese messages
-   keep rendering in the system font exactly as before. */
+   phone's own font. v6.2.23 (item 3): the base body font is
+   DejaVu-first too (whole panel, not just headings/bars) — the
+   heading rule below stays because it pins the same stack on
+   elements that would otherwise inherit it anyway. */
 @font-face {
   font-family: 'DejaVu Sans';
   src: url('/static/fonts/DejaVuSans.woff2') format('woff2');
@@ -1698,14 +1703,17 @@ button, .nav-pill, .sale-badge,
   font-family: 'DejaVu Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
 @media (max-width: 560px) {
-  /* v6.2.22 (W3): DejaVu Bold is wider than the Liberation Sans
-     Bold the v6.2.21 one-line SOLD KEYS header was measured with —
-     at 15px the Nov 30 header needs 326px vs the 308px content
-     width at 360px, so it would wrap. 13px needs 305px, so the
-     one-line rule holds (same numbers, same chevrons/badges).
-     The TOTAL header still wraps as the approved fallback (its
-     line 1 fits at 13px). Desktop (19px) is untouched. */
-  h2.sec-sold .sales-title, h2.sec-chsold .sales-title { font-size: 13px; }
+  /* v6.2.23 (item 4): SOLD titles are 16px now, like the TOTAL
+     bars below (user: the 13px title was too small). Measured with
+     DejaVu Bold: "TODAY'S SOLD KEY" 171px + controls ~148px =
+     ~319px vs the 308px content width at 360px — 11px over, so at
+     360px the title ellipsizes / the controls wrap (the approved
+     v6.2.21 fallback; flex-wrap + ellipsis, never an overlap), and
+     it fits outright on the user's phone (inner ~355px). The TOTAL
+     title gains room from item 5's dropped S: "TOTAL TODAY'S SOLD
+     KEY" 234px at 16px (was 245px with the S). Desktop 15px
+     untouched. */
+  h2.sec-sold .sales-title, h2.sec-chsold .sales-title { font-size: 16px; }
 }
 /* v6.2.22 W2: change server + moved keys */
 /* Item 2 — Change Server: full-width BLUE button, ROW 4 under the
