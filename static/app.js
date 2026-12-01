@@ -532,7 +532,7 @@ function refreshMsgThread() {
   if (!MSG_STATE.key) return Promise.resolve();
   return api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key))
     .then(function (j) {
-      renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0);
+      renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0, j.pinned || null);
       MSG_TYPING = !!j.peer_typing;
       if (typeof updateMsgTyping === 'function') updateMsgTyping();
     }).catch(function () {});
@@ -732,9 +732,11 @@ function newBadgeHtml(c) {
    green "New" badge in renderClients, in that exact 3rd spot of
    the .badges column (under Online/Offline), so the card does NOT
    grow. One badge, one spot, five states:
-   - issued TODAY (local calendar day) -> "New-1M" green #22C55E
+   - issued TODAY (local calendar day) -> "New-1M" violet #8B5CF6
      ("New-2M" / "New-3M" for longer plans);
-   - from the NEXT day -> "1M" slate #64748B (2M / 3M);
+   - from the NEXT day -> "1Month" violet #8B5CF6 (2Month / 3Month)
+     — the full word, not "1M"; violet so it never clashes with
+     the grey Offline pill (v6.2.24, item 4);
    - 5..1 days before expiry -> "5d-left" / "4d-left" amber #F59E0B,
      "3d-left" / "2d-left" orange #F97316, "1d-left" red #EF4444
      (the countdown wins over New/plan in the last 5 days).
@@ -783,24 +785,34 @@ function lifecycleBadgeHtml(c) {
   }
   if (isToday)
     return '<span class="pill-life pill-life-new">New-' + months + 'M</span>';
-  return '<span class="pill-life pill-life-plan">' + months + 'M</span>';
+  return '<span class="pill-life pill-life-plan">' + months + 'Month</span>';
 }
 /* v6.2.21 (item 7c): collapse / expand state for server-page key
-   cards. A Set keyed "serverId|proto|name" (like SEL) so the state
-   survives re-renders; toggling re-renders the list, the same as
-   every other card action. The card itself has NO onclick navigation
-   on the server page (only the search cards navigate onclick), but
-   Hide/Show still stopPropagation, so a tap on them can never
-   navigate even if a card-level handler is added later. */
-let COLLAPSED_CARDS = new Set();
+   cards. v6.2.24 (item 2): cards are COLLAPSED BY DEFAULT — the
+   state is now the set of keys the user (or a just-finished
+   create/edit) has EXPANDED, keyed "serverId|proto|name" (like
+   SEL) so it survives re-renders. A card renders EXPANDED only
+   when its key is in this set: right after its key was newly
+   created (submitAddKey) or edited (submitEdit), or after the
+   user tapped Show. Renew / Swap / Delete / Move never add to
+   it. A deleted key's entry dies with it (applyKeyPatch), so a
+   later key with the same name still starts collapsed. The card
+   itself has NO onclick navigation on the server page (only the
+   search cards navigate onclick), but Hide/Show still
+   stopPropagation, so a tap on them can never navigate even if a
+   card-level handler is added later. */
+let EXPANDED_CARDS = new Set();
 function cardCollapseKey(serverId, proto, name) {
   return serverId + '|' + proto + '|' + name;
+}
+function markCardExpanded(serverId, proto, name) {
+  EXPANDED_CARDS.add(cardCollapseKey(serverId, proto, name));
 }
 function toggleCardCollapse(btn, serverId, name, proto) {
   if (btn && btn.blur) btn.blur();
   const k = cardCollapseKey(serverId, proto, name);
-  if (COLLAPSED_CARDS.has(k)) COLLAPSED_CARDS.delete(k);
-  else COLLAPSED_CARDS.add(k);
+  if (EXPANDED_CARDS.has(k)) EXPANDED_CARDS.delete(k);
+  else EXPANDED_CARDS.add(k);
   renderClients();
 }
 /* v6.2.18 (item 7): message clocks — 12-hour times like the
@@ -961,7 +973,7 @@ function startMsgThreadPoll() {
     try {
       const j = await api('/api/messages/thread/' +
         encodeURIComponent(MSG_STATE.key));
-      renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0);
+      renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0, j.pinned || null);
       MSG_TYPING = !!j.peer_typing;
       updateMsgTyping();
     } catch (e) { /* a failed tick just tries again in 3s */ }
@@ -1098,6 +1110,7 @@ async function refreshMsgBadge() {
 }
 let MSG_THREADS = {};
 let MSG_PEERS = [];
+let MSG_PEERS_SIG = ''; // last rendered peer-list signature (v6.2.24 item 13)
 async function renderMsgPeers() {
   // v6.2.16 (item 5): who the caller may START a chat with — the
   // admin sees every reseller; a reseller sees KHP + their group
@@ -1108,6 +1121,18 @@ async function renderMsgPeers() {
   try {
     const j = await api('/api/messages/peers');
     MSG_PEERS = j.peers || [];
+    // v6.2.24 (item 13): unchanged-skip, like the thread list —
+    // the 30s poll rebuilt this list on EVERY tick (the list
+    // jumping/duplicating mid-refresh). Signature: peer names +
+    // presence (online/label). (typeof guard: frozen old harnesses
+    // extract this function without the sig variable.)
+    const sig = MSG_PEERS.map(function (p) {
+      return (p.username || p.display_name || '') + '|' +
+        (p.presence ? (p.presence.online ? '1' : '0') + ':' +
+          (p.presence.label || '') : '');
+    }).join('|');
+    if (typeof MSG_PEERS_SIG !== 'undefined' && sig === MSG_PEERS_SIG) return;
+    MSG_PEERS_SIG = sig;
     if (!MSG_PEERS.length) { wrap.innerHTML = ''; return; }
     wrap.innerHTML = '<div class="msg-sec-label">' +
       (IS_ADMIN ? 'Message a reseller' : 'Message') + '</div>' +
@@ -1122,49 +1147,77 @@ async function renderMsgPeers() {
           (p.presence.online ? 'online' : 'offline') + '"></span>' +
           esc(p.presence.label) + '</span>' : '') +
         '</span></button>').join('');
-  } catch (e) { wrap.innerHTML = ''; }
+  } catch (e) {
+    // v6.2.24 (item 13): clear the sig with the list, so the next
+    // successful poll re-renders instead of skipping on a stale sig.
+    MSG_PEERS_SIG = '';
+    wrap.innerHTML = '';
+  }
 }
 async function renderMsgThreads() {
   const list = document.getElementById('msg-thread-list');
   if (!list) return;
   await renderMsgPeers();
-  try {
-    const j = await api('/api/messages/threads');
-    const threads = j.threads || [];
-    MSG_THREADS = {};
-    threads.forEach(t => { MSG_THREADS[t.key] = t; });
-    if (!threads.length) {
-      MSG_THREADS_SIG = '';
-      list.innerHTML = '<div class="msg-empty">' +
-        (IS_ADMIN ? 'No messages yet.' : 'No messages yet — tap below to message KHP.') + '</div>' +
-        (IS_ADMIN ? '' : '<button type="button" class="btn block" onclick="openNewKHPThread()">Message KHP</button>');
-      return;
+  // v6.2.24 (item 13): retry the threads fetch ONCE (~1s) before
+  // showing the error. A single failed tick used to wipe the whole
+  // list, and the old catch never cleared MSG_THREADS_SIG — so the
+  // next successful refresh with unchanged data hit the early
+  // return below and left the stale "Could not load messages" on
+  // screen forever. While the retry runs, the last good list stays
+  // visible (innerHTML is only touched once the retry fails too).
+  let j = null;
+  let lastErr = null;
+  for (let _attempt = 0; _attempt < 2; _attempt++) {
+    try {
+      j = await api('/api/messages/threads');
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (_attempt === 0) {
+        await new Promise(function (res) { setTimeout(res, 1000); });
+      }
     }
-    // v6.2.18 (item 8): skip the rewrite when the list is
-    // unchanged — the 30s poll rebuilt it every tick (same jump
-    // as the thread view). v6.2.18 (item 7): each row shows the
-    // last message AND its time under the (green) name.
-    // (typeof guard for fmtMsgTimeShort: the frozen v6.2.17
-    // harness extracts this function without the new helper.)
-    const _short = typeof fmtMsgTimeShort === 'function' ? fmtMsgTimeShort : function () { return ''; };
-    const sig = threads.map(t => t.key + ':' + t.last_at + ':' +
-      (t.unread || 0)).join('|');
-    if (typeof MSG_THREADS_SIG !== 'undefined' && sig === MSG_THREADS_SIG) return;
-    MSG_THREADS_SIG = sig;
-    // v6.2.21 (item 9): the section heading is "CHAT LISTS" (was
-    // "Chats") — the user asked for that wording; the blue-box
-    // styling comes from .msg-sec-label. The frozen v6.2.16
-    // harness still pins "Chats" — classified intentional in the
-    // v6.2.21 suite.
-    list.innerHTML = '<div class="msg-sec-label">CHAT LISTS</div>' + threads.map(t =>
-      '<button type="button" class="msg-thread-row" onclick="openMsgThread(\'' + esc(t.key) + '\')">' +
-      '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(t.title) + '</span><br>' +
-      '<span class="msg-thread-preview">' + esc(t.last_sender) + ': ' + esc(t.last_body) + ' • ' + _short(t.last_at) + '</span></span>' +
-      (t.unread ? '<span class="msg-unread">' + (t.unread > 99 ? '99+' : t.unread) + '</span>' : '') +
-      '</button>').join('');
-  } catch (e) {
-    list.innerHTML = '<div class="msg-empty">Could not load messages: ' + esc(e.message) + '</div>';
   }
+  if (lastErr) {
+    // The sig is cleared with the error, so the next successful
+    // refresh always re-renders — even when the data is unchanged.
+    MSG_THREADS_SIG = '';
+    list.innerHTML = '<div class="msg-empty">Could not load messages: ' + esc(lastErr.message) + '</div>';
+    return;
+  }
+  const threads = j.threads || [];
+  MSG_THREADS = {};
+  threads.forEach(t => { MSG_THREADS[t.key] = t; });
+  if (!threads.length) {
+    MSG_THREADS_SIG = '';
+    list.innerHTML = '<div class="msg-empty">' +
+      (IS_ADMIN ? 'No messages yet.' : 'No messages yet — tap below to message KHP.') + '</div>' +
+      (IS_ADMIN ? '' : '<button type="button" class="btn block" onclick="openNewKHPThread()">Message KHP</button>');
+    return;
+  }
+  // v6.2.18 (item 8): skip the rewrite when the list is
+  // unchanged — the 30s poll rebuilt it every tick (same jump
+  // as the thread view). v6.2.18 (item 7): each row shows the
+  // last message AND its time under the (green) name.
+  // (typeof guard for fmtMsgTimeShort: the frozen v6.2.17
+  // harness extracts this function without the new helper.)
+  const _short = typeof fmtMsgTimeShort === 'function' ? fmtMsgTimeShort : function () { return ''; };
+  const sig = threads.map(t => t.key + ':' + t.last_at + ':' +
+    (t.unread || 0)).join('|');
+  if (typeof MSG_THREADS_SIG !== 'undefined' && sig === MSG_THREADS_SIG) return;
+  MSG_THREADS_SIG = sig;
+  // v6.2.21 (item 9): the section heading is "CHAT LISTS" (was
+  // "Chats") — the user asked for that wording; the blue-box
+  // styling comes from .msg-sec-label. The frozen v6.2.16
+  // harness still pins "Chats" — classified intentional in the
+  // v6.2.21 suite.
+  list.innerHTML = '<div class="msg-sec-label">CHAT LISTS</div>' + threads.map(t =>
+    '<button type="button" class="msg-thread-row" onclick="openMsgThread(\'' + esc(t.key) + '\')">' +
+    '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(t.title) + '</span><br>' +
+    '<span class="msg-thread-preview">' + esc(t.last_sender) + ': ' + esc(t.last_body) + ' • ' + _short(t.last_at) + '</span></span>' +
+    (t.unread ? '<span class="msg-unread">' + (t.unread > 99 ? '99+' : t.unread) + '</span>' : '') +
+    '</button>').join('');
 }
 function backToMsgList() {
   // v6.2.19 (items 1+2, reload-restore fix): only FORGET the stored
@@ -1252,6 +1305,10 @@ async function openMsgThread(key) {
   if (inputRow) inputRow.style.display = writable ? '' : 'none';
   if (msgList) msgList.innerHTML = '<div class="spin">Loading…</div>';
   MSG_LIST_SIG = ''; // v6.2.18 (item 8): fresh open re-renders
+  // v6.2.24 (item 10): long-press sheet binds once (delegation on
+  // #msg-list); a reply draft never survives a thread change.
+  if (typeof bindMsgLongPress === 'function') bindMsgLongPress();
+  if (typeof clearMsgReply === 'function') clearMsgReply();
   // v6.2.18 (item 7): 3s poll for typing + new msgs (guarded for
   // the frozen v6.2.17 harness, which lacks the poll helper).
   if (typeof startMsgThreadPoll === 'function') startMsgThreadPoll();
@@ -1290,7 +1347,7 @@ async function openMsgThread(key) {
           esc(j.peer_presence.label) + '</span>';
       } else { st.hidden = true; st.innerHTML = ''; }
     }
-    renderMsgList(j.messages || [], j.peer_last_read_at || 0, true, j.peer_last_delivered_id || 0);
+    renderMsgList(j.messages || [], j.peer_last_read_at || 0, true, j.peer_last_delivered_id || 0, j.pinned || null);
     // v6.2.19 (item 2): a reload restores the exact scroll position
     // the user was reading at (scrolled-up stays scrolled-up); a
     // fresh open pins to the bottom (the true above). Consumed once.
@@ -1396,7 +1453,7 @@ function linkifyText(s) {
     return '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>' + tail;
   });
 }
-function renderMsgList(messages, peerLastReadAt, scrollToBottom, peerLastDeliveredId) {
+function renderMsgList(messages, peerLastReadAt, scrollToBottom, peerLastDeliveredId, pinned) {
   const msgList = document.getElementById('msg-list');
   if (!msgList) return;
   // v6.2.18 (item 7/8): the new helpers below are separate
@@ -1422,9 +1479,22 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom, peerLastDeliver
   // id) — any new message, or a Seen/Delivered change, still
   // re-renders.
   const last = messages.length ? messages[messages.length - 1] : null;
+  // v6.2.24 (item 10): reactions / replies / the pin change the
+  // render without changing the last message — fold them into the
+  // signature, or the skip below would swallow a reaction tap.
+  let _reactSig = '';
+  for (let _ri = 0; _ri < messages.length; _ri++) {
+    const _rm = messages[_ri];
+    if ((_rm.reactions && _rm.reactions.length) || _rm.reply_to) {
+      _reactSig += _rm.id + ':' +
+        ((_rm.reactions || []).map(function (r) { return r.emoji + r.count + (r.mine ? 'm' : ''); }).join(',')) +
+        ':' + (_rm.reply_to ? _rm.reply_to.id : 0) + ';';
+    }
+  }
   const sig = messages.length + ':' +
     (last ? last.id + ':' + last.created_at : '0') + ':' +
-    (peerLastReadAt || 0) + ':' + (peerLastDeliveredId || 0);
+    (peerLastReadAt || 0) + ':' + (peerLastDeliveredId || 0) + ':' +
+    (pinned ? pinned.id : 0) + ':' + _reactSig;
   if (typeof MSG_LIST_SIG !== 'undefined' && sig === MSG_LIST_SIG) { _typing(); return; }
   // Capture the scroll position BEFORE the rebuild: a user at (or
   // near) the bottom follows new messages down; a user reading
@@ -1463,7 +1533,21 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom, peerLastDeliver
   // time INSIDE the bubble, a "Today" date separator when the day
   // changes, photo messages as images. The sender name line is
   // gone (the avatar identifies the sender, like the sample).
+  // v6.2.24 (W3, items 10-11): the rendered messages + pin are
+  // kept for the long-press sheet (mine vs theirs, pinned state).
+  // (typeof guards: the frozen old harnesses extract this function
+  // without the v6.2.24 block, so the lets may not exist there.)
+  if (typeof MSG_LAST_MESSAGES !== 'undefined') MSG_LAST_MESSAGES = messages;
+  if (typeof MSG_LAST_PINNED !== 'undefined') MSG_LAST_PINNED = pinned || null;
   let html = '';
+  // v6.2.24 (item 10): the pinned message — a bar under the
+  // thread header (the list sits right under it), tap scrolls to
+  // the message.
+  if (pinned) {
+    html += '<div class="msg-pinned-bar" onclick="scrollToMsg(' + pinned.id + ')">' +
+      '<span class="msg-pinned-pin">📌</span><span class="msg-pinned-text"><b>' +
+      esc(pinned.sender_name) + ':</b> ' + esc(pinned.body) + '</span></div>';
+  }
   let lastDay = '';
   messages.forEach((m, i) => {
     const day = _dayKey(m.created_at);
@@ -1471,6 +1555,14 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom, peerLastDeliver
       html += '<div class="msg-date-sep"><span>' +
         esc(_dayLabel(m.created_at)) + '</span></div>';
       lastDay = day;
+    }
+    // v6.2.24 (item 11): a missed call is a CENTRED grey row — no
+    // bubble, no avatar, no long-press menu (no data-mid, so the
+    // sheet can never open on it).
+    if (m.msg_kind === 'missed_call') {
+      html += '<div class="msg-missed"><span>☎ Missed voice call — ' +
+        _clock(m.created_at) + '</span></div>';
+      return;
     }
     const mine = m.sender === BODY_USER;
     let media = '';
@@ -1488,14 +1580,26 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom, peerLastDeliver
         '<span>&#11015;</span><span>' + esc(m.attach_name || 'File') + '</span></a>';
     }
     const text = m.body ? '<div>' + linkifyText(m.body) + '</div>' : '';
-    html += '<div class="msg-row ' + (mine ? 'mine' : 'theirs') + '">' +
+    // v6.2.24 (item 10): the reply quote above the bubble.
+    const quote = m.reply_to ?
+      '<div class="msg-quote"><b>' + esc(m.reply_to.sender_name) + ':</b> ' +
+      esc(m.reply_to.body) + '</div>' : '';
+    // v6.2.24 (item 10): reaction chips under the bubble — tap
+    // toggles your reaction with that emoji.
+    const reacts = (m.reactions && m.reactions.length) ?
+      '<div class="msg-reactions">' + m.reactions.map(function (r) {
+        return '<button type="button" class="msg-react-chip' + (r.mine ? ' mine' : '') +
+          '" onclick="toggleMsgReaction(' + m.id + ', \'' + r.emoji + '\')">' +
+          r.emoji + ' ' + r.count + '</button>';
+      }).join('') + '</div>' : '';
+    html += '<div class="msg-row ' + (mine ? 'mine' : 'theirs') + '" data-mid="' + m.id + '">' +
       (mine ? '' : '<span class="msg-avatar">' +
         esc(_avatar(m.sender_name)) + '</span>') +
-      '<div class="msg-bubble-wrap">' +
+      '<div class="msg-bubble-wrap">' + quote +
       '<div class="msg-bubble ' + (mine ? 'mine' : 'theirs') + '">' +
       media + text +
       '<span class="msg-bubble-time">' + _clock(m.created_at) +
-      '</span></div>' +
+      '</span></div>' + reacts +
       (i === seenIdx ? '<div class="msg-seen">Seen</div>' :
         (i === deliveredIdx ? '<div class="msg-delivered">Delivered</div>' : '')) +
       '</div></div>';
@@ -1521,6 +1625,168 @@ function renderMsgList(messages, peerLastReadAt, scrollToBottom, peerLastDeliver
   // reload restores it. (typeof guard: the frozen old harnesses
   // extract this function without the persist helper.)
   if (typeof persistMsgScroll === 'function') persistMsgScroll();
+}
+/* v6.2.24 (W3, items 10-11): long-press a message -> Reply /
+   Reaction / Pin / Delete for me / Delete for everyone, plus the
+   missed-call row. One block, like the v6.2.22 call block below:
+   the sheet + reply bar are created in JS (no template change),
+   the long-press binds once by delegation on #msg-list (the list
+   innerHTML is rebuilt on every render, so per-row listeners
+   would die with it). Missed-call rows carry no data-mid, so the
+   sheet can never open on them. */
+const MSG_REACT_EMOJIS = ['❤️', '😂', '👍', '😮', '😢', '🙏'];
+let MSG_LAST_MESSAGES = []; // last rendered thread (sheet lookups)
+let MSG_LAST_PINNED = null; // the thread's pinned message, if any
+let MSG_REPLY = null; // {id, sender_name, body} — the reply draft
+let MSG_LP_BOUND = false; // long-press listeners bound once
+let MSG_LP_TIMER = null;
+let MSG_LP_MID = null;
+function bindMsgLongPress() {
+  if (MSG_LP_BOUND) return;
+  const list = document.getElementById('msg-list');
+  if (!list) return;
+  MSG_LP_BOUND = true;
+  const rowOf = function (ev) {
+    const t = ev.target;
+    if (!t || !t.closest) return null;
+    return t.closest('.msg-row[data-mid]');
+  };
+  // 500ms hold opens the sheet; any move or lift cancels it.
+  list.addEventListener('touchstart', function (ev) {
+    const row = rowOf(ev);
+    if (!row) return;
+    MSG_LP_MID = row.getAttribute('data-mid');
+    clearTimeout(MSG_LP_TIMER);
+    MSG_LP_TIMER = setTimeout(function () {
+      if (MSG_LP_MID) openMsgActionSheet(MSG_LP_MID);
+    }, 500);
+  }, {passive: true});
+  list.addEventListener('touchmove', function () {
+    MSG_LP_MID = null;
+    clearTimeout(MSG_LP_TIMER);
+  }, {passive: true});
+  list.addEventListener('touchend', function () {
+    clearTimeout(MSG_LP_TIMER);
+  }, {passive: true});
+  // Desktop: right-click opens the same sheet.
+  list.addEventListener('contextmenu', function (ev) {
+    const row = rowOf(ev);
+    if (!row) return;
+    try { ev.preventDefault(); } catch (e) {}
+    openMsgActionSheet(row.getAttribute('data-mid'));
+  });
+}
+function ensureMsgActionSheet() {
+  let sheet = document.getElementById('msg-action-sheet');
+  if (!sheet) {
+    sheet = document.createElement('div');
+    sheet.id = 'msg-action-sheet';
+    sheet.hidden = true;
+    document.body.appendChild(sheet);
+    const back = document.createElement('div');
+    back.id = 'msg-action-backdrop';
+    back.hidden = true;
+    back.onclick = closeMsgActionSheet;
+    document.body.appendChild(back);
+  }
+  return sheet;
+}
+function openMsgActionSheet(mid) {
+  const m = (MSG_LAST_MESSAGES || []).filter(function (x) { return String(x.id) === String(mid); })[0];
+  if (!m) return;
+  const sheet = ensureMsgActionSheet();
+  const back = document.getElementById('msg-action-backdrop');
+  const mine = m.sender === BODY_USER;
+  const isPinned = MSG_LAST_PINNED && String(MSG_LAST_PINNED.id) === String(mid);
+  const reacts = MSG_REACT_EMOJIS.map(function (e) {
+    return '<button type="button" class="msg-sheet-emoji" onclick="sheetReact(' + m.id + ', \'' + e + '\')">' + e + '</button>';
+  }).join('');
+  sheet.innerHTML = '<div class="msg-sheet">' +
+    '<div class="msg-sheet-reacts">' + reacts + '</div>' +
+    '<button type="button" class="msg-sheet-btn" onclick="setMsgReply(' + m.id + ')">↩ Reply</button>' +
+    '<button type="button" class="msg-sheet-btn" onclick="pinMsg(' + m.id + ', ' + (!isPinned) + ')">' +
+    (isPinned ? '📌 Unpin' : '📌 Pin') + '</button>' +
+    '<button type="button" class="msg-sheet-btn" onclick="deleteMsg(' + m.id + ', \'me\')">Delete for me</button>' +
+    (mine ? '<button type="button" class="msg-sheet-btn msg-sheet-danger" onclick="deleteMsg(' + m.id + ', \'everyone\')">Delete for everyone</button>' : '') +
+    '<button type="button" class="msg-sheet-btn" onclick="closeMsgActionSheet()">Cancel</button>' +
+    '</div>';
+  sheet.hidden = false;
+  if (back) back.hidden = false;
+}
+function closeMsgActionSheet() {
+  const sheet = document.getElementById('msg-action-sheet');
+  if (sheet) sheet.hidden = true;
+  const back = document.getElementById('msg-action-backdrop');
+  if (back) back.hidden = true;
+}
+function sheetReact(mid, emoji) {
+  closeMsgActionSheet();
+  toggleMsgReaction(mid, emoji);
+}
+async function toggleMsgReaction(mid, emoji) {
+  try {
+    await api('/api/messages/' + mid + '/react', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({emoji: emoji})});
+    refreshMsgThread();
+  } catch (e) { toast('Reaction failed: ' + e.message); }
+}
+async function pinMsg(mid, pin) {
+  closeMsgActionSheet();
+  try {
+    await api('/api/messages/' + mid + '/pin', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({pin: !!pin})});
+    refreshMsgThread();
+  } catch (e) { toast('Pin failed: ' + e.message); }
+}
+async function deleteMsg(mid, scope) {
+  closeMsgActionSheet();
+  try {
+    await api('/api/messages/' + mid + '/delete', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({scope: scope})});
+    refreshMsgThread();
+  } catch (e) { toast('Delete failed: ' + e.message); }
+}
+function scrollToMsg(mid) {
+  const list = document.getElementById('msg-list');
+  if (!list) return;
+  const row = list.querySelector('[data-mid="' + mid + '"]');
+  if (row && row.scrollIntoView) {
+    try { row.scrollIntoView({behavior: 'smooth', block: 'center'}); } catch (e) { row.scrollIntoView(); }
+  }
+}
+function ensureMsgReplyBar() {
+  let bar = document.getElementById('msg-reply-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'msg-reply-bar';
+    bar.className = 'msg-reply-bar';
+    bar.hidden = true;
+    const row = document.getElementById('msg-input-row');
+    if (row && row.parentNode) row.parentNode.insertBefore(bar, row);
+  }
+  return bar;
+}
+function setMsgReply(mid) {
+  const m = (MSG_LAST_MESSAGES || []).filter(function (x) { return String(x.id) === String(mid); })[0];
+  closeMsgActionSheet();
+  if (!m) return;
+  MSG_REPLY = {id: m.id, sender_name: m.sender_name,
+    body: (m.body || '').slice(0, 100)};
+  const bar = ensureMsgReplyBar();
+  bar.innerHTML = '<span class="msg-reply-text"><b>Replying to ' +
+    esc(m.sender_name) + ':</b> ' + esc(MSG_REPLY.body) + '</span>' +
+    '<button type="button" class="msg-reply-x" onclick="clearMsgReply()" aria-label="Cancel reply">×</button>';
+  bar.hidden = false;
+  const inp = document.getElementById('msg-input');
+  if (inp) inp.focus();
+}
+function clearMsgReply() {
+  MSG_REPLY = null;
+  const bar = document.getElementById('msg-reply-bar');
+  if (bar) bar.hidden = true;
 }
 /* v6.2.16 (items 6-7): photo/video attach + emoji picker. The
    picked file rides with the caption in one multipart POST to
@@ -1621,7 +1887,8 @@ function fmtFileSize(n) {
 }
 /* v6.2.20 (items g/h) + v6.2.21 (items 3-6): the composer's +
    menu + the growing box. The + button opens Photo / Video /
-   File / Audio — one hidden file input PER kind now (v6.2.21
+   File / Audio — one visually-hidden (offscreen, v6.2.24 item 12)
+   file input PER kind now (v6.2.21
    item 5: Android Chrome ignores an accept changed in JS, so
    each accept is fixed in the template HTML); Audio starts voice
    recording instead of file-picking. The box is a textarea that
@@ -1682,9 +1949,12 @@ function pickAttach(kind) {
   // (typeof guard: the frozen v6.2.20 harness extracts this
   // function without startVoiceRecording.)
   if (kind === 'audio') { if (typeof startVoiceRecording === 'function') startVoiceRecording(); return; }
-  // v6.2.21 (item 5): separate hidden inputs, one per kind —
-  // the accept is fixed in the template HTML; this only clicks
-  // the matching one. ('msg-file' is the pre-6.2.21 fallback.)
+  // v6.2.21 (item 5): separate visually-hidden inputs, one per
+  // kind — the accept is fixed in the template HTML; this only
+  // clicks the matching one. v6.2.24 (item 12): the inputs are
+  // offscreen, NOT display:none, so the programmatic click opens
+  // the system picker on Android Chrome. ('msg-file' is the
+  // pre-6.2.21 fallback.)
   const id = kind === 'photo' ? 'msg-file-photo'
     : kind === 'video' ? 'msg-file-video' : 'msg-file-file';
   const inp = document.getElementById(id) ||
@@ -1821,7 +2091,7 @@ async function sendVoiceBlob() {
     // function without the persist helper.)
     if (typeof persistMsgThread === 'function') persistMsgThread();
     const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
-    renderMsgList(j2.messages || [], j2.peer_last_read_at || 0);
+    renderMsgList(j2.messages || [], j2.peer_last_read_at || 0, undefined, j2.peer_last_delivered_id || 0, j2.pinned || null);
     // (typeof guard: see sendMsg — the same frozen-harness reason.)
     if (typeof updateMsgTyping === 'function') {
       MSG_TYPING = !!j2.peer_typing;
@@ -1896,18 +2166,25 @@ async function sendMsg() {
         sentFiles++;
       }
     } else {
+      // v6.2.24 (item 10): a reply draft rides as reply_to.
+      const _payload = {peer: peer, body: body};
+      if (typeof MSG_REPLY !== 'undefined' && MSG_REPLY) {
+        _payload.reply_to = MSG_REPLY.id;
+      }
       j = await api('/api/messages/send', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({peer: peer, body: body})});
+        body: JSON.stringify(_payload)});
     }
     clearMsgFile();
+    // v6.2.24 (item 10): a sent reply clears the draft.
+    if (typeof clearMsgReply === 'function') clearMsgReply();
     if (j.key) MSG_STATE.key = j.key;
     // v6.2.19 (item 2): the first send fixes the thread's real key
     // (a fresh thread starts with a derived key) — store it, so a
     // reload after sending still restores this thread.
     if (typeof persistMsgThread === 'function') persistMsgThread();
     const j2 = await api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key));
-    renderMsgList(j2.messages || [], j2.peer_last_read_at || 0, undefined, j2.peer_last_delivered_id || 0);
+    renderMsgList(j2.messages || [], j2.peer_last_read_at || 0, undefined, j2.peer_last_delivered_id || 0, j2.pinned || null);
     // v6.2.18 (item 7): typing state from the thread fetch.
     // (typeof guard: the frozen v6.2.16/17 harnesses extract sendMsg
     // without updateMsgTyping — an unguarded call would throw here,
@@ -1931,7 +2208,7 @@ function startMsgTimer() {
     if (view && !view.hidden) {
       if (MSG_STATE.key && MSG_STATE.key !== 'admin|KHP') {
         api('/api/messages/thread/' + encodeURIComponent(MSG_STATE.key))
-          .then(j => renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0)).catch(() => {});
+          .then(j => renderMsgList(j.messages || [], j.peer_last_read_at || 0, undefined, j.peer_last_delivered_id || 0, j.pinned || null)).catch(() => {});
       } else if (!MSG_STATE.key) {
         renderMsgThreads();
       }
@@ -2190,7 +2467,7 @@ function renderServersByOwner(el, list, f) {
     (persons[a][0].owner_display || a).localeCompare(persons[b][0].owner_display || b));
   let html = '';
   // a filter hides a top group with no matches (like country groups)
-  if (mine.length || !f) html += ownerGroupHtml('owner:admin', 'MY SERVERS', mine, f, null);
+  if (mine.length || !f) html += ownerGroupHtml('owner:admin', 'MINE', mine, f, null);
   if (others.length || !f) html += ownerGroupHtml('group:other', "OTHERS'", others, f,
     personOrder.map(o => ({owner: o, servers: persons[o]})));
   // v6.1.2: TOTAL sections below the owner groups (admin only) — the
@@ -2735,7 +3012,7 @@ function totalSoldBoxHtml() {
   let html = '<div class="tsold-box">' +
     '<div class="sec-head sold-head' + (open ? ' sold-open' : '') +
     '" onclick="toggleTotalSoldBox(event)">' +
-    '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">TOTAL TODAY\'S SOLD KEY</span>' +
+    '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">T TODAY SOLD KEY</span>' +
     (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
     '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewTotalSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
@@ -3353,11 +3630,20 @@ async function toggleMovePicker(btn, serverId, name) {
 function movePickerHtml(serverId, name) {
   // The caller's OWN servers (the /api/servers list is already
   // scoped server-side: admin sees all, a reseller only theirs).
+  // v6.2.24 (item 1): only the SOURCE server's owner's servers —
+  // a move never crosses owners. If the source owner cannot be
+  // determined (lookup miss), leave the list unfiltered: the
+  // backend still enforces the same-owner rule, so a move is
+  // never broken entirely by a frontend lookup miss.
+  const src = (MOVE_SERVERS || []).find(s => s.id === serverId);
+  const srcOwner = src ? src.owner : undefined;
+  const servers = srcOwner === undefined ? (MOVE_SERVERS || [])
+    : (MOVE_SERVERS || []).filter(s => s.owner === srcOwner);
   // The server NAME rides in small muted text after the country —
   // an owner can hold several servers in one country, and bare
   // "SG — Singapore" rows would be identical. The current server
   // is greyed out and disabled ("Current server").
-  const rows = (MOVE_SERVERS || []).map(s => {
+  const rows = servers.map(s => {
     const cur = s.id === serverId;
     const code = (s.country || '').toUpperCase();
     const n = esc(name).replace(/'/g, "\\'");
@@ -3821,6 +4107,12 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
   if (typeof ALL_CLIENTS !== 'undefined' && document.getElementById('client-list')) {
     if (patch.remove) {
       ALL_CLIENTS = ALL_CLIENTS.filter(c => c.name !== oldName);
+      // v6.2.24 (item 2): a deleted key's expanded state dies
+      // with it, so a later key with the same name starts collapsed.
+      EXPANDED_CARDS.forEach(k => {
+        if (k.startsWith(serverId + '|') && k.endsWith('|' + oldName))
+          EXPANDED_CARDS.delete(k);
+      });
     } else {
       // v4: match the OLD name first; if the list was already refreshed to
       // the NEW name (rename landed before this patch), update that row
@@ -4279,10 +4571,11 @@ function renderClients() {
       // 7c spec + C1 sample, 3 rows of 3, win): row 1 links,
       // row 2 Renew/Sub-info/Disable, row 3 Edit/Delete/Hide.
       // Hide collapses the card (item 7c): the .actions grid hides
-      // and a slim full-width "▼ Show buttons" strip appears under
-      // the bar; the card ends there until Show restores it.
+      // and a small "▼ Show" pill appears at the right under the
+      // bar (v6.2.24 item 3); the card ends there until Show
+      // restores it.
       const collapsed =
-        COLLAPSED_CARDS.has(cardCollapseKey(c.server_id, proto, c.name));
+        !EXPANDED_CARDS.has(cardCollapseKey(c.server_id, proto, c.name));
       const copyBtns =
         (proto !== 'vless'
           ? '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this)">Outline</button>'
@@ -4313,7 +4606,7 @@ function renderClients() {
       // Hidden with the grid when the card is collapsed (CSS).
       '<button class="btn move-btn" onclick="event.stopPropagation();toggleMovePicker(this, ' + c.server_id + ', \'' + n + '\')">Change Server</button>' +
       '<div class="move-picker"></div>' +
-      '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show buttons</button></div>';
+      '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>';
     }).join('');
   }
   // v6.2.5 (item 2): the searched key flashes once and scrolls into
@@ -4708,6 +5001,11 @@ async function submitEdit(serverId, name, btn, proto) {
       toast('Updated • ' + j.gb + ' GB • exp ' + j.expiry_h);
       closeActionModal();
     }
+    // v6.2.24 (item 2): an EDITED key renders EXPANDED — its new
+    // name carries the state, the old name's entry dies with the
+    // rename (a rename is still the same key, so it stays open).
+    EXPANDED_CARDS.delete(cardCollapseKey(serverId, proto, name));
+    markCardExpanded(serverId, proto, j.name);
     // v6.2.18 (item 1): an Edit that EXTENDS the expiry is a
     // renewal — the server stamps renewed_at, and the badge lights
     // here at once. Compare the name-encoded dates (ISO sorts).
@@ -4795,6 +5093,8 @@ async function submitAddKey() {
     // v4: the new key appears at the top AT ONCE (Newest sort + NEW badge)
     // — no waiting for a full list re-fetch.
     // v6.1.5: new keys (either protocol) join the MERGED list.
+    // v6.2.24 (item 2): a JUST-CREATED key renders EXPANDED — every
+    // other card stays collapsed (the default).
     if (typeof ALL_CLIENTS !== 'undefined') {
       ALL_CLIENTS.unshift({
         name: j.name, server_id: SERVER_ID, status: 'active', enable: true,
@@ -4803,6 +5103,7 @@ async function submitAddKey() {
         created_at: j.created_at || Math.floor(Date.now() / 1000),
         is_new: true, protocol: proto,
       });
+      markCardExpanded(SERVER_ID, proto, j.name);
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
       resetListToNewest();
       renderClients();
@@ -5886,9 +6187,14 @@ async function pollCalls() {
         return;
       }
       if (st === 'ended') {
-        const wasLive = CALL.state === 'incall' || CALL.state === 'outgoing';
+        // v6.2.24 (item 11): the call ended while still ringing
+        // (never accepted) — that is a missed call, not a plain
+        // "Call ended". An in-call hang-up keeps "Call ended".
+        const wasRinging = CALL.state === 'outgoing';
+        const wasLive = CALL.state === 'incall';
         _callTeardown();
-        if (wasLive) toast('Call ended');
+        if (wasRinging) toast('Missed call');
+        else if (wasLive) toast('Call ended');
         return;
       }
       if (st === 'accepted' && CALL.state === 'outgoing') {
@@ -5922,6 +6228,20 @@ async function startCallFromThread() {
     const j = await api('/api/calls/start', {method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({peer: peer})});
+    // v6.2.24 (item 11): the callee is offline — the server ended
+    // the call at once and left a missed-call row in the thread.
+    // No overlay, no offer: stop the mic we just opened and say so.
+    if (j.missed) {
+      try {
+        if (stream && stream.getTracks) {
+          stream.getTracks().forEach(function (tr) { try { tr.stop(); } catch (e) {} });
+        }
+      } catch (e) {}
+      CALL.id = null; CALL.state = 'idle';
+      hideCallOverlay();
+      toast('Missed call');
+      return;
+    }
     CALL.id = j.call.id; CALL.peer = peer; CALL.peerName = title;
     CALL.stream = stream; CALL.state = 'outgoing';
     CALL.lastSignalId = 0; CALL.muted = false;
