@@ -56,7 +56,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.23"
+APP_VERSION = "6.2.24"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -419,6 +419,45 @@ def _ensure_message_attach_cols(db):
                        % (col, ddl))
 
 
+# v6.2.24 (W3, items 10-11): message replies / reactions / pins /
+# per-user hides + the missed-call kind. Same self-heal shape as
+# _ensure_message_attach_cols above: CREATE TABLE IF NOT EXISTS for
+# the new tables, ALTER TABLE ... ADD COLUMN when the column is
+# missing on panel_messages. Called from ensure_schema() and
+# init_db() right after _ensure_message_attach_cols.
+MSG_REACT_EMOJIS = ("❤️", "😂", "👍", "😮", "😢", "🙏")
+
+
+def _ensure_message_v6224(db):
+    cols = {r[1] for r in db.execute(
+        "PRAGMA table_info(panel_messages)").fetchall()}
+    for col, ddl in (("reply_to_id", "INTEGER"),
+                     ("msg_kind", "TEXT DEFAULT 'text'")):
+        if col not in cols:
+            db.execute("ALTER TABLE panel_messages ADD COLUMN %s %s"
+                       % (col, ddl))
+    # One reaction per user per message (same emoji toggles off,
+    # a different emoji replaces — see api_messages_react).
+    db.execute("""CREATE TABLE IF NOT EXISTS message_reactions (
+                      message_id INTEGER NOT NULL,
+                      username TEXT NOT NULL,
+                      emoji TEXT NOT NULL,
+                      PRIMARY KEY (message_id, username))""")
+    # ONE pin per thread — pinning replaces the thread's old pin.
+    db.execute("""CREATE TABLE IF NOT EXISTS message_pins (
+                      thread_key TEXT NOT NULL,
+                      message_id INTEGER NOT NULL,
+                      pinned_by TEXT NOT NULL,
+                      pinned_at INTEGER NOT NULL,
+                      PRIMARY KEY (thread_key, message_id))""")
+    # Delete-for-me: the message stays for the other side.
+    db.execute("""CREATE TABLE IF NOT EXISTS message_hidden (
+                      thread_key TEXT NOT NULL,
+                      message_id INTEGER NOT NULL,
+                      username TEXT NOT NULL,
+                      PRIMARY KEY (thread_key, message_id, username))""")
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -458,6 +497,7 @@ def ensure_schema():
             db.execute("CREATE INDEX IF NOT EXISTS idx_messages_recip "
                        "ON panel_messages(recipient, is_read)")
             _ensure_message_attach_cols(db)
+            _ensure_message_v6224(db)
             db.execute("""CREATE TABLE IF NOT EXISTS message_reads (
                               thread_key TEXT NOT NULL,
                               username TEXT NOT NULL,
@@ -821,6 +861,7 @@ def init_db():
     db.execute("CREATE INDEX IF NOT EXISTS idx_messages_recip "
                "ON panel_messages(recipient, is_read)")
     _ensure_message_attach_cols(db)
+    _ensure_message_v6224(db)
     db.execute("""CREATE TABLE IF NOT EXISTS message_reads (
                       thread_key TEXT NOT NULL,
                       username TEXT NOT NULL,
@@ -2477,7 +2518,7 @@ def api_health():
         groups.setdefault(backend_key(s), []).append(s)
     firsts = [g[0] for g in groups.values()]
     results = {}
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=25) as pool:
         for full, h in zip(firsts, pool.map(
                 lambda s: server_health(s, force=force), firsts)):
             results[backend_key(full)] = h
@@ -2863,6 +2904,13 @@ def api_move_key(server_id, name):
     target, terr = _owned_server(target_id)
     if terr:
         return terr
+    # v6.2.24 (item 1): a move stays inside ONE owner's servers —
+    # the picker filters the same way, but the backend enforces it
+    # (a reseller can never move a key onto another owner's server,
+    # even by hand-crafting the request).
+    if source.get("owner") != target.get("owner"):
+        return jsonify({"ok": False,
+                        "error": "target is another owner's server"}), 403
     me = current_user()["username"]
     try:
         sclient = make_client(source)
@@ -3579,7 +3627,7 @@ def api_key_overview():
         backend_groups.setdefault(backend_key(s), []).append(s)
     backend_firsts = [g[0] for g in backend_groups.values()]
     scan_results = {}
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=25) as pool:
         for full, res in zip(backend_firsts,
                              pool.map(scan, backend_firsts)):
             scan_results[backend_key(full)] = res
@@ -4908,10 +4956,14 @@ _MSG_MIME = {("photo", "jpg"): "image/jpeg",
              ("audio", "aac"): "audio/aac"}
 
 
-def _msg_preview(body, attach_kind, attach_name=None):
+def _msg_preview(body, attach_kind, attach_name=None, msg_kind=None):
     """Thread-list preview: the caption when there is one, else the
     attachment type (a photo-only message previews as 'Photo').
-    A file-only message previews with its filename."""
+    A file-only message previews with its filename. A missed call
+    (v6.2.24 item 11) previews as '📞 Missed voice call' — the
+    stored body ('Missed voice call') never shows bare."""
+    if msg_kind == "missed_call":
+        return "📞 Missed voice call"
     if (body or "").strip():
         return body.strip()
     if attach_kind == "photo":
@@ -4925,12 +4977,26 @@ def _msg_preview(body, attach_kind, attach_name=None):
     return ""
 
 
-def _msg_row_json(r):
+def _msg_row_json(r, me=None, reactions_by_id=None, reply_by_id=None):
     """One panel_messages row -> the JSON a thread renders. attach_url
-    is present only when the row carries an attachment."""
+    is present only when the row carries an attachment. v6.2.24
+    (items 10-11): msg_kind ('text' | 'missed_call'), the reply
+    quote (reply_to, from reply_by_id) and the reaction chips
+    (reactions, from reactions_by_id — [{emoji, count, mine}]) ride
+    along when the caller passes the pre-fetched maps."""
     d = {"id": r["id"], "sender": r["sender"],
          "sender_name": _display_of(r["sender"]),
          "body": r["body"] or "", "created_at": r["created_at"]}
+    d["msg_kind"] = (r["msg_kind"] if "msg_kind" in r.keys()
+                     and r["msg_kind"] else "text")
+    if "reply_to_id" in r.keys() and r["reply_to_id"]:
+        tgt = (reply_by_id or {}).get(r["reply_to_id"])
+        if tgt:
+            d["reply_to"] = {
+                "id": tgt["id"], "sender_name": _display_of(tgt["sender"]),
+                "body": (tgt["body"] or "")[:100]}
+    if reactions_by_id is not None and me is not None:
+        d["reactions"] = reactions_by_id.get(r["id"], [])
     kind = r["attach_kind"] if "attach_kind" in r.keys() else None
     if kind in ("photo", "video", "audio", "file"):
         d["attach_kind"] = kind
@@ -4967,9 +5033,14 @@ def _thread_unread(db, key, username):
         "SELECT last_read_id FROM message_reads "
         "WHERE thread_key=? AND username=?", (key, username)).fetchone()
     last = row["last_read_id"] if row else 0
+    # v6.2.24 (item 10): a message hidden for me (delete-for-me)
+    # is not unread for me either.
     return db.execute(
         "SELECT COUNT(*) c FROM panel_messages WHERE thread_key=? "
-        "AND id>? AND sender<>?", (key, last, username)).fetchone()["c"]
+        "AND id>? AND sender<>? "
+        "AND id NOT IN (SELECT message_id FROM message_hidden "
+        "WHERE thread_key=? AND username=?)",
+        (key, last, username, key, username)).fetchone()["c"]
 
 
 def _mark_thread_read(db, key, username):
@@ -5300,12 +5371,18 @@ def api_messages_threads():
             continue
         if me["role"] != "admin" and me["username"] not in parts:
             continue
+        # v6.2.24 (item 10): the last VISIBLE message for the
+        # caller — a delete-for-me message is not the preview and
+        # must not set last_at either.
         last = db.execute(
             "SELECT id, sender, body, created_at, attach_kind, "
-            "attach_name "
+            "attach_name, msg_kind "
             "FROM panel_messages "
-            "WHERE thread_key=? ORDER BY id DESC LIMIT 1",
-            (k,)).fetchone()
+            "WHERE thread_key=? "
+            "AND id NOT IN (SELECT message_id FROM message_hidden "
+            "WHERE thread_key=? AND username=?) "
+            "ORDER BY id DESC LIMIT 1",
+            (k, k, me["username"])).fetchone()
         if not last:
             continue
         if me["username"] in parts:
@@ -5322,6 +5399,9 @@ def api_messages_threads():
                                              last["attach_kind"],
                                              last["attach_name"]
                                              if "attach_name" in last.keys()
+                                             else None,
+                                             last["msg_kind"]
+                                             if "msg_kind" in last.keys()
                                              else None),
                     "last_at": last["created_at"],
                     "last_sender": _display_of(last["sender"]),
@@ -5361,12 +5441,62 @@ def api_messages_thread(key):
     if me["role"] != "admin" and me["username"] not in parts:
         return jsonify({"ok": False, "error": "not your thread"}), 403
     db = get_db()
+    _ensure_message_v6224(db)
+    # v6.2.24 (item 10): messages hidden for the caller
+    # (delete-for-me) are not served to them at all.
     rows = db.execute(
         "SELECT id, sender, body, created_at, attach_kind, attach_path, "
-        "attach_name "
+        "attach_name, reply_to_id, msg_kind "
         "FROM panel_messages "
-        "WHERE thread_key=? ORDER BY id ASC LIMIT 500",
-        (key,)).fetchall()
+        "WHERE thread_key=? "
+        "AND id NOT IN (SELECT message_id FROM message_hidden "
+        "WHERE thread_key=? AND username=?) "
+        "ORDER BY id ASC LIMIT 500",
+        (key, key, me["username"])).fetchall()
+    # v6.2.24 (item 10): reactions for the served rows, one query
+    # (count per emoji + whether I reacted with it). ORDER BY
+    # rowid, not the (message_id, username) PK index — the chips
+    # show in first-reaction-first order, not username order.
+    reactions_by_id = {}
+    if rows:
+        ids = [r["id"] for r in rows]
+        for rr in db.execute(
+                "SELECT message_id, emoji, username FROM "
+                "message_reactions WHERE message_id IN (%s) "
+                "ORDER BY rowid" %
+                ",".join("?" * len(ids)), ids).fetchall():
+            lst = reactions_by_id.setdefault(rr["message_id"], [])
+            hit = next((x for x in lst if x["emoji"] == rr["emoji"]),
+                       None)
+            if hit is None:
+                hit = {"emoji": rr["emoji"], "count": 0, "mine": False}
+                lst.append(hit)
+            hit["count"] += 1
+            if rr["username"] == me["username"]:
+                hit["mine"] = True
+    # v6.2.24 (item 10): the quoted messages, one query.
+    reply_by_id = {}
+    rt_ids = sorted({r["reply_to_id"] for r in rows
+                     if "reply_to_id" in r.keys() and r["reply_to_id"]})
+    if rt_ids:
+        for rr in db.execute(
+                "SELECT id, sender, body FROM panel_messages "
+                "WHERE id IN (%s)" % ",".join("?" * len(rt_ids)),
+                rt_ids).fetchall():
+            reply_by_id[rr["id"]] = rr
+    # v6.2.24 (item 10): the thread's ONE pinned message, if any.
+    pinned = None
+    pin = db.execute(
+        "SELECT message_id FROM message_pins WHERE thread_key=?",
+        (key,)).fetchone()
+    if pin:
+        pr = db.execute(
+            "SELECT id, sender, body FROM panel_messages WHERE id=?",
+            (pin["message_id"],)).fetchone()
+        if pr:
+            pinned = {"id": pr["id"],
+                      "sender_name": _display_of(pr["sender"]),
+                      "body": (pr["body"] or "")[:100]}
     if request.args.get("read") == "1":
         _mark_thread_read(db, key, me["username"])
         db.commit()
@@ -5396,7 +5526,11 @@ def api_messages_thread(key):
                     "peer_last_delivered_at": peer_last_delivered_at,
                     "peer_presence": peer_presence_out,
                     "peer_typing": peer_typing_out,
-                    "messages": [_msg_row_json(r) for r in rows]})
+                    "pinned": pinned,
+                    "messages": [_msg_row_json(r, me["username"],
+                                               reactions_by_id,
+                                               reply_by_id)
+                                 for r in rows]})
 
 
 @app.route("/api/messages/read", methods=["POST"])
@@ -5448,10 +5582,29 @@ def api_messages_send():
                         "error": "cannot message this user"}), 403
     key = thread_key_for(me["username"], peer)
     db = get_db()
+    _ensure_message_v6224(db)
+    # v6.2.24 (item 10): an optional reply quote — the quoted
+    # message must exist IN THIS thread, else 400 (no quoting
+    # across threads, no quoting a deleted message).
+    reply_to = data.get("reply_to")
+    reply_to_id = None
+    if reply_to is not None:
+        try:
+            reply_to_id = int(reply_to)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False,
+                            "error": "bad reply_to"}), 400
+        tgt = db.execute(
+            "SELECT id FROM panel_messages WHERE id=? AND thread_key=?",
+            (reply_to_id, key)).fetchone()
+        if not tgt:
+            return jsonify({"ok": False,
+                            "error": "reply target not in this thread"}), 400
     cur = db.execute(
         "INSERT INTO panel_messages(thread_key, sender, recipient, "
-        "body, created_at, is_read) VALUES(?, ?, ?, ?, ?, 0)",
-        (key, me["username"], peer, body, int(time.time())))
+        "body, created_at, is_read, reply_to_id, msg_kind) "
+        "VALUES(?, ?, ?, ?, ?, 0, ?, 'text')",
+        (key, me["username"], peer, body, int(time.time()), reply_to_id))
     # v6.2.21 (item 10): sending in a thread proves you read it —
     # stamp the thread read here, before commit, or the sender's
     # own unread badge keeps counting every message sent before
@@ -5461,6 +5614,137 @@ def api_messages_send():
     _clear_typing(db, key, me["username"])
     db.commit()
     return jsonify({"ok": True, "id": cur.lastrowid, "key": key})
+
+
+def _msg_action_row(db, mid, me):
+    """Fetch a panel_messages row for a react/pin/delete action,
+    enforcing the same membership rule as the thread fetch. Returns
+    (row, None) on success, or (None, (status, error)) — the admin
+    is read-only in a reseller-to-reseller thread (he is not a
+    participant there), so his react/pin/delete there is 403."""
+    r = db.execute("SELECT * FROM panel_messages WHERE id=?",
+                   (mid,)).fetchone()
+    if not r:
+        return None, (404, "not found")
+    parts = r["thread_key"].split("|")
+    if me["role"] != "admin" and me["username"] not in parts:
+        return None, (403, "not your thread")
+    if me["username"] not in parts:
+        return None, (403, "read-only thread")
+    return r, None
+
+
+@app.route("/api/messages/<int:mid>/react", methods=["POST"])
+@login_required
+def api_messages_react(mid):
+    """v6.2.24 (item 10): react to one message. Body: {emoji} —
+    one of the six allowed emojis. The same emoji again toggles
+    the reaction OFF; a different emoji replaces it. One reaction
+    per user per message."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    emoji = data.get("emoji")
+    if emoji not in MSG_REACT_EMOJIS:
+        return jsonify({"ok": False, "error": "bad emoji"}), 400
+    db = get_db()
+    _ensure_message_v6224(db)
+    r, err = _msg_action_row(db, mid, me)
+    if err:
+        return jsonify({"ok": False, "error": err[1]}), err[0]
+    cur = db.execute(
+        "SELECT emoji FROM message_reactions "
+        "WHERE message_id=? AND username=?",
+        (mid, me["username"])).fetchone()
+    if cur and cur["emoji"] == emoji:
+        db.execute("DELETE FROM message_reactions "
+                   "WHERE message_id=? AND username=?",
+                   (mid, me["username"]))
+        reacted = None
+    else:
+        db.execute(
+            "INSERT INTO message_reactions(message_id, username, emoji) "
+            "VALUES(?, ?, ?) ON CONFLICT(message_id, username) "
+            "DO UPDATE SET emoji=excluded.emoji",
+            (mid, me["username"], emoji))
+        reacted = emoji
+    db.commit()
+    return jsonify({"ok": True, "id": mid, "reacted": reacted})
+
+
+@app.route("/api/messages/<int:mid>/pin", methods=["POST"])
+@login_required
+def api_messages_pin(mid):
+    """v6.2.24 (item 10): pin / unpin one message. Body:
+    {pin: bool}. ONE pin per thread — pinning replaces whatever
+    was pinned there before."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    pin = data.get("pin")
+    if not isinstance(pin, bool):
+        return jsonify({"ok": False, "error": "pin must be bool"}), 400
+    db = get_db()
+    _ensure_message_v6224(db)
+    r, err = _msg_action_row(db, mid, me)
+    if err:
+        return jsonify({"ok": False, "error": err[1]}), err[0]
+    key = r["thread_key"]
+    if pin:
+        db.execute("DELETE FROM message_pins WHERE thread_key=?",
+                   (key,))
+        db.execute(
+            "INSERT INTO message_pins(thread_key, message_id, "
+            "pinned_by, pinned_at) VALUES(?, ?, ?, ?)",
+            (key, mid, me["username"], int(time.time())))
+    else:
+        db.execute("DELETE FROM message_pins "
+                   "WHERE thread_key=? AND message_id=?", (key, mid))
+    db.commit()
+    return jsonify({"ok": True, "id": mid, "pinned": pin})
+
+
+@app.route("/api/messages/<int:mid>/delete", methods=["POST"])
+@login_required
+def api_messages_delete(mid):
+    """v6.2.24 (item 10): delete one message. Body:
+    {scope: 'me' | 'everyone'}. 'me' hides it for the caller only
+    (idempotent). 'everyone' is SENDER ONLY — it deletes the row
+    for both sides, its attachment file from disk, and its
+    reactions / pins / hidden rows."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    scope = data.get("scope")
+    if scope not in ("me", "everyone"):
+        return jsonify({"ok": False, "error": "bad scope"}), 400
+    db = get_db()
+    _ensure_message_v6224(db)
+    r, err = _msg_action_row(db, mid, me)
+    if err:
+        return jsonify({"ok": False, "error": err[1]}), err[0]
+    if scope == "me":
+        db.execute(
+            "INSERT OR IGNORE INTO message_hidden(thread_key, "
+            "message_id, username) VALUES(?, ?, ?)",
+            (r["thread_key"], mid, me["username"]))
+        db.commit()
+        return jsonify({"ok": True, "id": mid, "scope": "me"})
+    if r["sender"] != me["username"]:
+        return jsonify({"ok": False,
+                        "error": "only the sender can delete for "
+                                 "everyone"}), 403
+    attach_path = r["attach_path"] if "attach_path" in r.keys() else None
+    if attach_path and "/" not in attach_path \
+            and "\\" not in attach_path:
+        try:
+            os.remove(os.path.join(MSG_UPLOAD_DIR, attach_path))
+        except OSError:
+            pass
+    db.execute("DELETE FROM message_reactions WHERE message_id=?",
+               (mid,))
+    db.execute("DELETE FROM message_pins WHERE message_id=?", (mid,))
+    db.execute("DELETE FROM message_hidden WHERE message_id=?", (mid,))
+    db.execute("DELETE FROM panel_messages WHERE id=?", (mid,))
+    db.commit()
+    return jsonify({"ok": True, "id": mid, "scope": "everyone"})
 
 
 @app.route("/api/messages/typing", methods=["POST"])
@@ -5678,11 +5962,35 @@ def _call_dict(row):
             "updated_at": row["updated_at"]}
 
 
+def _record_missed_call(db, call_row, now=None):
+    """v6.2.24 (item 11): one 'Missed voice call' row in the shared
+    thread, so BOTH sides see it (the callee gets an unread bump,
+    like Messenger). The row is a normal panel_messages row with
+    msg_kind='missed_call' — callers must ensure exactly one insert
+    per call (every transition below fires only from 'ringing')."""
+    _ensure_message_v6224(db)
+    now = int(now if now is not None else time.time())
+    db.execute(
+        "INSERT INTO panel_messages(thread_key, sender, recipient, "
+        "body, created_at, is_read, msg_kind) "
+        "VALUES(?, ?, ?, 'Missed voice call', ?, 0, 'missed_call')",
+        (thread_key_for(call_row["caller"], call_row["callee"]),
+         call_row["caller"], call_row["callee"], now))
+
+
 def _call_cleanup(db, now=None):
     """End stale calls: ringing unanswered for >60s (missed call),
     or an accepted call whose heartbeat stopped >180s ago (a
     browser that closed mid-call). Runs on start + poll."""
     now = int(now if now is not None else time.time())
+    # v6.2.24 (item 11): SELECT the stale ringing calls BEFORE the
+    # UPDATE — each one leaves exactly one missed-call row in the
+    # thread (a second cleanup finds no ringing rows, so no dup).
+    stale = db.execute(
+        "SELECT * FROM panel_calls WHERE state='ringing' "
+        "AND created_at<?", (now - CALL_RING_SECS,)).fetchall()
+    for r in stale:
+        _record_missed_call(db, r, now)
     db.execute("UPDATE panel_calls SET state='ended', updated_at=? "
                "WHERE state='ringing' AND created_at<?",
                (now, now - CALL_RING_SECS))
@@ -5726,6 +6034,25 @@ def api_calls_start():
     if _my_active_call(db, peer):
         return jsonify({"ok": False, "error": "peer is busy"}), 409
     now = int(time.time())
+    # v6.2.24 (item 11): the callee is NOT online (a last_seen
+    # exists but is older than PRESENCE_ONLINE_SECS) — do NOT ring
+    # for 60s: the call ends at once and a missed-call row lands
+    # in the thread, so the caller sees "Missed call" immediately.
+    # Presence unknown (never seen — last_seen None) rings normally:
+    # fail-open, never a false missed call.
+    pres = peer_presence(db, peer, now)
+    if pres["last_seen"] is not None and not pres["online"]:
+        cur = db.execute(
+            "INSERT INTO panel_calls(caller, callee, state, created_at, "
+            "updated_at) VALUES(?, ?, 'ended', ?, ?)",
+            (me["username"], peer, now, now))
+        row = {"caller": me["username"], "callee": peer}
+        _record_missed_call(db, row, now)
+        db.commit()
+        row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                         (cur.lastrowid,)).fetchone()
+        return jsonify({"ok": True, "call": _call_dict(row),
+                        "missed": True})
     cur = db.execute(
         "INSERT INTO panel_calls(caller, callee, state, created_at, "
         "updated_at) VALUES(?, ?, 'ringing', ?, ?)",
@@ -5843,9 +6170,14 @@ def api_calls_signal(call_id):
         "INSERT INTO call_signals(call_id, sender, kind, payload, "
         "created_at) VALUES(?, ?, ?, ?, ?)",
         (call_id, me["username"], kind, raw, now))
+    # v6.2.24 (item 11): an 'end' while the call was still ringing
+    # (never accepted) is a missed call — one row, in the thread.
+    prev_state = row["state"]
     if kind == "end":
         db.execute("UPDATE panel_calls SET state='ended', updated_at=? "
                    "WHERE id=?", (now, call_id))
+        if prev_state == "ringing":
+            _record_missed_call(db, row, now)
     elif kind == "answer":
         db.execute("UPDATE panel_calls SET state='accepted', updated_at=? "
                    "WHERE id=? AND state='ringing'", (now, call_id))
@@ -5901,6 +6233,8 @@ def api_calls_decline(call_id):
     now = int(time.time())
     db.execute("UPDATE panel_calls SET state='declined', updated_at=? "
                "WHERE id=?", (now, call_id))
+    # v6.2.24 (item 11): a decline is a missed call — one row.
+    _record_missed_call(db, row, now)
     db.commit()
     row = db.execute("SELECT * FROM panel_calls WHERE id=?",
                      (call_id,)).fetchone()
@@ -5923,8 +6257,14 @@ def api_calls_end(call_id):
     if me["username"] not in (row["caller"], row["callee"]):
         return jsonify({"ok": False, "error": "not your call"}), 403
     if row["state"] in ("ringing", "accepted"):
+        # v6.2.24 (item 11): hanging up while it was still ringing
+        # (never accepted) is a missed call — one row. Ending an
+        # accepted call leaves no missed row.
+        was_ringing = row["state"] == "ringing"
         db.execute("UPDATE panel_calls SET state='ended', updated_at=? "
                    "WHERE id=?", (int(time.time()), call_id))
+        if was_ringing:
+            _record_missed_call(db, row)
         db.commit()
         row = db.execute("SELECT * FROM panel_calls WHERE id=?",
                          (call_id,)).fetchone()
