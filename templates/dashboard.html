@@ -107,10 +107,14 @@
       <button type="button" class="msg-voice-send" onclick="sendVoiceRecording()">SEND</button>
     </div>
     {# v6.2.20 (item g): the + menu — Photo / Video / File / Audio.
-       v6.2.21 (item 5): NO shared file input any more — one hidden
-       input per kind, each with its accept FIXED in the HTML
-       (Android Chrome ignores an accept changed in JS). Audio is
-       not file-picking at all: it starts voice recording. #}
+       v6.2.21 (item 5): NO shared file input any more — one
+       visually-hidden input per kind, each with its accept FIXED in
+       the HTML (Android Chrome ignores an accept changed in JS).
+       v6.2.24 (item 12): the inputs are OFFSCREEN, not display:none
+       — a programmatic .click() on a display:none input often fails
+       to open the system picker on Android Chrome, so the File
+       option looked dead even though the upload path worked. Audio
+       is not file-picking at all: it starts voice recording. #}
     <div class="msg-attach-menu" id="msg-attach-menu" hidden>
       <button type="button" onclick="pickAttach('photo')">Photo</button>
       <button type="button" onclick="pickAttach('video')">Video</button>
@@ -119,9 +123,9 @@
     </div>
     <div class="msg-input-row" id="msg-input-row">
       <button type="button" class="msg-icon-btn msg-plus-btn" id="msg-plus-btn" onclick="toggleAttachMenu()" aria-label="Attach">+</button>
-      <input type="file" id="msg-file-photo" accept="image/*" multiple hidden onchange="onMsgFilePicked(this)">
-      <input type="file" id="msg-file-video" accept="video/*" multiple hidden onchange="onMsgFilePicked(this)">
-      <input type="file" id="msg-file-file" multiple hidden onchange="onMsgFilePicked(this)">
+      <input type="file" id="msg-file-photo" class="msg-file-input" accept="image/*" multiple onchange="onMsgFilePicked(this)">
+      <input type="file" id="msg-file-video" class="msg-file-input" accept="video/*" multiple onchange="onMsgFilePicked(this)">
+      <input type="file" id="msg-file-file" class="msg-file-input" multiple onchange="onMsgFilePicked(this)">
       <button type="button" class="msg-icon-btn" id="msg-emoji-btn" onclick="toggleEmojiPicker()" aria-label="Emoji"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button>
       {# v6.2.20 (item h): the composer is a textarea that grows
          while typing (up to 5 lines) — the typed text + caret stay
