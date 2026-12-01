@@ -348,6 +348,7 @@ async function loadDashboard(force) {
     const healthP = api('/api/health' + (force ? '?force=1' : '')).catch(() => null);
     const ovP = api('/api/key-overview').catch(() => null);
     const salesP = loadSales().catch(() => null); // v6.2.2
+    const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const sj = await api('/api/servers');
     SERVERS = sj.servers;
     IS_ADMIN = sj.role === 'admin';
@@ -384,6 +385,11 @@ async function loadDashboard(force) {
     await salesP;
     applySalesToServers();
     renderServers();
+    // v6.2.22 (W2): the moved-keys set landed in parallel too —
+    // apply it and re-render so the MOVED KEYS bars get their
+    // counts on the first load, not only on the next refresh.
+    const mj = await movesP;
+    if (mj) { applyMoves(mj); renderServers(); }
     snapshotTab('/dashboard');
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
@@ -402,6 +408,7 @@ async function refreshDashboardQuiet() {
     const healthP = api('/api/health').catch(() => null);
     const ovP = api('/api/key-overview').catch(() => null);
     const salesP = loadSales().catch(() => null); // v6.2.2
+    const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const h = await healthP;
     if (h) {
       HEALTH = {};
@@ -425,6 +432,8 @@ async function refreshDashboardQuiet() {
     await salesP;
     applySalesToServers();
     renderServers();
+    const mj2 = await movesP; // v6.2.22 (W2): same, for moved keys
+    if (mj2) { applyMoves(mj2); renderServers(); }
     snapshotTab('/dashboard');
     reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
   } catch (e) { /* quiet: a failed background tick just tries again next minute */ }
@@ -3057,7 +3066,10 @@ function ownerSectionsHtml(owner) {
   // from the admin dashboard (it was never what the user asked
   // for) — the per-reseller sold box now lives INSIDE each channel
   // view (channelSoldBoxHtml, above the country groups).
-  return ownerSalesBoxHtml(owner) + SEC_WHICH.map(which => {
+  // v6.2.22 (W2, item 4): the MOVED KEYS bar sits after TODAY'S
+  // SALES, before EXPIRING IN 3 DAYS (reseller's own moves; on the
+  // admin dashboard one bar per channel, from moves_by_owner).
+  return ownerSalesBoxHtml(owner) + movedBoxHtml(owner) + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     // the payload lists are keyed 'expiring' / 'low_gb' / 'expired',
@@ -3081,7 +3093,9 @@ function totalSectionsHtml() {
   // v6.2.4: the admin TOTAL TODAY'S SALES box sits above EXPIRING.
   // v6.2.20 (item c): the TOTAL TODAY'S SOLD KEYS box sits above
   // it — every TOTAL bar shifts down one step to free the top spot.
-  return totalSoldBoxHtml() + totalSalesBoxHtml() + SEC_WHICH.map(which => {
+  // v6.2.22 (W2, item 4): the TOTAL MOVED KEYS bar sits between
+  // TOTAL TODAY'S SALES and TOTAL EXPIRING IN 3 DAYS.
+  return totalSoldBoxHtml() + totalSalesBoxHtml() + totalMovedBoxHtml() + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     const list = OV_TOTAL ? (OV_TOTAL[m.listKey] || []) : [];
@@ -3091,6 +3105,320 @@ function totalSectionsHtml() {
     return h + '<div class="owner-sec-list" data-owner="total" data-which="' + which + '">' +
       secBodyHtml('total', which, list, total) + '</div>';
   }).join('');
+}
+/* v6.2.22 (W2, items 2+4): Change Server + Moved Keys — ONE block.
+   Item 2: a full-width blue "Change Server" button on the key card
+   (ROW 4, under the 3-row .actions grid — renderClients, call site
+   below) opens an inline picker of the caller's OWN servers
+   (/api/servers: admin sees all, a reseller only their own); the
+   current server is greyed out ("Current server"), a tap on a
+   target arms ("Tap again to move") and the second tap moves:
+   POST /api/server/<id>/clients/<name>/move. The old key is
+   deleted, the new one keeps the same name + expiry + remaining
+   GB with a fresh password/UUID — a move is never a sale (the
+   backend records source='move' + a panel_moves row). The moved
+   tag (movedTagHtml) sits in the .badges column UNDER the
+   lifecycle badge: format B, "SG → JP" (country codes only,
+   never the long server name); tapping it toasts the full origin
+   + date ("Moved from STH-PREMIUM9 • 1 Dec 2026") — there is no
+   key-detail view in the app, so the tag tap IS the detail.
+   Item 4: the cyan MOVED KEYS bars. Admin: "TOTAL MOVED KEYS"
+   (totalMovedBoxHtml) between TOTAL TODAY'S SALES and TOTAL
+   EXPIRING IN 3 DAYS; reseller/owner: "MOVED KEYS" (no TOTAL
+   prefix, movedBoxHtml) after TODAY'S SALES, before EXPIRING.
+   Both have the sold boxes' ◀ ▶ day navigation (30 days) and an
+   expandable list (key name tap jumps to the key). Data rides a
+   separate /api/moves fetch (panel_moves only — moves never enter
+   any sold total). Cyan #06B6D4 with DARK text, never blue (blue
+   is the Active key-name colour). */
+let MOVES = null;             // caller's own moves, today {date, rows, total}
+let MOVES_LOADED = false;
+let MOVES_HIST = null;        // caller's own 30-day history {days, total30}
+let MOVES_TOTAL = null;       // admin only: every owner's moves today
+let MOVES_TOTAL_HIST = null;  // admin only: TOTAL 30-day history
+let MOVES_BY_OWNER = null;    // admin only: owner -> {moves, moves_history}
+let MOVES_BY_OWNER_LOADED = false;
+let MOVED_TOTAL_DATE = null;  // viewed ISO date for the TOTAL bar
+let MOVED_DATE = {};          // owner -> viewed ISO date for owner bars
+let MOVE_SERVERS = null;      // cached /api/servers list for the picker
+let MOVE_ARMED_KEY = null;    // 'serverId|name|targetId' awaiting 2nd tap
+let MOVE_ARMED_EL = null;     // the armed picker row (hint text restored)
+let MOVE_ARMED_TIMER = null;  // the 4s disarm timeout
+function applyMoves(j) {
+  MOVES_LOADED = true;
+  MOVES = j.moves || null;
+  MOVES_HIST = j.moves_history || null;
+  MOVES_TOTAL = j.total_moves || null;
+  MOVES_TOTAL_HIST = j.total_moves_history || null;
+  MOVES_BY_OWNER = j.moves_by_owner || null;
+  MOVES_BY_OWNER_LOADED = !!j.moves_by_owner;
+}
+function fmtMovedDate(ts) {
+  // "1 Dec 2026" — the full origin line on the tag tap.
+  return new Date(ts * 1000).toLocaleDateString('en-GB',
+    {day: 'numeric', month: 'short', year: 'numeric'});
+}
+function movedTagHtml(c) {
+  if (!c || !c.moved_from || !c.moved_to) return '';
+  const label = c.moved_from + ' → ' + c.moved_to;
+  const origin = (c.moved_from_server || c.moved_from || '').replace(/'/g, "\\'");
+  const when = c.moved_at ? fmtMovedDate(c.moved_at) : '';
+  return '<span class="pill-moved" title="Moved from ' + esc(c.moved_from_server || c.moved_from) +
+    (when ? ' • ' + when : '') + '" onclick="event.stopPropagation();toast(\'Moved from ' +
+    esc(origin) + (when ? ' • ' + when : '') + '\')">' + esc(label) + '</span>';
+}
+function movedDayPayload(todayP, hist, iso) {
+  if (!iso || (todayP && iso === todayP.date)) return todayP;
+  const days = (hist && hist.days) || [];
+  return days.find(x => x.date === iso) || null;
+}
+function movedCollapsed(key) {
+  try {
+    return localStorage.getItem('khp_moved_' + BODY_USER + '_' + key + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleMovedBoxKey(key, ev) {
+  if (ev) ev.stopPropagation();
+  try {
+    localStorage.setItem('khp_moved_' + BODY_USER + '_' + key + '_collapsed',
+      movedCollapsed(key) ? '0' : '1');
+  } catch (e) {}
+  renderServers();
+}
+function viewTotalMovedDate(iso, ev) {
+  if (ev) ev.stopPropagation();
+  const todayIso = (MOVES_TOTAL && MOVES_TOTAL.date) || (MOVES && MOVES.date) || '';
+  if (!iso || !todayIso) return;
+  const earliest = soldShiftDay(todayIso, -29);
+  if (iso < earliest) iso = earliest;
+  if (iso > todayIso) iso = todayIso;
+  MOVED_TOTAL_DATE = iso;
+  renderServers();
+}
+function viewMovedDate(owner, iso, ev) {
+  if (ev) ev.stopPropagation();
+  const todayIso = (MOVES && MOVES.date) || '';
+  if (!iso || !todayIso) return;
+  const earliest = soldShiftDay(todayIso, -29);
+  if (iso < earliest) iso = earliest;
+  if (iso > todayIso) iso = todayIso;
+  MOVED_DATE[owner] = iso;
+  renderServers();
+}
+function movedRowHtml(m, i) {
+  // Tappable like a sold-box buyer row: jumps to the key on its
+  // CURRENT (target) server. Line 1 the name, line 2 the arrow +
+  // who moved it + when ("SG → JP • moved by STH • Today").
+  const n = esc(m.name).replace(/'/g, "\\'");
+  const todayIso = (MOVES && MOVES.date) || '';
+  const when = m.date === todayIso ? 'Today' : fmtSoldDate(m.date);
+  return '<div class="sold-row moved-row tappable" onclick="goSoldKey(' + m.server_id + ', \'' + n + '\', event)">' +
+    '<span class="sold-num">' + (i + 1) + '.</span>' +
+    '<span class="moved-main"><span class="sold-name">' + esc(m.name) + '</span>' +
+    '<span class="moved-sub">' + esc(m.from_country) + ' → ' + esc(m.to_country) +
+    ' • moved by ' + esc(m.moved_by_display || m.moved_by) + ' • ' + when + '</span></span>' +
+    '<span class="sold-chev">›</span></div>';
+}
+function movedListHtml(day, hist, viewIso, isToday, dayClick) {
+  // dayClick(dateISO) -> the onclick JS for a "Last 30 days" row
+  // (total bar: viewTotalMovedDate; owner bar: viewMovedDate).
+  let inner = '';
+  const rows = day ? (day.rows || []) : [];
+  if (!rows.length) {
+    inner = '<div class="sold-empty">' + (isToday ? 'Nothing moved yet today.'
+      : 'Nothing moved on ' + fmtSoldDate(viewIso) + '.') + '</div>';
+  } else {
+    inner = '<div class="sold-label">' + (isToday ? "Today's moved keys"
+        : fmtSoldDate(viewIso) + ' moved keys') + '</div>' +
+      rows.map(movedRowHtml).join('') +
+      ((day.total || 0) > rows.length
+        ? '<div class="sold-more">+ ' + ((day.total || 0) - rows.length) + ' more moved keys ' +
+          (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
+        : '');
+  }
+  const days = (hist && hist.days) || [];
+  const total30 = (hist && hist.total30) || 0;
+  if (days.length) {
+    inner += '<div class="sold-divider"></div>' +
+      '<div class="sold-label">Last 30 days</div>' +
+      days.map(dy => '<div class="sold-row sold-day' +
+        (dy.date === viewIso ? ' is-viewing' : '') +
+        '" onclick="' + dayClick(dy.date) + '">' +
+        '<span class="sold-name">' + fmtSoldDate(dy.date) + '</span>' +
+        '<span class="sold-count">' + dy.total +
+        ' key' + (dy.total === 1 ? '' : 's') + '</span></div>').join('') +
+      '<div class="sold-row sold-total"><span class="sold-name">30 days total</span>' +
+      '<span class="sold-count">' + total30 + ' key' + (total30 === 1 ? '' : 's') +
+      '</span></div>';
+  }
+  return '<div class="sold-list moved-list">' + inner + '</div>';
+}
+function totalMovedBoxHtml() {
+  // Admin only: solid CYAN bar between TOTAL TODAY'S SALES and
+  // TOTAL EXPIRING IN 3 DAYS (totalSectionsHtml). Count pill at
+  // the right; ◀ ▶ navigate days like the sold boxes.
+  if (!IS_ADMIN || !MOVES_LOADED) return '';
+  const todayIso = (MOVES_TOTAL && MOVES_TOTAL.date) || (MOVES && MOVES.date) || '';
+  const viewIso = MOVED_TOTAL_DATE || todayIso;
+  const day = movedDayPayload(MOVES_TOTAL, MOVES_TOTAL_HIST, viewIso);
+  const total = day ? (day.total || 0) : 0;
+  const isToday = !viewIso || viewIso === todayIso;
+  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
+  const canPrev = !!viewIso && viewIso > earliest;
+  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  const open = !movedCollapsed('total');
+  const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
+  let html = '<div class="moved-box">' +
+    '<div class="sec-head moved-head' + (open ? ' moved-open' : '') +
+    '" onclick="toggleMovedBoxKey(\'total\', event)">' +
+    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">TOTAL MOVED KEYS</span>' +
+    (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
+    '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
+    '" onclick="viewTotalMovedDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
+    '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
+    '" onclick="viewTotalMovedDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
+    '<span class="sold-badges"><span class="badge-moved">' + total + '</span></span></span></h2></div>';
+  if (open) {
+    html += movedListHtml(day, MOVES_TOTAL_HIST, viewIso, isToday,
+      d => "viewTotalMovedDate('" + d + "', event)");
+  }
+  return html + '</div>';
+}
+function movedBoxHtml(owner) {
+  // Owner bar: same CYAN, NO "TOTAL" prefix — the reseller sees
+  // only their own moves (the server scopes /api/moves by
+  // moved_by); on the admin dashboard each channel gets its own
+  // bar from moves_by_owner, and his own page shows his moves.
+  if (!owner || !MOVES_LOADED) return '';
+  const todayIso = (MOVES && MOVES.date) || '';
+  let todayP, hist;
+  if (IS_ADMIN) {
+    const b = MOVES_BY_OWNER ? MOVES_BY_OWNER[owner] : null;
+    todayP = b ? b.moves : {date: todayIso, rows: [], total: 0};
+    hist = b ? b.moves_history : {days: [], total30: 0};
+  } else {
+    todayP = MOVES;
+    hist = MOVES_HIST;
+  }
+  const viewIso = MOVED_DATE[owner] || todayIso;
+  const day = movedDayPayload(todayP, hist, viewIso);
+  const total = day ? (day.total || 0) : 0;
+  const isToday = !viewIso || viewIso === todayIso;
+  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
+  const canPrev = !!viewIso && viewIso > earliest;
+  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  const open = !movedCollapsed(owner);
+  const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
+  const k = esc(owner).replace(/'/g, "\\'");
+  let html = '<div class="moved-box">' +
+    '<div class="sec-head moved-head' + (open ? ' moved-open' : '') +
+    '" onclick="toggleMovedBoxKey(\'' + k + '\', event)">' +
+    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">MOVED KEYS</span>' +
+    (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
+    '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
+    '" onclick="viewMovedDate(\'' + k + '\', soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
+    '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
+    '" onclick="viewMovedDate(\'' + k + '\', soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
+    '<span class="sold-badges"><span class="badge-moved">' + total + '</span></span></span></h2></div>';
+  if (open) {
+    html += movedListHtml(day, hist, viewIso, isToday,
+      d => "viewMovedDate('" + k + "', '" + d + "', event)");
+  }
+  return html + '</div>';
+}
+/* ---- Change Server picker (item 2) ---- */
+async function toggleMovePicker(btn, serverId, name) {
+  // Close any other open picker first (one picker at a time).
+  document.querySelectorAll('.move-picker.open').forEach(d => {
+    if (d !== btn.nextElementSibling) { d.classList.remove('open'); d.innerHTML = ''; }
+  });
+  const picker = btn.nextElementSibling;
+  if (!picker || !picker.classList.contains('move-picker')) return;
+  if (picker.classList.contains('open')) {
+    picker.classList.remove('open'); picker.innerHTML = ''; return;
+  }
+  picker.classList.add('open');
+  picker.innerHTML = '<div class="move-pick-loading">Loading servers…</div>';
+  try {
+    if (!MOVE_SERVERS) {
+      const j = await api('/api/servers');
+      MOVE_SERVERS = j.servers || [];
+    }
+    picker.innerHTML = movePickerHtml(serverId, name);
+  } catch (e) {
+    picker.innerHTML = '<div class="move-pick-loading">Could not load servers: ' +
+      esc(e.message) + '</div>';
+  }
+}
+function movePickerHtml(serverId, name) {
+  // The caller's OWN servers (the /api/servers list is already
+  // scoped server-side: admin sees all, a reseller only theirs).
+  // The server NAME rides in small muted text after the country —
+  // an owner can hold several servers in one country, and bare
+  // "SG — Singapore" rows would be identical. The current server
+  // is greyed out and disabled ("Current server").
+  const rows = (MOVE_SERVERS || []).map(s => {
+    const cur = s.id === serverId;
+    const code = (s.country || '').toUpperCase();
+    const n = esc(name).replace(/'/g, "\\'");
+    return '<button type="button" class="move-pick' + (cur ? ' current' : '') + '"' +
+      (cur ? ' disabled' : ' onclick="movePickTap(' + serverId + ', \'' + n + '\', ' + s.id + ', this)"') + '>' +
+      '<span class="move-pick-name"><b>' + esc(code) + '</b> — ' + esc(countryName(s.country)) +
+      ' <span class="muted small">(' + esc(s.name) + ')</span></span>' +
+      '<span class="move-hint">' + (cur ? 'Current server' : 'Tap to move here') + '</span></button>';
+  }).join('');
+  return '<div class="move-pick-title">Change server to:</div>' + rows +
+    '<div class="move-pick-note">Old key is deleted, new key created with the same name + date, remaining GB.</div>';
+}
+function movePickTap(serverId, name, targetId, el) {
+  // Two-tap confirm, like Swap/Delete (destructive): the first tap
+  // arms the row ("Tap again to move", 4s), the second moves.
+  const key = serverId + '|' + name + '|' + targetId;
+  if (MOVE_ARMED_KEY === key) {
+    if (MOVE_ARMED_TIMER) clearTimeout(MOVE_ARMED_TIMER);
+    MOVE_ARMED_KEY = null; MOVE_ARMED_EL = null; MOVE_ARMED_TIMER = null;
+    doMoveKey(serverId, name, targetId, el);
+    return;
+  }
+  if (MOVE_ARMED_EL && MOVE_ARMED_EL.isConnected) {
+    const h = MOVE_ARMED_EL.querySelector('.move-hint');
+    if (h) h.textContent = 'Tap to move here';
+    MOVE_ARMED_EL.classList.remove('armed');
+    if (MOVE_ARMED_TIMER) clearTimeout(MOVE_ARMED_TIMER);
+  }
+  MOVE_ARMED_KEY = key;
+  MOVE_ARMED_EL = el;
+  const hint = el.querySelector('.move-hint');
+  if (hint) hint.textContent = 'Tap again to move';
+  el.classList.add('armed');
+  MOVE_ARMED_TIMER = setTimeout(() => {
+    if (MOVE_ARMED_EL === el) {
+      const hh = el.querySelector('.move-hint');
+      if (hh) hh.textContent = 'Tap to move here';
+      el.classList.remove('armed');
+    }
+    MOVE_ARMED_KEY = null; MOVE_ARMED_EL = null; MOVE_ARMED_TIMER = null;
+  }, 4000);
+}
+async function doMoveKey(serverId, name, targetId, el) {
+  clearQuietSync();
+  if (el) el.disabled = true;
+  try {
+    const j = await api('/api/server/' + serverId + '/clients/' +
+      encodeURIComponent(name) + '/move',
+      {method: 'POST', headers: {'Content-Type': 'application/json'},
+       body: JSON.stringify({target_server_id: targetId})});
+    const targetName = (j.to_server && j.to_server.name) || '';
+    // Like Swap: show the new link at once (the old one is dead).
+    showActionResult(j.name, j.link,
+      'Moved to ' + targetName + ' — same name / expiry, ' +
+      (j.remaining_h || '') + ' left' + (j.links ? ' + new UUID' : ''),
+      j.links ? j.links.xhttp : undefined);
+    toast('Moved ' + name + ' to ' + targetName);
+    // The key no longer lives on this server — drop its card.
+    applyKeyPatch(serverId, name, {remove: true});
+    scheduleQuietSync(serverId);
+  } catch (e) { toast('Move failed: ' + e.message); if (el) el.disabled = false; }
 }
 /* Shared action buttons for a key row on the dashboard (Outline /
    Renew / Swap / Edit). v6.1.10: the link button is labelled
@@ -3620,20 +3948,18 @@ function selectedTier(containerId) {
 async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   loadMyPresets();
-  // v4.2: health and keys load IN PARALLEL — the old code awaited
-  // /api/health first, so the key list waited behind the slowest of 12
-  // panel checks (and behind a queued gunicorn worker). Keys render as
-  // soon as they arrive; the header updates when health arrives.
-  const healthP = api('/api/health').then(h => {
-    const me = h.health.find(x => x.id === SERVER_ID);
-    document.getElementById('srv-status').textContent =
-      me ? (me.online ? me.clients + ' clients' : 'offline — ' + (me.error || '')) : 'unknown';
-    document.getElementById('srv-dot').className = 'dot ' + (me && me.online ? 'on' : 'off');
-  }).catch(() => { /* health is best-effort */ });
+  // v6.2.22 (W3, K1): NO /api/health scan on the server page any
+  // more — it scanned ALL servers (up to ~8s cold) on every visit
+  // just for this page's header, and held a second gunicorn worker
+  // the whole time. A successful /clients fetch IS proof this
+  // server is online, and its length IS the client count; on
+  // failure the header shows offline and the error box shows why.
   try {
     const j = await api('/api/server/' + SERVER_ID + '/clients');
     ALL_CLIENTS = j.clients;
     document.getElementById('count-all').textContent = ALL_CLIENTS.length;
+    document.getElementById('srv-status').textContent = ALL_CLIENTS.length + ' clients';
+    document.getElementById('srv-dot').className = 'dot on';
     // v6.2.5 (item 1): the sort/filter vars start on Newest / All,
     // as the chips render. (item 2): a ?key= from the magnifier
     // search pins that key to the top with a one-time flash.
@@ -3651,10 +3977,11 @@ async function loadServerPage() {
       // so there is no separate VLESS fetch or section any more.
     }
   } catch (e) {
+    document.getElementById('srv-status').textContent = 'offline — ' + e.message;
+    document.getElementById('srv-dot').className = 'dot off';
     document.getElementById('client-list').innerHTML =
       '<div class="error">Could not load keys: ' + esc(e.message) + '</div>';
   }
-  await healthP;
 }
 /* v6.1.5: the VLESS list is gone — the key list is MERGED
    (one row per customer); see renderClients(). */
@@ -3969,7 +4296,7 @@ function renderClients() {
       '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
       '</div></div>' +
       '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-      onlinePillHtml(c) + lifecycleBadgeHtml(c) + '</div></div>' +
+      onlinePillHtml(c) + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div></div>' +
       '<div class="usage-big"><span class="used-big">' + esc(c.used_h) + '</span> <span class="muted">/ ' + esc(c.limit_h) + '</span></div>' +
       '<div class="muted small">exp ' + esc(c.expiry_h) + '</div>' +
       '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
@@ -3981,6 +4308,11 @@ function renderClients() {
       '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
       '<button class="btn ghost sm" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button>' +
       '</div>' +
+      // v6.2.22 (W2, item 2): Change Server — full-width blue button,
+      // ROW 4 under the .actions grid; the picker drops in below it.
+      // Hidden with the grid when the card is collapsed (CSS).
+      '<button class="btn move-btn" onclick="event.stopPropagation();toggleMovePicker(this, ' + c.server_id + ', \'' + n + '\')">Change Server</button>' +
+      '<div class="move-picker"></div>' +
       '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show buttons</button></div>';
     }).join('');
   }
@@ -5362,5 +5694,315 @@ if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   });
+}
+
+/* v6.2.22 (W1): in-panel voice calls — WebRTC, like FB Messenger.
+   NOT a SIM/dialer call: the panel stores NO phone numbers, a call
+   is always between two panel usernames (the peer comes from the
+   open message thread). Signalling is REST polling on /api/calls/*
+   (same 3s pattern as the thread poll); the media is peer-to-peer
+   via RTCPeerConnection with the public Google STUN server only —
+   there is NO TURN server, so a call between two symmetric-NAT
+   peers may fail to connect (the common case, reseller on mobile
+   data <-> admin, should work). One call at a time per user (the
+   server enforces it); no recording; no call history beyond the
+   call record itself. The poller starts once, on the dashboard
+   (the only page with #msg-view), and keeps running while the page
+   is open so an incoming call shows even from the thread list; it
+   skips ticks while the tab is hidden. */
+const CALL_STUN_URL = 'stun:stun.l.google.com:19302';
+let CALL = {id: null, peer: null, peerName: '', state: 'idle', pc: null, stream: null, timer: null, startedAt: 0, lastSignalId: 0, muted: false};
+let CALL_POLL_TIMER = null;
+let CALL_INCOMING = null; // {id, caller, callerName} while ringing for me
+function fmtCallTime(ms) {
+  const s = Math.floor(ms / 1000);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+function callAvatarLetter(n) {
+  const s = (n || '').trim();
+  return s ? s.charAt(0).toUpperCase() : '?';
+}
+function hideCallOverlay() {
+  const ov = document.getElementById('call-overlay');
+  if (ov) { ov.hidden = true; ov.innerHTML = ''; }
+}
+function renderCallOverlay() {
+  const ov = document.getElementById('call-overlay');
+  if (!ov) return;
+  if (CALL.state === 'incoming' && CALL_INCOMING) {
+    ov.hidden = false;
+    ov.innerHTML = '<div class="call-card"><div class="call-avatar">' +
+      esc(callAvatarLetter(CALL_INCOMING.callerName || CALL_INCOMING.caller)) +
+      '</div><div class="call-name">' + esc(CALL_INCOMING.callerName || CALL_INCOMING.caller) +
+      '</div><div class="call-status">Incoming call…</div>' +
+      '<audio id="call-remote-audio" autoplay playsinline></audio>' +
+      '<div class="call-actions"><button type="button" class="call-btn call-decline" onclick="declineCall()">Decline</button>' +
+      '<button type="button" class="call-btn call-accept" onclick="acceptCall()">Accept</button></div></div>';
+  } else if (CALL.state === 'outgoing') {
+    ov.hidden = false;
+    ov.innerHTML = '<div class="call-card"><div class="call-avatar">' +
+      esc(callAvatarLetter(CALL.peerName || CALL.peer)) +
+      '</div><div class="call-name">' + esc(CALL.peerName || CALL.peer) +
+      '</div><div class="call-status">Calling…</div>' +
+      '<audio id="call-remote-audio" autoplay playsinline></audio>' +
+      '<div class="call-actions"><button type="button" class="call-btn call-decline" onclick="endCall()">End</button></div></div>';
+  } else if (CALL.state === 'incall') {
+    ov.hidden = false;
+    ov.innerHTML = '<div class="call-card"><div class="call-avatar">' +
+      esc(callAvatarLetter(CALL.peerName || CALL.peer)) +
+      '</div><div class="call-name">' + esc(CALL.peerName || CALL.peer) +
+      '</div><div class="call-status"><span id="call-timer">0:00</span></div>' +
+      '<audio id="call-remote-audio" autoplay playsinline></audio>' +
+      '<div class="call-actions"><button type="button" class="call-btn call-mute" id="call-mute-btn" onclick="toggleCallMute()">Mute</button>' +
+      '<button type="button" class="call-btn call-decline" onclick="endCall()">End</button></div></div>';
+    updateCallTimer();
+  } else {
+    hideCallOverlay();
+  }
+}
+function _callStopStream() {
+  try {
+    if (CALL.stream && CALL.stream.getTracks) {
+      CALL.stream.getTracks().forEach(function (tr) { try { tr.stop(); } catch (e) {} });
+    }
+  } catch (e) { /* stopping tracks is best-effort */ }
+  CALL.stream = null;
+}
+function _callTeardown() {
+  stopCallTimer();
+  try { if (CALL.pc) CALL.pc.close(); } catch (e) {}
+  CALL.pc = null;
+  _callStopStream();
+  CALL.id = null; CALL.peer = null; CALL.peerName = '';
+  CALL.state = 'idle'; CALL.startedAt = 0; CALL.lastSignalId = 0;
+  CALL.muted = false;
+  hideCallOverlay();
+}
+function stopCallTimer() {
+  if (CALL.timer) { clearInterval(CALL.timer); CALL.timer = null; }
+}
+function startCallTimer() {
+  stopCallTimer();
+  CALL.timer = setInterval(updateCallTimer, 500);
+  updateCallTimer();
+}
+function updateCallTimer() {
+  const t = document.getElementById('call-timer');
+  if (t && CALL.startedAt) t.textContent = fmtCallTime(Date.now() - CALL.startedAt);
+}
+function _callGetMic() {
+  const md = (typeof navigator !== 'undefined') ? navigator.mediaDevices : null;
+  if (!md || !md.getUserMedia) {
+    toast('Voice calls are not supported in this browser');
+    return Promise.resolve(null);
+  }
+  return md.getUserMedia({audio: true}).catch(function () {
+    // Same toast style as the voice-message mic error (app.js ~1756).
+    toast('Microphone is not available — allow mic access to make a call');
+    return null;
+  });
+}
+function _callMakePeerConnection() {
+  const PC = (typeof RTCPeerConnection !== 'undefined') ? RTCPeerConnection : null;
+  if (!PC) {
+    toast('Voice calls are not supported in this browser');
+    return null;
+  }
+  const pc = new PC({iceServers: [{urls: CALL_STUN_URL}]});
+  CALL.pc = pc;
+  if (CALL.stream) {
+    CALL.stream.getTracks().forEach(function (tr) {
+      try { pc.addTrack(tr, CALL.stream); } catch (e) {}
+    });
+  }
+  pc.ontrack = function (ev) {
+    const a = document.getElementById('call-remote-audio');
+    if (a && ev.streams && ev.streams[0]) {
+      try { a.srcObject = ev.streams[0]; } catch (e) {}
+    }
+  };
+  pc.onicecandidate = function (ev) {
+    if (ev.candidate && CALL.id) {
+      const cand = (ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate);
+      api('/api/calls/' + CALL.id + '/signal', {method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({kind: 'ice', payload: cand})}).catch(function () {});
+    }
+  };
+  return pc;
+}
+async function onCallSignal(sig) {
+  if (!CALL.pc) return;
+  try {
+    if (sig.kind === 'answer') {
+      await CALL.pc.setRemoteDescription(new RTCSessionDescription(sig.payload));
+    } else if (sig.kind === 'offer') {
+      await CALL.pc.setRemoteDescription(new RTCSessionDescription(sig.payload));
+      const ans = await CALL.pc.createAnswer();
+      await CALL.pc.setLocalDescription(ans);
+      await api('/api/calls/' + CALL.id + '/signal', {method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({kind: 'answer', payload: ans})});
+    } else if (sig.kind === 'ice') {
+      if (sig.payload && sig.payload.candidate) {
+        await CALL.pc.addIceCandidate(new RTCIceCandidate(sig.payload));
+      }
+    } else if (sig.kind === 'end') {
+      _callTeardown();
+      toast('Call ended');
+    }
+  } catch (e) { /* a bad signal must never kill the call UI */ }
+}
+async function pollCalls() {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  try {
+    let path = '/api/calls/poll';
+    if (CALL.id) path += '?call_id=' + CALL.id + '&since=' + CALL.lastSignalId;
+    const j = await api(path);
+    // Incoming ringing call for me (never the one I am already in).
+    const inc = (j.incoming || []).filter(function (c) { return c.id !== CALL.id; });
+    if (inc.length && !CALL_INCOMING && CALL.state === 'idle') {
+      CALL_INCOMING = inc[0];
+      // The API sends caller_name (snake_case); normalise it once,
+      // so renderCallOverlay / acceptCall can read callerName.
+      CALL_INCOMING.callerName = CALL_INCOMING.caller_name ||
+        CALL_INCOMING.callerName || CALL_INCOMING.caller;
+      CALL.state = 'incoming';
+      renderCallOverlay();
+    } else if (!inc.length && CALL.state === 'incoming' && CALL_INCOMING) {
+      // Caller hung up (or the 60s ring expired) while I stared at it.
+      CALL_INCOMING = null;
+      CALL.state = 'idle';
+      hideCallOverlay();
+      toast('Missed call');
+    }
+    if (CALL.id && j.call) {
+      const st = j.call.state;
+      if (st === 'declined' && CALL.state === 'outgoing') {
+        // Read the name BEFORE teardown — it clears peerName.
+        const _name = CALL.peerName || 'Peer';
+        _callTeardown();
+        toast(_name + ' declined the call');
+        return;
+      }
+      if (st === 'ended') {
+        const wasLive = CALL.state === 'incall' || CALL.state === 'outgoing';
+        _callTeardown();
+        if (wasLive) toast('Call ended');
+        return;
+      }
+      if (st === 'accepted' && CALL.state === 'outgoing') {
+        CALL.state = 'incall';
+        CALL.startedAt = Date.now();
+        renderCallOverlay();
+        startCallTimer();
+      }
+      (j.signals || []).forEach(function (sig) {
+        if (sig.id > CALL.lastSignalId) CALL.lastSignalId = sig.id;
+        onCallSignal(sig);
+      });
+    }
+  } catch (e) { /* a failed tick just tries again in 3s */ }
+}
+function startCallPoll() {
+  if (CALL_POLL_TIMER) return;
+  CALL_POLL_TIMER = setInterval(pollCalls, 3000);
+}
+function stopCallPoll() {
+  if (CALL_POLL_TIMER) { clearInterval(CALL_POLL_TIMER); CALL_POLL_TIMER = null; }
+}
+async function startCallFromThread() {
+  const peer = (typeof MSG_STATE !== 'undefined' && MSG_STATE) ? MSG_STATE.peer : null;
+  if (!peer) { toast('Open a chat first to call'); return; }
+  if (CALL.state !== 'idle') { toast('Already in a call'); return; }
+  const title = (typeof MSG_STATE !== 'undefined' && MSG_STATE.title) || peer;
+  const stream = await _callGetMic();
+  if (!stream) return; // _callGetMic already toasted
+  try {
+    const j = await api('/api/calls/start', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({peer: peer})});
+    CALL.id = j.call.id; CALL.peer = peer; CALL.peerName = title;
+    CALL.stream = stream; CALL.state = 'outgoing';
+    CALL.lastSignalId = 0; CALL.muted = false;
+    renderCallOverlay();
+    _callMakePeerConnection();
+    const offer = await CALL.pc.createOffer();
+    await CALL.pc.setLocalDescription(offer);
+    await api('/api/calls/' + CALL.id + '/signal', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({kind: 'offer', payload: offer})});
+    startCallPoll();
+  } catch (e) {
+    _callStopStream();
+    CALL.id = null; CALL.state = 'idle';
+    hideCallOverlay();
+    toast('Could not start the call: ' + e.message);
+  }
+}
+async function acceptCall() {
+  if (!CALL_INCOMING) return;
+  const inc = CALL_INCOMING;
+  CALL_INCOMING = null;
+  const stream = await _callGetMic();
+  if (!stream) {
+    // No mic, no call: decline so the caller is not left ringing.
+    CALL.state = 'idle';
+    hideCallOverlay();
+    try { await api('/api/calls/' + inc.id + '/decline', {method: 'POST'}); } catch (e) {}
+    return;
+  }
+  try {
+    await api('/api/calls/' + inc.id + '/accept', {method: 'POST'});
+    CALL.id = inc.id; CALL.peer = inc.caller;
+    CALL.peerName = inc.callerName || inc.caller;
+    CALL.stream = stream; CALL.state = 'incall';
+    CALL.lastSignalId = 0; CALL.muted = false;
+    CALL.startedAt = Date.now();
+    renderCallOverlay();
+    startCallTimer();
+    _callMakePeerConnection();
+    startCallPoll();
+  } catch (e) {
+    _callStopStream();
+    CALL.state = 'idle';
+    hideCallOverlay();
+    toast('Could not answer the call: ' + e.message);
+  }
+}
+async function declineCall() {
+  if (!CALL_INCOMING) return;
+  const id = CALL_INCOMING.id;
+  CALL_INCOMING = null;
+  CALL.state = 'idle';
+  hideCallOverlay();
+  try { await api('/api/calls/' + id + '/decline', {method: 'POST'}); } catch (e) {}
+}
+async function endCall() {
+  const id = CALL.id;
+  _callTeardown();
+  if (id) {
+    try { await api('/api/calls/' + id + '/end', {method: 'POST'}); } catch (e) {}
+  }
+}
+function toggleCallMute() {
+  CALL.muted = !CALL.muted;
+  if (CALL.stream) {
+    CALL.stream.getTracks().forEach(function (tr) {
+      try { tr.enabled = !CALL.muted; } catch (e) {}
+    });
+  }
+  const b = document.getElementById('call-mute-btn');
+  if (b) {
+    b.textContent = CALL.muted ? 'Unmute' : 'Mute';
+    b.classList.toggle('muted', CALL.muted);
+  }
+}
+// The dashboard is the only page with #msg-view; start the call
+// poller once, here, so an incoming call is seen from the thread
+// list too — not only inside a thread.
+if (typeof document !== 'undefined' && document.getElementById &&
+    document.getElementById('msg-view')) {
+  startCallPoll();
 }
 
