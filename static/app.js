@@ -2309,7 +2309,7 @@ const SEC_META = {
   lowgb: {title: 'Under 10GB left', cls: 'sec-lowgb', badge: 'badge-lowgb',
           listKey: 'low_gb',
           empty: 'No keys under 10 GB left.', row: lowGbRowHtml},
-  expired: {title: 'Expired keys', cls: 'sec-expired', badge: 'badge-expired',
+  expired: {title: 'Expired key', cls: 'sec-expired', badge: 'badge-expired',
             listKey: 'expired',
             empty: 'No expired keys.', row: expiredRowHtml},
 };
@@ -2614,7 +2614,7 @@ function channelSoldBoxHtml(owner) {
   // main box) so the one-line header fits 360px, and the header
   // carries the M pill too — same one-line header as the main
   // box. The NEW tag is gone.
-  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEYS';
+  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEY';
   const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
   const mo = soldMonthsOf(day ? (day.summary || []) : []);
   let html = '<div class="chsold-box">' +
@@ -2735,7 +2735,7 @@ function totalSoldBoxHtml() {
   let html = '<div class="tsold-box">' +
     '<div class="sec-head sold-head' + (open ? ' sold-open' : '') +
     '" onclick="toggleTotalSoldBox(event)">' +
-    '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">TOTAL TODAY\'S SOLD KEYS</span>' +
+    '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">TOTAL TODAY\'S SOLD KEY</span>' +
     (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
     '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewTotalSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
@@ -2872,7 +2872,7 @@ function renderSoldKeyBox() {
   const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
   const canPrev = !!viewIso && viewIso > earliest;
   const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
-  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEYS';
+  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEY';
   // v6.2.15 (item 6, Design B): the bar is ONE full-width pink box
   // like the TOTAL boxes — title (+ date under it) at the left, the
   // ‹ › chevrons side by side inside the box at the right end, the
@@ -3271,7 +3271,7 @@ function totalMovedBoxHtml() {
   let html = '<div class="moved-box">' +
     '<div class="sec-head moved-head' + (open ? ' moved-open' : '') +
     '" onclick="toggleMovedBoxKey(\'total\', event)">' +
-    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">TOTAL MOVED KEYS</span>' +
+    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">TOTAL MOVED KEY</span>' +
     (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
     '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewTotalMovedDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
@@ -3313,7 +3313,7 @@ function movedBoxHtml(owner) {
   let html = '<div class="moved-box">' +
     '<div class="sec-head moved-head' + (open ? ' moved-open' : '') +
     '" onclick="toggleMovedBoxKey(\'' + k + '\', event)">' +
-    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">MOVED KEYS</span>' +
+    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">MOVED KEY</span>' +
     (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
     '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewMovedDate(\'' + k + '\', soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
