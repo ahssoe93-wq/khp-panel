@@ -17,15 +17,30 @@ async function api(path, opts) {
   if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
   return j;
 }
+/* v6.2.25 (item n) Quick Sell: copyText returns whether the copy
+   worked. The Clipboard API needs the tap's gesture — after the
+   create round-trip that gesture may be spent, so the old
+   execCommand fallback runs next; when both fail the caller shows
+   the on-screen Copy button instead of claiming success. */
 async function copyText(text, msg) {
+  let ok = false;
   try {
     await navigator.clipboard.writeText(text);
+    ok = true;
   } catch (e) {
-    const ta = document.createElement('textarea');
-    ta.value = text; document.body.appendChild(ta);
-    ta.select(); document.execCommand('copy'); ta.remove();
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand('copy');
+      ta.remove();
+    } catch (e2) { ok = false; }
   }
-  toast(msg || 'Copied');
+  toast(msg || (ok ? 'Copied' : 'Copy failed — tap Copy to try again'));
+  return ok;
 }
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -212,6 +227,30 @@ let OV_BY_OWNER = {};
 let OV_TOTAL = null;
 let OV_STATS = null, OVERVIEW_LOADED = false;
 let EXP_COUNTS = {};
+// v6.2.25 (W4, k/w): the caller's own per-user labels + server
+// notes, loaded once per dashboard load. MY_LABELS = {channel,
+// servers: {id: label}}; MY_NOTES = {server_id: note}. Admin
+// dashboards never apply these (canonical names stay); a
+// reseller's own dashboard applies their own labels/notes only.
+let MY_LABELS = {channel: null, servers: {}};
+let MY_NOTES = {};
+// v6.2.25 (W4, q/m): the admin-dashboard payload from
+// /api/key-overview — over-90% keys, resellers online,
+// today-vs-yesterday, Today's Money. Null until the first
+// overview lands (and null for resellers on the admin-only ones).
+let OV_OVER90 = null, OV_RESELLERS_ONLINE = null, OV_TVY = null;
+let OV_TODAY_MONEY = null;
+// v6.2.25 (W4, r): the current KHP notice (null = none / not loaded).
+let KHP_NOTICE = null;
+// v6.2.25 (W4, x): auto-lock — minutes from /api/me (default 30).
+let IDLE_MINUTES = 30, IDLE_TIMER = null, IDLE_BOUND = false;
+// v6.2.25 (W4, k): the canonical channel name as the server
+// rendered it, so clearing a per-user channel label restores it.
+let CANONICAL_DISPLAY = '';
+try {
+  const _h1 = document.querySelector('.hdr-brand h1');
+  if (_h1) CANONICAL_DISPLAY = _h1.textContent || '';
+} catch (e) { /* header absent on the login page */ }
 // v6.1.4: per-server online counts from /api/key-overview
 // (server_id -> N online now, or null when that server's scan
 // failed). Null/missing = unknown — the row shows no count, never
@@ -349,6 +388,9 @@ async function loadDashboard(force) {
     const ovP = api('/api/key-overview').catch(() => null);
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
+    const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k/w)
+    const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
+    const lockP = ensureAutoLock().catch(() => null); // v6.2.25 (W4, x)
     const sj = await api('/api/servers');
     SERVERS = sj.servers;
     IS_ADMIN = sj.role === 'admin';
@@ -385,6 +427,15 @@ async function loadDashboard(force) {
     await salesP;
     applySalesToServers();
     renderServers();
+    // v6.2.25 (W4, k/w/r/x): labels + notes landed in parallel — the
+    // server rows re-render with the caller's own names/notes now
+    // that MY_LABELS / MY_NOTES are filled (the early render above
+    // used canonical names).
+    await labelsP;
+    await noticeP;
+    await lockP;
+    renderServers();
+    renderNotice();
     // v6.2.22 (W2): the moved-keys set landed in parallel too —
     // apply it and re-render so the MOVED KEYS bars get their
     // counts on the first load, not only on the next refresh.
@@ -393,7 +444,7 @@ async function loadDashboard(force) {
     snapshotTab('/dashboard');
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
-    if (typeof maybeReturnToSales === 'function') maybeReturnToSales();
+    if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
   } catch (e) {
     document.getElementById('server-list').innerHTML =
       '<div class="error">Could not load servers: ' + esc(e.message) + '</div>';
@@ -404,11 +455,17 @@ async function loadDashboard(force) {
    touch the DOM when the HTML actually changed. */
 async function refreshDashboardQuiet() {
   if (!document.getElementById('server-list')) return; // not on dashboard
+  // v6.2.25 (W4, k/x): the snapshot-restore path never runs
+  // loadDashboard, so labels + the auto-lock timer arm here too
+  // (labels re-render the rows once they land).
+  loadMyLabelsAndNotes().then(() => renderServers()).catch(() => {});
+  ensureAutoLock().catch(() => {});
   try {
     const healthP = api('/api/health').catch(() => null);
     const ovP = api('/api/key-overview').catch(() => null);
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
+    const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const h = await healthP;
     if (h) {
       HEALTH = {};
@@ -434,6 +491,7 @@ async function refreshDashboardQuiet() {
     renderServers();
     const mj2 = await movesP; // v6.2.22 (W2): same, for moved keys
     if (mj2) { applyMoves(mj2); renderServers(); }
+    await noticeP; // v6.2.25 (W4, r): a new/edited notice shows up within 60s
     snapshotTab('/dashboard');
     reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
   } catch (e) { /* quiet: a failed background tick just tries again next minute */ }
@@ -527,6 +585,13 @@ function bindDashPtr() {
   }, 'dash');
 }
 function refreshMsgThread() {
+  // v6.2.25 (item u): while a search is active, refresh means
+  // re-run the search — the full thread must never clobber the
+  // filtered list (same guard as the 3s poll below).
+  if (typeof MSG_SEARCH_Q !== 'undefined' && MSG_SEARCH_Q) {
+    runMsgSearch(MSG_SEARCH_Q);
+    return Promise.resolve();
+  }
   // The same fetch the 3s poll runs — renderMsgList keeps the
   // reader exactly where they are (bottom follows, above stays).
   if (!MSG_STATE.key) return Promise.resolve();
@@ -553,6 +618,60 @@ function refreshServerPage() {
 function bindServerPtr() {
   bindPullToRefresh(function () { return window; }, refreshServerPage, 'server');
 }
+/* v6.2.25 (item d): REAL refresh of the server-page key list — a
+   fresh GET /api/server/<id>/clients from the panel, never a
+   re-render of the stale local list, so a key deleted elsewhere
+   disappears at once. Sort / filter / search stay exactly as the
+   user left them (no resetListToNewest here); scroll is untouched.
+   Used by BOTH the Refresh button (d2) and the triple-tap (d1). */
+let REFRESHING_KEYS = false;
+async function refreshServerKeys(btn) {
+  if (REFRESHING_KEYS) return;
+  REFRESHING_KEYS = true;
+  const b = btn || document.getElementById('refresh-keys-btn');
+  if (b) b.disabled = true;
+  toast('Refreshing keys from server…');
+  try {
+    const j = await api('/api/server/' + SERVER_ID + '/clients');
+    ALL_CLIENTS = j.clients;
+    const ca = document.getElementById('count-all');
+    if (ca) ca.textContent = ALL_CLIENTS.length;
+    const ss = document.getElementById('srv-status');
+    if (ss) ss.textContent = ALL_CLIENTS.length + ' clients';
+    const dot = document.getElementById('srv-dot');
+    if (dot) dot.className = 'dot on';
+    renderClients();
+    toast('Keys refreshed');
+  } catch (e) { toast('Refresh failed: ' + e.message); }
+  if (b) b.disabled = false;
+  REFRESHING_KEYS = false;
+}
+/* v6.2.25 (item d1): triple-tap on any EMPTY space inside a key
+   card (3 taps on the same card within 700ms) triggers the same
+   real refresh. Taps on buttons, the checkbox, links or the move
+   picker are NOT empty space and never count — so Show/Hide,
+   Renew, Delete etc. can never triple-fire a refresh. Bound once
+   on #client-list (the element survives renderClients, only its
+   innerHTML is replaced). */
+let CARD_TAPS = {t: 0, n: 0, key: ''};
+function bindClientListTap() {
+  const list = document.getElementById('client-list');
+  if (!list || list._khpTapBound) return;
+  list._khpTapBound = true;
+  list.addEventListener('click', (ev) => {
+    const card = ev.target && ev.target.closest
+      ? ev.target.closest('.card.client') : null;
+    if (!card) return;
+    if (ev.target.closest('button, input, a, select, textarea, .move-picker')) return;
+    const nm = card.querySelector('.name-text');
+    const key = nm ? nm.textContent : '';
+    const now = Date.now();
+    if (CARD_TAPS.key === key && now - CARD_TAPS.t < 700) CARD_TAPS.n += 1;
+    else CARD_TAPS = {t: now, n: 1, key: key};
+    CARD_TAPS.t = now;
+    if (CARD_TAPS.n >= 3) { CARD_TAPS.n = 0; refreshServerKeys(); }
+  });
+}
 /* v6.1.1: one overview payload feeds the blue/yellow/red stat cards
    (global TRUE totals) and the per-owner key sections. The server-card
    "N expiring" notes come from the combined per-owner 3-day lists. */
@@ -573,6 +692,15 @@ function applyOverview(j) {
   SOLD_BY_OWNER_LOADED = !!j.sold_by_owner;
   // v6.1.4: per-server online counts (same scan as the strip).
   OV_PER_SERVER_ONLINE = j.per_server_online || null;
+  // v6.2.25 (W4, q/m): admin-dashboard additions ride this payload.
+  OV_OVER90 = j.over90 || null;
+  OV_RESELLERS_ONLINE = j.resellers_online || null;
+  OV_TVY = j.today_vs_yesterday || null;
+  OV_TODAY_MONEY = j.today_money || null;
+  renderOver90Strip();
+  renderAdminDashRows();
+  renderTodayMoneyBox();
+  renderResellerContactKHP();
   EXP_COUNTS = {};
   Object.values(OV_BY_OWNER).forEach(o => {
     (o.expiring || []).forEach(c => { EXP_COUNTS[c.server_id] = (EXP_COUNTS[c.server_id] || 0) + 1; });
@@ -590,6 +718,291 @@ function applyOverview(j) {
   renderServers(); // sections live inside the server list now
   renderSoldKeyBox(); // v6.2.9: the box above the server list
   reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
+}
+/* ---- v6.2.25 (W4) ---- */
+/* (k) per-user labels: the display name for a server on THIS
+   user's dashboard — their own label when set, else the canonical
+   server name. The admin dashboard never calls this (it renders
+   canonical names from the server payload). */
+function serverLabel(s) {
+  if (!s || IS_ADMIN) return s ? s.name : '';
+  const lab = MY_LABELS.servers ? MY_LABELS.servers[s.id] : null;
+  return lab || s.name;
+}
+function labelForServerId(id, fallback) {
+  if (IS_ADMIN) return fallback || '';
+  const lab = MY_LABELS.servers ? MY_LABELS.servers[id] : null;
+  return lab || fallback || '';
+}
+function applyMyChannelLabel() {
+  const h1 = document.querySelector('.hdr-brand h1');
+  if (!h1) return;
+  // A reseller's own channel label replaces the header name in
+  // THEIR panel only; the admin header is untouched (admins have
+  // no channel label — the endpoint only ever returns their own,
+  // and the admin never sets one).
+  if (!IS_ADMIN && MY_LABELS.channel) h1.textContent = MY_LABELS.channel;
+  else if (CANONICAL_DISPLAY) h1.textContent = CANONICAL_DISPLAY;
+  try { fitHeaderTitle(); } catch (e) { /* header fit is best-effort */ }
+}
+async function loadMyLabelsAndNotes() {
+  try {
+    const j = await api('/api/me/labels');
+    if (j.labels) MY_LABELS = j.labels;
+  } catch (e) { /* labels stay empty — canonical names render */ }
+  try {
+    const j = await api('/api/me/server-notes');
+    if (j.notes) MY_NOTES = j.notes;
+  } catch (e) { /* notes stay empty */ }
+  applyMyChannelLabel();
+}
+/* (w) the note line under a server row, when the caller has one. */
+function serverNoteHtml(s) {
+  const n = MY_NOTES ? MY_NOTES[s.id] : null;
+  return n ? '<div class="muted small srv-note">Note: ' + esc(n) + '</div>' : '';
+}
+/* (r) KHP notice banner at the top of the dashboard (admin +
+   resellers alike — the admin sees it as posted). */
+function renderNotice() {
+  const el = document.getElementById('khp-notice-box');
+  if (!el) return;
+  const t = KHP_NOTICE && KHP_NOTICE.text ? KHP_NOTICE.text : '';
+  el.innerHTML = t ? '<div class="khp-notice"><b>KHP notice:</b> ' + esc(t) + '</div>' : '';
+}
+async function loadNotice() {
+  try {
+    const j = await api('/api/notice');
+    KHP_NOTICE = j.notice || null;
+  } catch (e) { /* notice stays as-is on a failed fetch */ }
+  renderNotice();
+}
+/* (q) the amber 90% strip, RIGHT UNDER the Down Servers strip on
+   the ADMIN dashboard only. Tap it to see those keys; tap a key
+   to open its server page. Count is the TRUE total (the list is
+   capped at 100 rows by the server). */
+let OV90_OPEN = false;
+function renderOver90Strip() {
+  const wrap = document.getElementById('over90-strip-wrap');
+  if (!wrap) return;
+  if (!IS_ADMIN || !OV_OVER90) { wrap.innerHTML = ''; return; }
+  const n = OV_OVER90.count || 0;
+  if (!n) { wrap.innerHTML = ''; return; }
+  let html = '<button type="button" class="over90-strip" onclick="toggleOver90()">' +
+    '<span>Keys over 90% used: <b>' + n + '</b></span><span class="os-chev">›</span></button>';
+  if (OV90_OPEN) {
+    const keys = OV_OVER90.keys || [];
+    html += '<div class="over90-list">' + (keys.length ? keys.map(c =>
+      '<div class="over90-row" onclick="location.href=\'/server/' + c.server_id +
+      '?key=' + encodeURIComponent(c.name) + '\'">' +
+      '<span class="over90-name">' + esc(c.name) + '</span>' +
+      '<span class="over90-srv">' + esc(labelForServerId(c.server_id, c.server_name)) + '</span>' +
+      '<span class="over90-pct">' + (c.pct || 0) + '%</span></div>').join('') :
+      '<div class="muted small" style="padding:8px 2px">List unavailable — count is ' + n + '.</div>') +
+      '</div>';
+  }
+  wrap.innerHTML = html;
+}
+function toggleOver90() {
+  OV90_OPEN = !OV90_OPEN;
+  renderOver90Strip();
+}
+/* (q) admin row: who of the resellers is online now + today vs
+   yesterday (grand total across all owners for the admin). */
+function renderAdminDashRows() {
+  const el = document.getElementById('dash-admin-rows');
+  if (!el) return;
+  if (!IS_ADMIN) { el.innerHTML = ''; return; }
+  let html = '';
+  if (OV_RESELLERS_ONLINE) {
+    const names = OV_RESELLERS_ONLINE.online || [];
+    html += '<div class="dash-extra-row"><span class="dash-extra-label">Resellers online</span>' +
+      '<span class="dash-extra-val">' + OV_RESELLERS_ONLINE.online_count + ' / ' +
+      OV_RESELLERS_ONLINE.total + (names.length ? ' — ' + esc(names.join(', ')) : '') + '</span></div>';
+  }
+  if (OV_TVY) {
+    const d = (OV_TVY.today || 0) - (OV_TVY.yesterday || 0);
+    const arrow = d > 0 ? '▲ +' + d : (d < 0 ? '▼ ' + d : '— 0');
+    html += '<div class="dash-extra-row"><span class="dash-extra-label">Today vs yesterday</span>' +
+      '<span class="dash-extra-val">Today ' + (OV_TVY.today || 0) + ' keys • Yesterday ' +
+      (OV_TVY.yesterday || 0) + ' keys (' + arrow + ')</span></div>';
+  }
+  el.innerHTML = html;
+}
+/* (m) TODAY'S MONEY — admin only, amber box like the sample.
+   Money = preset price x keys created today, NOT cash received
+   (the footnote says so, as sampled). Rows are per reseller in
+   dashboard order; owners with no sales today still show 0. */
+function renderTodayMoneyBox() {
+  const el = document.getElementById('today-money-box');
+  if (!el) return;
+  if (!IS_ADMIN || !OV_TODAY_MONEY) { el.innerHTML = ''; return; }
+  const m = OV_TODAY_MONEY;
+  const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
+  let html = '<div class="money-box"><div class="money-title">TODAY\'S MONEY</div>' +
+    '<div class="money-sub">Admin only - preset price x keys created today</div>';
+  (m.rows || []).forEach(r => {
+    html += '<div class="money-row"><span class="money-name">' + esc(r.short || r.owner) + '</span>' +
+      '<span class="money-mid">' + r.keys + ' key' + (r.keys === 1 ? '' : 's') +
+      ' • ' + r.months + ' mo</span>' +
+      '<span class="money-amt">' + fmtKs(r.money) + '</span></div>';
+  });
+  html += '<div class="money-row money-total"><span class="money-name">TOTAL</span>' +
+    '<span class="money-mid">' + m.total_keys + ' key' + (m.total_keys === 1 ? '' : 's') +
+    ' • ' + m.total_months + ' mo</span>' +
+    '<span class="money-amt">' + fmtKs(m.total_money) + '</span></div>' +
+    '<div class="money-foot">Money = preset price x keys created - not cash received. ' +
+    'A credit key still counts at its preset price.</div></div>';
+  el.innerHTML = html;
+}
+/* (q) reseller dashboard Contact KHP shortcut — opens the
+   in-panel Messages thread with the admin (panel contact, as in
+   Settings). Admins never see it. */
+function renderResellerContactKHP() {
+  const el = document.getElementById('reseller-contact-khp');
+  if (!el) return;
+  if (IS_ADMIN) { el.innerHTML = ''; return; }
+  el.innerHTML = '<button type="button" class="btn block reseller-contact-btn" ' +
+    'onclick="contactKHPShortcut()">Contact KHP</button>';
+}
+function contactKHPShortcut() {
+  // Open Messages first (the thread lives inside that view), then
+  // the KHP thread itself.
+  goMessages();
+  try { openNewKHPThread(); } catch (e) { /* list stays open */ }
+}
+/* (x) AUTO-LOCK — client-side idle timer. Real user activity only
+   (tap / key / touch) resets it; the 60s dashboard refresh and the
+   message poll do NOT, or an open dashboard would never lock. The
+   server enforces the same timeout on the next request, so the
+   timer is never the only guard. */
+function armIdleTimer() {
+  if (IDLE_TIMER) { clearTimeout(IDLE_TIMER); IDLE_TIMER = null; }
+  const mins = IDLE_MINUTES || 30;
+  IDLE_TIMER = setTimeout(function () {
+    try { location.href = '/logout'; } catch (e) { /* already gone */ }
+  }, mins * 60 * 1000);
+  if (!IDLE_BOUND) {
+    IDLE_BOUND = true;
+    ['click', 'keydown', 'touchstart'].forEach(ev =>
+      document.addEventListener(ev, function () {
+        if (IDLE_TIMER) { clearTimeout(IDLE_TIMER); IDLE_TIMER = null; }
+        armIdleTimer();
+      }, {passive: true}));
+  }
+}
+async function ensureAutoLock() {
+  try {
+    const j = await api('/api/me');
+    if (j.idle_timeout_minutes) IDLE_MINUTES = j.idle_timeout_minutes;
+  } catch (e) { /* keep the 30-minute default */ }
+  armIdleTimer();
+  const pills = document.querySelectorAll('.auto-lock-pill');
+  pills.forEach(p => p.classList.toggle(
+    'sel', parseInt(p.dataset.minutes, 10) === IDLE_MINUTES));
+}
+function setAutoLockPill(minutes) {
+  IDLE_MINUTES = minutes;
+  document.querySelectorAll('.auto-lock-pill').forEach(p =>
+    p.classList.toggle('sel', parseInt(p.dataset.minutes, 10) === minutes));
+}
+async function saveAutoLock() {
+  const msg = document.getElementById('autolock-msg');
+  try {
+    const j = await api('/api/me/auto-lock', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({minutes: IDLE_MINUTES})});
+    IDLE_MINUTES = j.idle_timeout_minutes || IDLE_MINUTES;
+    armIdleTimer();
+    if (msg) msg.textContent = 'Auto-lock saved: ' + IDLE_MINUTES + ' minutes.';
+    toast('Auto-lock saved');
+  } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
+}
+/* (r) admin notice editor (Settings → KHP NOTICE). */
+async function loadNoticeAdmin() {
+  const ta = document.getElementById('notice-text');
+  if (!ta) return;
+  try {
+    const j = await api('/api/notice');
+    ta.value = (j.notice && j.notice.text) || '';
+  } catch (e) { /* textarea stays blank on a failed load */ }
+}
+async function saveNotice() {
+  const ta = document.getElementById('notice-text');
+  const msg = document.getElementById('notice-msg');
+  if (!ta) return;
+  try {
+    await api('/api/notice', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: ta.value.trim()})});
+    KHP_NOTICE = {text: ta.value.trim()};
+    renderNotice();
+    if (msg) msg.textContent = ta.value.trim() ? 'Notice saved — resellers see it at the top of their dashboard.' : 'Notice cleared.';
+    toast('Notice saved');
+  } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
+}
+async function clearNotice() {
+  const ta = document.getElementById('notice-text');
+  if (ta) ta.value = '';
+  await saveNotice();
+}
+/* (w) server-page note save (server.html note card). */
+async function saveServerNote() {
+  const inp = document.getElementById('srv-note-input');
+  const msg = document.getElementById('srv-note-msg');
+  if (!inp || typeof SERVER_ID === 'undefined') return;
+  try {
+    const j = await api('/api/me/server-notes', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({server_id: SERVER_ID, note: inp.value.trim()})});
+    MY_NOTES[SERVER_ID] = j.note || '';
+    if (!j.note) delete MY_NOTES[SERVER_ID];
+    if (msg) msg.textContent = j.note ? 'Note saved — only you see it.' : 'Note cleared.';
+    toast('Note saved');
+  } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
+}
+async function loadServerNote() {
+  const inp = document.getElementById('srv-note-input');
+  if (!inp || typeof SERVER_ID === 'undefined') return;
+  try {
+    const j = await api('/api/me/server-notes');
+    if (j.notes) MY_NOTES = j.notes;
+    inp.value = MY_NOTES[SERVER_ID] || '';
+  } catch (e) { /* input stays blank on a failed load */ }
+}
+/* (k) reseller server-names editor (Settings → My server names). */
+async function loadMyServerNames() {
+  const wrap = document.getElementById('rs-server-names');
+  if (!wrap) return;
+  try {
+    const j = await api('/api/servers');
+    const labels = MY_LABELS.servers || {};
+    const rows = (j.servers || []).map(s =>
+      '<div class="rs-srv-row"><span class="rs-srv-canon">' + esc(s.name) + '</span>' +
+      '<input class="rs-srv-input" data-server-id="' + s.id + '" value="' +
+      esc(labels[s.id] || s.name) + '" autocomplete="off"></div>').join('');
+    wrap.innerHTML = rows || '<div class="muted small">No servers yet.</div>';
+  } catch (e) {
+    wrap.innerHTML = '<div class="error">Could not load servers: ' + esc(e.message) + '</div>';
+  }
+}
+async function saveMyServerNames() {
+  const wrap = document.getElementById('rs-server-names');
+  const msg = document.getElementById('rs-server-names-msg');
+  if (!wrap) return;
+  const servers = {};
+  wrap.querySelectorAll('.rs-srv-input').forEach(inp => {
+    servers[inp.dataset.serverId] = inp.value.trim();
+  });
+  try {
+    const j = await api('/api/me/labels', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({servers: servers})});
+    MY_LABELS = j.labels || MY_LABELS;
+    applyMyChannelLabel();
+    renderServers();
+    if (msg) msg.textContent = 'Server names saved. Only you see these names.';
+    toast('Server names saved');
+  } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
 }
 function initDashboard() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
@@ -653,10 +1066,11 @@ function downRowHtml(s) {
   // Owner shown in the admin view only — a reseller's down list holds
   // their own servers, so the owner there is always themselves.
   const owner = IS_ADMIN ? ' • ' + esc(s.owner_display || s.owner || '') : '';
-  return '<div class="server down down-row" onclick="location.href=\'/server/' + s.id + '\'">' +
+  return '<div class="server down down-row" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
     '<div class="flag">' + flagFor(s.country) + '</div>' +
-    '<div class="grow"><b style="font-size:15px">' + esc(s.name) + '</b>' +
+    '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) + '</b>' +
     '<div class="muted small">' + type + ' • ' + esc(countryName(s.country)) + owner + '</div>' +
+    serverNoteHtml(s) +
     '<div class="muted small down-seen">' + seen + '</div></div>' +
     '<span class="chev chev-l3">›</span></div>';
 }
@@ -970,6 +1384,10 @@ function startMsgThreadPoll() {
   stopMsgThreadPoll();
   MSG_THREAD_TIMER = setInterval(async () => {
     if (!MSG_STATE.key || MSG_STATE.key === 'admin|KHP') return;
+    // v6.2.25 (item u): an active search owns the list — the
+    // poll must not replace the filtered rows with the full
+    // thread (refreshMsgThread re-runs the search instead).
+    if (typeof MSG_SEARCH_Q !== 'undefined' && MSG_SEARCH_Q) return;
     try {
       const j = await api('/api/messages/thread/' +
         encodeURIComponent(MSG_STATE.key));
@@ -1157,6 +1575,9 @@ async function renderMsgPeers() {
 async function renderMsgThreads() {
   const list = document.getElementById('msg-thread-list');
   if (!list) return;
+  // v6.2.25 (item g): chat-list long-press binds once (delegation
+  // on #msg-thread-list) — same pattern as bindMsgLongPress.
+  if (typeof bindMsgThreadLongPress === 'function') bindMsgThreadLongPress();
   await renderMsgPeers();
   // v6.2.24 (item 13): retry the threads fetch ONCE (~1s) before
   // showing the error. A single failed tick used to wipe the whole
@@ -1204,7 +1625,7 @@ async function renderMsgThreads() {
   // harness extracts this function without the new helper.)
   const _short = typeof fmtMsgTimeShort === 'function' ? fmtMsgTimeShort : function () { return ''; };
   const sig = threads.map(t => t.key + ':' + t.last_at + ':' +
-    (t.unread || 0)).join('|');
+    (t.unread || 0) + ':' + (t.pinned ? 1 : 0)).join('|');
   if (typeof MSG_THREADS_SIG !== 'undefined' && sig === MSG_THREADS_SIG) return;
   MSG_THREADS_SIG = sig;
   // v6.2.21 (item 9): the section heading is "CHAT LISTS" (was
@@ -1213,9 +1634,12 @@ async function renderMsgThreads() {
   // harness still pins "Chats" — classified intentional in the
   // v6.2.21 suite.
   list.innerHTML = '<div class="msg-sec-label">CHAT LISTS</div>' + threads.map(t =>
-    '<button type="button" class="msg-thread-row" onclick="openMsgThread(\'' + esc(t.key) + '\')">' +
+    '<button type="button" class="msg-thread-row" data-tkey="' + esc(t.key) + '" onclick="openMsgThread(\'' + esc(t.key) + '\')">' +
     '<span class="msg-thread-text"><span class="msg-thread-name">' + esc(t.title) + '</span><br>' +
     '<span class="msg-thread-preview">' + esc(t.last_sender) + ': ' + esc(t.last_body) + ' • ' + _short(t.last_at) + '</span></span>' +
+    // v6.2.25 (item g): a pinned thread carries a PINNED pill
+    // (server sorts pinned rows to the top).
+    (t.pinned ? '<span class="msg-pinned-pill">PINNED</span>' : '') +
     (t.unread ? '<span class="msg-unread">' + (t.unread > 99 ? '99+' : t.unread) + '</span>' : '') +
     '</button>').join('');
 }
@@ -1245,6 +1669,8 @@ function backToMsgList() {
   if (typeof stopMsgThreadPoll === 'function') stopMsgThreadPoll();
   MSG_TYPING = false;
   MSG_LIST_SIG = ''; // v6.2.18 (item 8): next open re-renders fresh
+  // v6.2.25 (item u): leaving the thread clears any search.
+  if (typeof resetMsgSearch === 'function') resetMsgSearch();
   if (typeof updateMsgTyping === 'function') updateMsgTyping();
   // v6.2.17 (item 3): the thread header status belongs to the
   // open thread only — hide it back on the list.
@@ -1264,6 +1690,15 @@ function backToMsgList() {
   renderMsgThreads();
 }
 async function openMsgThread(key) {
+  // v6.2.25 (item g): the ghost click from a long-press release
+  // (touch fires click right after the 500ms hold) must not open
+  // the thread behind the sheet. The sheet stamps
+  // MSG_THREAD_LP_SUPPRESS when it opens; ignore opens within
+  // 700ms of it, and while any action sheet is still open.
+  if (typeof MSG_THREAD_LP_SUPPRESS !== 'undefined' &&
+      Date.now() - MSG_THREAD_LP_SUPPRESS < 700) return;
+  const _sheet = document.getElementById('msg-action-sheet');
+  if (_sheet && !_sheet.hidden) return;
   // Title / writable / peer come from the MSG_THREADS cache (never
   // from inline onclick strings — a display name with an apostrophe
   // would break the handler). A fresh KHP thread (no messages yet)
@@ -1305,6 +1740,8 @@ async function openMsgThread(key) {
   if (inputRow) inputRow.style.display = writable ? '' : 'none';
   if (msgList) msgList.innerHTML = '<div class="spin">Loading…</div>';
   MSG_LIST_SIG = ''; // v6.2.18 (item 8): fresh open re-renders
+  // v6.2.25 (item u): a search never survives a thread change.
+  if (typeof resetMsgSearch === 'function') resetMsgSearch();
   // v6.2.24 (item 10): long-press sheet binds once (delegation on
   // #msg-list); a reply draft never survives a thread change.
   if (typeof bindMsgLongPress === 'function') bindMsgLongPress();
@@ -1638,6 +2075,12 @@ const MSG_REACT_EMOJIS = ['❤️', '😂', '👍', '😮', '😢', '🙏'];
 let MSG_LAST_MESSAGES = []; // last rendered thread (sheet lookups)
 let MSG_LAST_PINNED = null; // the thread's pinned message, if any
 let MSG_REPLY = null; // {id, sender_name, body} — the reply draft
+// v6.2.25 (item u): in-thread search — the active query ('' = no
+// search) + the input debounce timer. While a query is active
+// the 3s poll and refreshMsgThread re-run the search instead of
+// the full thread, so the filtered list is never clobbered.
+let MSG_SEARCH_Q = '';
+let MSG_SEARCH_TIMER = null;
 let MSG_LP_BOUND = false; // long-press listeners bound once
 let MSG_LP_TIMER = null;
 let MSG_LP_MID = null;
@@ -1749,6 +2192,125 @@ async function deleteMsg(mid, scope) {
     refreshMsgThread();
   } catch (e) { toast('Delete failed: ' + e.message); }
 }
+/* v6.2.25 (item g): long-press a CHAT LISTS row -> Pin / Delete
+   for me / Cancel. Same 500ms hold + delegation pattern as the
+   message long-press above, but bound on #msg-thread-list — the
+   peer rows in #msg-peer-list are NOT chats, so no sheet opens
+   there. Pin is per-user (thread_pins): the thread stays at the
+   TOP of MY list with a PINNED pill. Delete for me hides the
+   thread from MY list only (thread_hidden); the other side
+   keeps it. NO delete-for-everyone in this version. The sheet
+   reuses the message sheet + backdrop (ensureMsgActionSheet).
+   A long-press on touch ALSO fires a click on release — the
+   sheet-open stamps MSG_THREAD_LP_SUPPRESS so openMsgThread
+   ignores that ghost click (see the guard there). */
+let MSG_THREAD_LP_BOUND = false; // long-press listeners bound once
+let MSG_THREAD_LP_TIMER = null;
+let MSG_THREAD_LP_KEY = null;
+let MSG_THREAD_LP_SUPPRESS = 0; // Date.now() of the last sheet-open
+function bindMsgThreadLongPress() {
+  if (MSG_THREAD_LP_BOUND) return;
+  const list = document.getElementById('msg-thread-list');
+  if (!list) return;
+  MSG_THREAD_LP_BOUND = true;
+  const rowOf = function (ev) {
+    const t = ev.target;
+    if (!t || !t.closest) return null;
+    return t.closest('.msg-thread-row[data-tkey]');
+  };
+  // 500ms hold opens the sheet; any move or lift cancels it.
+  list.addEventListener('touchstart', function (ev) {
+    const row = rowOf(ev);
+    if (!row) return;
+    MSG_THREAD_LP_KEY = row.getAttribute('data-tkey');
+    clearTimeout(MSG_THREAD_LP_TIMER);
+    MSG_THREAD_LP_TIMER = setTimeout(function () {
+      if (MSG_THREAD_LP_KEY) openMsgThreadSheet(MSG_THREAD_LP_KEY);
+    }, 500);
+  }, {passive: true});
+  list.addEventListener('touchmove', function () {
+    MSG_THREAD_LP_KEY = null;
+    clearTimeout(MSG_THREAD_LP_TIMER);
+  }, {passive: true});
+  list.addEventListener('touchend', function () {
+    clearTimeout(MSG_THREAD_LP_TIMER);
+  }, {passive: true});
+  // Desktop: right-click opens the same sheet.
+  list.addEventListener('contextmenu', function (ev) {
+    const row = rowOf(ev);
+    if (!row) return;
+    try { ev.preventDefault(); } catch (e) {}
+    openMsgThreadSheet(row.getAttribute('data-tkey'));
+  });
+}
+function openMsgThreadSheet(key) {
+  const t = (typeof MSG_THREADS !== 'undefined' && MSG_THREADS) ?
+    MSG_THREADS[key] : null;
+  if (!t) return;
+  // The ghost click from the long-press release must not open
+  // the thread behind the sheet (see openMsgThread guard).
+  MSG_THREAD_LP_SUPPRESS = Date.now();
+  const sheet = ensureMsgActionSheet();
+  const back = document.getElementById('msg-action-backdrop');
+  const pinned = !!t.pinned;
+  sheet.innerHTML = '<div class="msg-sheet">' +
+    '<div class="msg-sheet-title">' + esc(t.title) + '</div>' +
+    '<button type="button" class="msg-sheet-btn" onclick="pinMsgThread(\'' +
+    esc(key) + '\', ' + (!pinned) + ')">' +
+    (pinned ? '📌 Unpin' : '📌 Pin') + '</button>' +
+    '<button type="button" class="msg-sheet-btn msg-sheet-danger" onclick="hideMsgThread(\'' +
+    esc(key) + '\')">Delete for me</button>' +
+    '<button type="button" class="msg-sheet-btn" onclick="closeMsgThreadSheet()">Cancel</button>' +
+    '</div>';
+  sheet.hidden = false;
+  if (back) {
+    back.hidden = false;
+    // Backdrop tap closes THIS sheet (and its green ring) —
+    // closeMsgThreadSheet is a superset of closeMsgActionSheet,
+    // so the message sheet keeps working too.
+    back.onclick = closeMsgThreadSheet;
+  }
+  // The held row gets the green ring from the sample while the
+  // sheet is open.
+  const list = document.getElementById('msg-thread-list');
+  if (list) {
+    const row = list.querySelector(
+      '.msg-thread-row[data-tkey="' + key + '"]');
+    if (row) row.classList.add('lp-active');
+  }
+}
+function closeMsgThreadSheet() {
+  closeMsgActionSheet();
+  const list = document.getElementById('msg-thread-list');
+  if (list) {
+    const rows = list.querySelectorAll('.msg-thread-row.lp-active');
+    for (let i = 0; i < rows.length; i++) {
+      rows[i].classList.remove('lp-active');
+    }
+  }
+}
+async function pinMsgThread(key, pin) {
+  closeMsgThreadSheet();
+  try {
+    await api('/api/messages/thread/pin', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: key, pin: !!pin})});
+    // The threads sig must not skip this re-render: the pin flag
+    // is in the sig, but force it anyway — the list is cheap.
+    if (typeof MSG_THREADS_SIG !== 'undefined') MSG_THREADS_SIG = '';
+    renderMsgThreads();
+  } catch (e) { toast('Pin failed: ' + e.message); }
+}
+async function hideMsgThread(key) {
+  closeMsgThreadSheet();
+  try {
+    await api('/api/messages/thread/hide', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: key})});
+    if (typeof MSG_THREADS_SIG !== 'undefined') MSG_THREADS_SIG = '';
+    renderMsgThreads();
+  } catch (e) { toast('Delete failed: ' + e.message); }
+}
 function scrollToMsg(mid) {
   const list = document.getElementById('msg-list');
   if (!list) return;
@@ -1756,6 +2318,73 @@ function scrollToMsg(mid) {
   if (row && row.scrollIntoView) {
     try { row.scrollIntoView({behavior: 'smooth', block: 'center'}); } catch (e) { row.scrollIntoView(); }
   }
+}
+/* v6.2.25 (item u): search old messages INSIDE the open thread.
+   Server-side, case-insensitive substring (body or attachment
+   filename) — GET /api/messages/thread/<key>/search?q=. The
+   list FILTERS to the matches (oldest first, same bubbles, no
+   inline highlight — the simpler robust option); a result-count
+   line shows above the list and × clears back to the full
+   thread. The 3s poll + refreshMsgThread re-run the search
+   while a query is active, so the filtered list is never
+   clobbered. */
+function onMsgSearchInput() {
+  const inp = document.getElementById('msg-search-input');
+  if (!inp || !MSG_STATE.key) return;
+  const q = inp.value.trim();
+  clearTimeout(MSG_SEARCH_TIMER);
+  MSG_SEARCH_TIMER = setTimeout(function () {
+    if (!q) { clearMsgSearch(); return; }
+    runMsgSearch(q);
+  }, 300);
+}
+async function runMsgSearch(q) {
+  if (!MSG_STATE.key) return;
+  MSG_SEARCH_Q = q;
+  const clr = document.getElementById('msg-search-clear');
+  if (clr) clr.hidden = false;
+  try {
+    const j = await api('/api/messages/thread/' +
+      encodeURIComponent(MSG_STATE.key) + '/search?q=' +
+      encodeURIComponent(q));
+    // The user may have cleared the search while the fetch ran.
+    if (MSG_SEARCH_Q !== q) return;
+    renderMsgList(j.messages || [], 0, false, 0, null);
+    const info = document.getElementById('msg-search-info');
+    if (info) {
+      info.hidden = false;
+      info.textContent = (j.count || 0) + ' result' +
+        ((j.count || 0) === 1 ? '' : 's') + ' for "' + q + '"';
+    }
+    // Matches read oldest-first, from the top.
+    const list = document.getElementById('msg-list');
+    if (list) { try { list.scrollTop = 0; } catch (e) {} }
+  } catch (e) {
+    const info = document.getElementById('msg-search-info');
+    if (info) {
+      info.hidden = false;
+      info.textContent = 'Search failed: ' + e.message;
+    }
+  }
+}
+function clearMsgSearch() {
+  if (!MSG_SEARCH_Q) { resetMsgSearch(); return; }
+  resetMsgSearch();
+  MSG_LIST_SIG = ''; // force the full thread to re-render
+  refreshMsgThread();
+}
+function resetMsgSearch() {
+  MSG_SEARCH_Q = '';
+  if (MSG_SEARCH_TIMER) {
+    clearTimeout(MSG_SEARCH_TIMER);
+    MSG_SEARCH_TIMER = null;
+  }
+  const inp = document.getElementById('msg-search-input');
+  if (inp) inp.value = '';
+  const clr = document.getElementById('msg-search-clear');
+  if (clr) clr.hidden = true;
+  const info = document.getElementById('msg-search-info');
+  if (info) { info.hidden = true; info.textContent = ''; }
 }
 function ensureMsgReplyBar() {
   let bar = document.getElementById('msg-reply-bar');
@@ -2223,9 +2852,18 @@ function startMsgTimer() {
 async function initResellerSettings() {
   try {
     const me = await api('/api/me');
+    // v6.2.25 (W4, k): the channel input shows the caller's OWN
+    // label when set, else their canonical channel name. The label
+    // is loaded with the presets below (loadMyLabelsAndNotes fills
+    // MY_LABELS and the header); the input reads it from there.
+    await loadMyLabelsAndNotes();
     const nameEl = document.getElementById('rs-name');
-    if (nameEl) nameEl.value = me.display_name || '';
+    if (nameEl) nameEl.value = MY_LABELS.channel || me.display_name || '';
   } catch (e) { /* name stays blank on a failed load */ }
+  // v6.2.25 (W4, k): the per-user server-names editor.
+  loadMyServerNames();
+  // v6.2.25 (W4, x): auto-lock pills show the caller's minutes.
+  ensureAutoLock().catch(() => {});
   const wrap = document.getElementById('rs-presets');
   if (wrap) {
     try {
@@ -2239,6 +2877,10 @@ async function initResellerSettings() {
   }
   const inp = document.getElementById('rs-contact-input');
   if (inp) inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') sendContactKHP(); });
+  // v6.2.25 (W3): reseller Security cards load on this page too.
+  if (typeof loadTfaStatus === 'function') loadTfaStatus();
+  if (typeof loadLoginHistory === 'function') loadLoginHistory();
+  if (typeof loadSessions === 'function') loadSessions();
 }
 function myPresetSectionHtml(proto, presets) {
   const rows = (presets[proto] || []).map(presetRowHtml).join('');
@@ -2254,16 +2896,20 @@ function addMyPresetRow(proto) {
   box.appendChild(tmp.firstElementChild);
 }
 async function saveMyDisplayName() {
+  // v6.2.25 (W4, k): the channel name is a PER-USER label now —
+  // it goes to /api/me/labels, NOT to /api/me/display-name (that
+  // endpoint writes the shared users.display_name, which the Admin
+  // dashboard shows). Saving here changes nothing for the admin.
   const nameEl = document.getElementById('rs-name');
   const msg = document.getElementById('rs-name-msg');
   if (!nameEl || !nameEl.value.trim()) return;
   try {
-    const j = await api('/api/me/display-name', {
+    const j = await api('/api/me/labels', {
       method: 'PUT', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({display_name: nameEl.value.trim()})});
-    const h1 = document.querySelector('.hdr-brand h1');
-    if (h1) h1.textContent = j.display_name;
-    if (msg) msg.textContent = 'Channel name saved.';
+      body: JSON.stringify({channel: nameEl.value.trim()})});
+    MY_LABELS = j.labels || MY_LABELS;
+    applyMyChannelLabel();
+    if (msg) msg.textContent = 'Channel name saved. Only you see this name.';
     toast('Channel name saved');
   } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
 }
@@ -2320,10 +2966,10 @@ function serverRowHtml(s) {
     const seen = h.last_seen ? 'last seen ' + fmtTime(h.last_seen) : 'never seen';
     return '<div class="server down">' +
       '<div class="flag">' + flagFor(s.country) + '</div>' +
-      '<div class="grow"><b style="font-size:15px">' + esc(s.name) +
+      '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) +
       (s.sale_today ? '<span class="sale-badge">SALE</span>' : '') +
       '<span class="badge-down">DOWN</span></b>' +
-      '<div class="muted small">' + '<span style="white-space:nowrap">' + (s.type === 'xui' ? '3X-UI' : 'Marzban') + '</span>' + ' • ' + h.clients + ' clients</div></div>' +
+      '<div class="muted small">' + '<span style="white-space:nowrap">' + (s.type === 'xui' ? '3X-UI' : 'Marzban') + '</span>' + ' • ' + h.clients + ' clients</div>' + serverNoteHtml(s) + '</div>' +
       // v6.1.13: Edit pill is ADMIN-ONLY — resellers never see it on
       // any server row (they have no server-edit permission; the
       // button was dead weight for them). Admin keeps it everywhere.
@@ -2351,10 +2997,10 @@ function serverRowHtml(s) {
     ? '<div class="srv-online"><div class="n"><span class="dot on"></span>' +
       pso + ' online</div><div class="lbl">of ' + h.clients + ' keys</div></div>'
     : '';
-  return '<div class="server" onclick="location.href=\'/server/' + s.id + '\'">' +
+  return '<div class="server" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
     '<div class="flag">' + flagFor(s.country) + '</div>' +
-    '<div class="grow"><b style="font-size:15px">' + esc(s.name) + badges + '</b>' +
-    '<div class="muted small">' + sub + '</div></div>' +
+    '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) + badges + '</b>' +
+    '<div class="muted small">' + sub + '</div>' + serverNoteHtml(s) + '</div>' +
     // v6.1.13: Edit pill is ADMIN-ONLY (see the DOWN branch above).
     (IS_ADMIN ? '<button class="btn ghost sm srv-edit" onclick="event.stopPropagation();editServerFromDashboard(' + s.id + ')">Edit</button>' : '') +
     '<div class="used"><span class="dot ' + dot + '"></span>' +
@@ -2696,13 +3342,13 @@ function ownerDisplayOf(owner) {
   return (s && s.owner_display) || owner;
 }
 function salesRowHtml(s) {
-  return '<div class="sales-row" onclick="openServerFromSales(' + s.id + ', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')"><span>' + esc(s.name) + '</span>' +
+  return '<div class="sales-row" onclick="openServerFromSales(' + s.id + ', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\')"><span>' + esc(s.name) + '</span>' +
     '<span class="sale-badge">SALE</span></div>';
 }
 function totalSalesRowHtml(s) {
   // TOTAL box rows (admin only): name + country + owner, like the
   // down-servers view — the owner is what makes the TOTAL box useful.
-  return '<div class="sales-row" onclick="openServerFromSales(' + s.id + ', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')"><span>' + esc(s.name) + '</span>' +
+  return '<div class="sales-row" onclick="openServerFromSales(' + s.id + ', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\')"><span>' + esc(s.name) + '</span>' +
     '<span class="muted small" style="color:rgba(11,18,32,.72)">' + esc(countryName(s.country)) + ' • ' + esc(ownerDisplayOf(s.owner)) + '</span>' +
     '<span class="sale-badge">SALE</span></div>';
 }
@@ -2712,27 +3358,93 @@ function totalSalesRowHtml(s) {
    card), not at the dashboard top. The flag lives in
    sessionStorage (this tab only) and is consumed once, on the
    next dashboard arrival. */
-function openServerFromSales(id, owner) {
+function openServerFromSales(id, owner, country) {
   try {
     if (typeof sessionStorage !== 'undefined' && owner) {
       sessionStorage.setItem('khp_return_sales', owner);
     }
   } catch (e) { /* no storage: back just goes to the dashboard top */ }
+  // v6.2.25 (item c/h): the sales box is ALSO inside a country
+  // group — remember that group too, so the group return still
+  // lands on B when the sales box is gone (e.g. no longer on sale).
+  rememberServerReturn(country, owner);
   location.href = '/server/' + id;
+}
+/* v6.2.25 (items c+h) — UNIVERSAL BACK RULE: A (dashboard country
+   groups) -> B (country group expanded) -> C (server key list);
+   back is C -> B -> A, one step at a time, never skipping to A.
+   Every entry to a server page remembers its country group in
+   sessionStorage (this tab only, consumed once on the next
+   dashboard arrival) — the same return-memory pattern as the
+   v6.2.20 sales-box return. The group KEY matches the dashboard
+   renderers exactly: a reseller's own dashboard uses the bare
+   country code ('SG'); the admin's MY SERVERS groups are
+   'owner:admin:SG' and a channel's are 'owner:<owner>:SG', with
+   their owner/channel headers as ancestors that must be expanded
+   first or the group header is not in the DOM at all. */
+function groupKeyForServer(country, owner) {
+  const g = country || 'Other';
+  if (!IS_ADMIN) return g;
+  if (owner === 'admin') return 'owner:admin:' + g;
+  return 'owner:' + owner + ':' + g;
+}
+function groupAncestorsForServer(country, owner) {
+  if (!IS_ADMIN) return [];
+  if (owner === 'admin') return ['owner:admin'];
+  return ['group:other', 'owner:' + owner];
+}
+function rememberServerReturn(country, owner) {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem('khp_return_group', JSON.stringify({
+        key: groupKeyForServer(country, owner),
+        ancestors: groupAncestorsForServer(country, owner)}));
+    }
+  } catch (e) { /* no storage: back just goes to the dashboard top */ }
+}
+/* One funnel for every dashboard -> server-page navigation (server
+   row, down-servers row, search result, sold/moved/expired row).
+   suffix is e.g. '?key=<name>' for the ?key= pin + flash. */
+function openServer(id, country, owner, suffix) {
+  rememberServerReturn(country, owner);
+  location.href = '/server/' + id + (suffix || '');
+}
+function serverOf(serverId) {
+  try {
+    return (SERVERS || []).find(x => x.id === serverId) || null;
+  } catch (e) { return null; }
+}
+function openServerFromSearch(serverId, key) {
+  const s = serverOf(serverId);
+  if (s) openServer(serverId, s.country, s.owner,
+    '?key=' + encodeURIComponent(key));
+  else location.href = '/server/' + serverId +
+    '?key=' + encodeURIComponent(key);
+}
+/* The dashboard list is still the template spinner (a fresh fetch
+   is in flight) — a return flag read now would find no group
+   header and be wasted, so the caller leaves it for the later
+   loadDashboard call, which runs after the list renders. */
+function dashboardListLoading() {
+  const el = document.getElementById('server-list');
+  return !!el && el.innerHTML.indexOf('Loading servers') !== -1;
 }
 function maybeReturnToSales() {
   let owner = null;
   try {
-    if (typeof sessionStorage === 'undefined') return;
+    if (typeof sessionStorage === 'undefined') return false;
     owner = sessionStorage.getItem('khp_return_sales');
-    if (!owner) return;
+    if (!owner) return false;
+    // v6.2.25 (item c/h): don't consume the flag while the list is
+    // still loading — the late loadDashboard call lands it instead.
+    if (dashboardListLoading()) return false;
     sessionStorage.removeItem('khp_return_sales');
-  } catch (e) { return; }
+  } catch (e) { return false; }
   let head = null;
   try {
     head = document.querySelector('.sales-head[data-sales-owner="' + owner + '"]');
-  } catch (e) { return; }
-  if (!head) return;
+  } catch (e) { return false; }
+  if (!head) return false;
   // The box may be collapsed (default) — open it, so the SALE rows
   // are right there, exactly as the user left them.
   if (typeof salesBoxCollapsed === 'function' && salesBoxCollapsed(owner)) {
@@ -2742,14 +3454,62 @@ function maybeReturnToSales() {
     if (typeof renderServers === 'function') renderServers();
     try {
       head = document.querySelector('.sales-head[data-sales-owner="' + owner + '"]');
-    } catch (e) { return; }
-    if (!head) return;
+    } catch (e) { return false; }
+    if (!head) return false;
   }
   try {
     if (head.scrollIntoView) head.scrollIntoView({block: 'start'});
   } catch (e) {
     try { head.scrollIntoView(); } catch (e2) { /* scroll is best-effort */ }
   }
+  return true;
+}
+/* v6.2.25 (items c+h): land back on the remembered country group
+   (B) — group expanded as left, scrolled to the TOP of the page,
+   never the dashboard top. Returns true only when it landed; a
+   missing group (or a still-loading list) leaves the flag for the
+   next dashboard-arrival call instead of dropping it. Runs only
+   when the sales return did not land (that one wins). */
+function maybeReturnToGroup() {
+  let saved = null;
+  try {
+    if (typeof sessionStorage === 'undefined') return false;
+    const raw = sessionStorage.getItem('khp_return_group');
+    if (!raw) return false;
+    // Still loading: leave the flag for the late loadDashboard call.
+    if (dashboardListLoading()) return false;
+    saved = JSON.parse(raw);
+    if (!saved || !saved.key) {
+      sessionStorage.removeItem('khp_return_group');
+      return false;
+    }
+    sessionStorage.removeItem('khp_return_group');
+  } catch (e) { return false; }
+  (saved.ancestors || []).forEach(k => EXPANDED.add(k));
+  EXPANDED.add(saved.key);
+  try { if (typeof persistTabCache === 'function') persistTabCache(); } catch (e) {}
+  if (typeof renderServers === 'function') renderServers();
+  let head = null;
+  try {
+    head = document.querySelector('.group-h[data-group="' + saved.key + '"]');
+  } catch (e) { return false; }
+  if (!head) return false;
+  try {
+    if (head.scrollIntoView) head.scrollIntoView({block: 'start'});
+  } catch (e) {
+    try { head.scrollIntoView(); } catch (e2) { /* scroll is best-effort */ }
+  }
+  return true;
+}
+function maybeReturnToServerGroup() {
+  // Sales return wins; the group return is the fallback. When the
+  // sales return lands, the group flag is spent too — otherwise it
+  // would fire on a LATER dashboard arrival and scroll unexpectedly.
+  if (typeof maybeReturnToSales === 'function' && maybeReturnToSales()) {
+    try { sessionStorage.removeItem('khp_return_group'); } catch (e) {}
+    return;
+  }
+  if (typeof maybeReturnToGroup === 'function') maybeReturnToGroup();
 }
 function salesBoxInner(title, rowsHtml, open, key, canManage, emptyText) {
   // Shared bar + list for the owner box and the TOTAL box.
@@ -3104,8 +3864,13 @@ function viewSoldDate(iso, ev) {
 function goSoldKey(serverId, key, ev) {
   // v6.2.10 (item 3): a buyer name tap jumps straight to that key —
   // the server page's ?key= pin + flash (v6.2.5) does the rest.
+  // v6.2.25 (item c/h): via openServer, so the return remembers
+  // this server's country group (B), like every other entry.
   if (ev) ev.stopPropagation();
-  location.href = '/server/' + serverId + '?key=' + encodeURIComponent(key);
+  const s = serverOf(serverId);
+  if (s) openServer(serverId, s.country, s.owner,
+    '?key=' + encodeURIComponent(key));
+  else location.href = '/server/' + serverId + '?key=' + encodeURIComponent(key);
 }
 function soldBuyerRowHtml(b, i) {
   // v6.2.10 (item 3): the name is a live link to the key when the
@@ -3731,7 +4496,7 @@ function expiringRowHtml(c) {
     ' onchange="toggleRenSel(this)">' +
     '<div class="grow">' +
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
-    '<div class="muted small">' + esc(c.server_name) + ' • expires ' + esc(c.expiry_h) +
+    '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • expires ' + esc(c.expiry_h) +
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
     '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
     newBadgeHtml(c) + '</div></div>' +
@@ -3741,7 +4506,7 @@ function lowGbRowHtml(c) {
   const proto = c.protocol || 'outline';
   return '<div class="card client' + frameClass(c) + '"><div class="row"><div class="grow">' +
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
-    '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.remaining_h) + ' left of ' + esc(c.limit_h) +
+    '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + esc(c.remaining_h) + ' left of ' + esc(c.limit_h) +
     ' • exp ' + esc(c.expiry_h) + '</div></div>' +
     '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
     newBadgeHtml(c) + '</div></div>' +
@@ -3765,7 +4530,7 @@ function expiredRowHtml(c) {
     // straight to that key (server page ?key= pin + flash, same as
     // the sold-box buyer rows). The checkbox and buttons are untouched.
     '<div class="grow"><div class="name" style="cursor:pointer" title="Open this key" onclick="goSoldKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', event)"><span class="name-text">' + esc(c.name) + '</span></div>' +
-    '<div class="muted small">' + esc(c.server_name) + ' • ' + reason + '</div></div>' +
+    '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + reason + '</div></div>' +
     '<span class="status expired">Expired</span></div>' +
     '<div class="actions">' +
     '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Outline</button>' +
@@ -3993,9 +4758,9 @@ function renderSearchResults() {
       return '<div class="card client' + frameClass(c) + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) +
       // v6.2.5 (item 2): the key rides along in ?key=, so the server
       // page pins it to the top and flashes it once.
-      '" onclick="location.href=\'/server/' + c.server_id + '?key=' + encodeURIComponent(c.name) + '\'">' +
+      '" onclick="openServerFromSearch(' + c.server_id + ', \'' + n + '\')">' +
       '<div class="row"><div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
-      '<div class="muted small">' + esc(c.server_name) + ' • ' + esc(c.used_h) + ' / ' + esc(c.limit_h) +
+      '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + esc(c.used_h) + ' / ' + esc(c.limit_h) +
       ' • exp ' + esc(c.expiry_h) + '</div></div>' +
       // v6.2.7: the three pills stack vertically in ONE tidy column
       // (Active / Online / protocol) — the old layout had the Outline
@@ -4030,6 +4795,10 @@ async function globalSearch() {
 }
 
 /* ---------------- server page ---------------- */
+/* v6.2.25 (item b): sort is Newest / Expiry / Usage ONLY (Name is
+   gone) and there is NO filter row any more — the list is always
+   All. FILTER_BY stays 'all' internally so nothing else has to
+   change; the filter branches in filteredClients are removed. */
 let SORT_BY = 'newest'; // v4: newest keys first (was expiry)
 let FILTER_BY = 'all';
 const PAGE_SIZE = 20;
@@ -4050,10 +4819,10 @@ function resetListToNewest() {
   FILTER_BY = 'all';
   SHOWN = PAGE_SIZE;
   clearHighlight();
+  PASTED_MATCH = null; // v6.2.25 (item i): drop any pasted-link match
   const f = document.getElementById('client-filter');
   if (f) f.value = '';
   document.querySelectorAll('#sort-chips .chip-btn').forEach(x => x.classList.toggle('sel', x.dataset.sort === 'newest'));
-  document.querySelectorAll('#filter-chips .chip-btn').forEach(x => x.classList.toggle('sel', x.dataset.filter === 'all'));
 }
 const ARMED = {}; // two-click confirm state, keyed by action+name
 /* v4 SPEED: after a key action, update ONLY that key's row from the
@@ -4239,7 +5008,21 @@ function selectedTier(containerId) {
 }
 async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
+  bindClientListTap(); // v6.2.25 (item d1): triple-tap refresh
   loadMyPresets();
+  // v6.2.25 (W4, k/w/x): the caller's own server label replaces
+  // the page header name in THEIR panel only (admin keeps the
+  // canonical name); the per-user note fills the note card; the
+  // auto-lock timer arms on this page too.
+  loadMyLabelsAndNotes().then(() => {
+    const h = document.getElementById('srv-name');
+    if (h && !IS_ADMIN && MY_LABELS.servers && MY_LABELS.servers[SERVER_ID]) {
+      const first = h.firstChild;
+      if (first) first.textContent = MY_LABELS.servers[SERVER_ID];
+    }
+  }).catch(() => {});
+  loadServerNote();
+  ensureAutoLock().catch(() => {});
   // v6.2.22 (W3, K1): NO /api/health scan on the server page any
   // more — it scanned ALL servers (up to ~8s cold) on every visit
   // just for this page's header, and held a second gunicorn worker
@@ -4460,16 +5243,57 @@ function nameFromPastedKey(text) {
   const m = frag.match(/^Outline-(.+)-\d+GB/);
   return m ? m[1] : frag;
 }
+/* v6.2.25 (item i): the result of a pasted WHOLE key link, matched
+   server-side (see onClientFilterInput + /api/server/<id>/match-link
+   — the browser payload carries no passwords, so the match cannot
+   happen here). null = no pasted link active (plain name search);
+   a string = the exact matched client name; false = the link
+   matched NOTHING on this server (the list shows empty, not a
+   wrong key). */
+let PASTED_MATCH = null;
+let PASTED_MATCH_SEQ = 0;
+async function onClientFilterInput() {
+  clearHighlight();
+  SHOWN = PAGE_SIZE;
+  const inp = document.getElementById('client-filter');
+  const raw = (inp ? inp.value : '').trim();
+  const low = raw.toLowerCase();
+  if (low.indexOf('ss://') === -1 && low.indexOf('vless://') === -1) {
+    PASTED_MATCH = null;
+    renderClients();
+    return;
+  }
+  // A pasted whole link: ask the panel to match it by name OR
+  // password/UUID, exactly like the dashboard /api/search does.
+  // No render until it answers — rendering first would flash
+  // "No keys found" on the raw link text. A stale answer (the
+  // user kept typing) is dropped by the sequence guard; a failed
+  // request falls back to the fragment-name match below.
+  const seq = ++PASTED_MATCH_SEQ;
+  try {
+    const j = await api('/api/server/' + SERVER_ID + '/match-link', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({link: raw})});
+    if (seq !== PASTED_MATCH_SEQ) return;
+    PASTED_MATCH = j.name || false;
+  } catch (e) {
+    if (seq !== PASTED_MATCH_SEQ) return;
+    PASTED_MATCH = null;
+  }
+  renderClients();
+}
 function filteredClients() {
   const raw = document.getElementById('client-filter').value || '';
-  const pasted = nameFromPastedKey(raw);
-  const f = (pasted !== null ? pasted : raw).toLowerCase();
   const now = Date.now() / 1000;
-  let list = ALL_CLIENTS.filter(c => c.name.toLowerCase().includes(f));
-  if (FILTER_BY === 'expiring')
-    list = list.filter(c => c.expiry && c.expiry - now <= 3 * 86400);
-  if (FILTER_BY === 'high')
-    list = list.filter(c => c.pct >= 70);
+  let list;
+  if (PASTED_MATCH === false) list = [];
+  else if (typeof PASTED_MATCH === 'string')
+    list = ALL_CLIENTS.filter(c => c.name === PASTED_MATCH);
+  else {
+    const pasted = nameFromPastedKey(raw);
+    const f = (pasted !== null ? pasted : raw).toLowerCase();
+    list = ALL_CLIENTS.filter(c => c.name.toLowerCase().includes(f));
+  }
   if (SORT_BY === 'newest') {
     // v6.2.8 (item 4): STRICT creation-time order, newest first. Keys
     // this panel created carry created_at (newest first). Keys with no
@@ -4496,8 +5320,8 @@ function filteredClients() {
     list.sort((a, b) => (a.expiry || 1e15) - (b.expiry || 1e15));
   else if (SORT_BY === 'usage')
     list.sort((a, b) => (b.used || 0) - (a.used || 0));
-  else
-    list.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  // v6.2.25 (item b): Name sort is gone — SORT_BY is only ever
+  // newest / expiry / usage now, so there is no fallback branch.
   // v6.2.5 (item 2): the key reached from the magnifier search pins
   // to the front, ahead of the sort — so it is the first row on the
   // server page and needs no hunting.
@@ -4584,7 +5408,28 @@ function renderClients() {
           ? '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'ws\', this)">Vless-WS</button>' +
             '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>'
           : '');
-      return '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">' +
+      const cardOpen = '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">';
+      // v6.2.25 (item a) — collapsed card v2 (smallest box, per the
+      // sample): a 2-column grid, 4 rows. Left: name / GB / exp /
+      // usage bar. Right: Active / Offline / 1Month / Show — so the
+      // GB row sits on the SAME line as Offline, expiry on the SAME
+      // line as the lifecycle badge, and the bar shares its row
+      // with Show. The expanded card below is untouched.
+      if (collapsed) {
+        return cardOpen +
+        '<div class="cc-grid">' +
+        '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
+        '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
+        '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
+        '<div class="cc-gb"><span class="used-big">' + esc(c.used_h) + '</span> <span class="muted">/ ' + esc(c.limit_h) + '</span></div>' +
+        '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
+        '<div class="cc-exp muted small">exp ' + esc(c.expiry_h) + '</div>' +
+        '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
+        '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
+        '<div class="cc-show"><button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
+        '</div></div>';
+      }
+      return cardOpen +
       '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
       '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
       '</div></div>' +
@@ -4606,6 +5451,12 @@ function renderClients() {
       // Hidden with the grid when the card is collapsed (CSS).
       '<button class="btn move-btn" onclick="event.stopPropagation();toggleMovePicker(this, ' + c.server_id + ', \'' + n + '\')">Change Server</button>' +
       '<div class="move-picker"></div>' +
+      // v6.2.25 (item bb1) Key Doctor: one tap diagnoses the key
+      // (server up? enabled? GB left? expiry?). Full-width, under
+      // Change Server; hidden with the grid when the card is
+      // collapsed (style.css). The result box is filled by
+      // diagnoseKey() below.
+      '<button class="btn ghost sm diag-btn" onclick="event.stopPropagation();diagnoseKey(' + c.server_id + ', \'' + n + '\', this)">Diagnose</button>' +
       '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>';
     }).join('');
   }
@@ -4650,6 +5501,40 @@ async function copyVlessLink(serverId, name, which, btn) {
     if (!link) throw new Error('no ' + which.toUpperCase() + ' link on this server');
     await copyText(link, which.toUpperCase() + ' link copied');
   } catch (e) { toast('Failed: ' + e.message); }
+  btn.disabled = false;
+}
+/* v6.2.25 (item bb1) Key Doctor: one tap diagnoses a key — server
+   up? key enabled? GB left? expiry? The verdict is one plain line
+   plus the individual checks. The panel does NOT test-connect the
+   key itself (no such mechanism exists server-side); the endpoint
+   says so in its test-connect check, and the verdict's action tells
+   the seller the last check has to happen on the customer's phone. */
+async function diagnoseKey(serverId, name, btn) {
+  btn.disabled = true;
+  const card = btn.closest('.card');
+  let box = card ? card.querySelector('.diag-box') : null;
+  if (!box && card) {
+    box = document.createElement('div');
+    box.className = 'diag-box';
+    btn.insertAdjacentElement('afterend', box);
+  }
+  if (box) box.innerHTML = '<div class="spin">Diagnosing…</div>';
+  try {
+    const j = await api('/api/server/' + serverId + '/clients/' +
+      encodeURIComponent(name) + '/diagnose', {method: 'POST'});
+    if (box) {
+      box.innerHTML = '<div class="diag-verdict">' + esc(j.verdict) + '</div>' +
+        j.checks.map(c =>
+          '<div class="diag-check"><span class="diag-mark ' +
+          (c.ok === true ? 'ok' : c.ok === false ? 'bad' : 'na') + '">' +
+          (c.ok === true ? '✓' : c.ok === false ? '✗' : '?') + '</span>' +
+          '<span><b>' + esc(c.label) + '</b>' +
+          (c.detail ? ' — ' + esc(c.detail) : '') + '</span></div>').join('') +
+        (j.action ? '<div class="muted small" style="margin-top:6px">' + esc(j.action) + '</div>' : '');
+    }
+  } catch (e) {
+    if (box) box.innerHTML = '<div class="error">Diagnose failed: ' + esc(e.message) + '</div>';
+  }
   btn.disabled = false;
 }
 // Two-click arm: first click arms the button ("Sure?"), second click (within
@@ -5090,6 +5975,14 @@ async function submitAddKey() {
     }
     document.getElementById('add-form').style.display = 'none';
     document.getElementById('add-result').style.display = '';
+    // v6.2.25 (item n) Quick Sell: one tap creates the key AND
+    // copies its link — the link comes straight from the create
+    // response above, never built by hand (VLESS copies the WS
+    // link, the primary, matching the card's Outline button). When
+    // the phone refuses both copy paths, the link stays on screen
+    // with its own Copy button and the toast says so.
+    const copied = await copyText(link, 'Key created — link copied');
+    if (!copied) toast('Key created — tap Copy link below');
     // v4: the new key appears at the top AT ONCE (Newest sort + NEW badge)
     // — no waiting for a full list re-fetch.
     // v6.1.5: new keys (either protocol) join the MERGED list.
@@ -5240,7 +6133,7 @@ function initDashboardSmart() {
     initDashboardQuiet();
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
-    if (typeof maybeReturnToSales === 'function') maybeReturnToSales();
+    if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
   } else {
     initDashboard();
   }
@@ -5302,7 +6195,7 @@ function swapMain(url, data, push) {
   armBackGuard();
   // v6.2.20 (item f): a return from a SALE server lands on the
   // Todays Sales card, not the dashboard top.
-  if (url === '/dashboard' && typeof maybeReturnToSales === 'function') maybeReturnToSales();
+  if (url === '/dashboard' && typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
   return true;
 }
 async function goTab(url, push) {
@@ -5369,7 +6262,7 @@ armBackGuard(); // first guard entry, on top of the loaded page
 /* v6.2.10 (item 6): Settings opens on BUTTONS first — six menu
    buttons, one section at a time; the Back arrow on every section
    returns to the menu. */
-const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import'];
+const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'auto-lock', 'update']; // v6.2.25 (W3 security; W4 r/x: notice + auto-lock; W5 p: update)
 function showSettingsMenu() {
   SET_SECTIONS.forEach(n => {
     const s = document.getElementById('set-sec-' + n);
@@ -5386,6 +6279,8 @@ function openSettingsSection(name) {
     const s = document.getElementById('set-sec-' + n);
     if (s) s.style.display = (n === name ? '' : 'none');
   });
+  // v6.2.25 (W3): the Security section loads its lists when opened.
+  if (name === 'security' && typeof loadSecurity === 'function') loadSecurity();
   window.scrollTo({top: 0});
 }
 /* v6.2.10 (item 6): short owner labels for the SERVERS groups — the
@@ -5461,6 +6356,10 @@ function settingsListHtml(servers) {
   }).join('');
 }
 async function loadSettings() {
+  // v6.2.25 (W4, r/x): the admin notice editor + auto-lock pills
+  // load with the Settings page (both are admin-only sections).
+  loadNoticeAdmin();
+  ensureAutoLock().catch(() => {});
   try {
     const j = await api('/api/servers');
     // v4.3: if the server list itself changed (add/remove), the cached
@@ -5695,6 +6594,7 @@ function usersListHtml(users) {
         '<div class="row" style="margin-top:10px">' +
         '<button class="btn ghost" onclick="saveUser(\'' + n + '\', this)">Save</button>' +
         '<button class="btn ghost" onclick="togglePresetsEditor(\'' + n + '\', this)">Presets</button>' +
+        '<button class="btn ghost" onclick="adminResetTfa(\'' + n + '\', this)">Reset 2FA</button>' +
         '<button class="btn ghost" style="color:var(--red);border-color:rgba(239,68,68,.5)" onclick="deleteUser(\'' + n + '\', this)">Delete</button>' +
         '</div></div>' +
         '<div id="presets-ed-' + esc(u.username) + '"></div>';
@@ -5939,6 +6839,44 @@ async function runBackupNow(btn) {
   }
   btn.disabled = false;
   loadBackupStatus();
+}
+/* v6.2.25 (item p) in-panel update: the server backs up FIRST,
+   then runs the installer detached — this call returns at once
+   and the version is polled until it changes, then the page
+   reloads. A failed fetch while the service restarts is expected
+   and just keeps polling (up to ~5 minutes). */
+let PANEL_UPDATE_TIMER = null;
+async function runPanelUpdate(btn) {
+  if (!confirm('Update the panel to the latest version? A backup is made first. The panel will restart — this takes a minute or two.')) return;
+  btn.disabled = true;
+  const out = document.getElementById('update-result');
+  const cur = document.getElementById('update-current');
+  const fromVersion = cur ? cur.textContent.trim() : '';
+  out.innerHTML = '<div class="spin">Backing up…</div>';
+  try {
+    const j = await api('/api/panel/update', {method: 'POST'});
+    out.innerHTML = '<div class="card" style="margin-top:0">Backup <b>' + esc(j.backup) + '</b> saved. Updating to the latest version for ' + esc(j.domains.join(' ')) + ' — the panel will restart…</div>';
+    let tries = 0;
+    PANEL_UPDATE_TIMER = setInterval(async () => {
+      tries++;
+      try {
+        const v = await api('/api/version');
+        if (v.version && v.version !== fromVersion) {
+          clearInterval(PANEL_UPDATE_TIMER); PANEL_UPDATE_TIMER = null;
+          out.innerHTML = '<div class="card" style="margin-top:0">Updated to v' + esc(v.version) + ' — reloading…</div>';
+          setTimeout(() => location.reload(), 1200);
+        }
+      } catch (e) { /* restarting — keep polling */ }
+      if (tries > 100) {  // ~5 minutes
+        clearInterval(PANEL_UPDATE_TIMER); PANEL_UPDATE_TIMER = null;
+        out.innerHTML = '<div class="error">Still updating after 5 minutes — reload this page to check, or look at backups/panel-update.log on the server.</div>';
+        btn.disabled = false;
+      }
+    }, 3000);
+  } catch (e) {
+    out.innerHTML = '<div class="error">Update did not start: ' + esc(e.message) + '</div>';
+    btn.disabled = false;
+  }
 }
 async function previewCleanup(btn) {
   btn.disabled = true;
@@ -6217,6 +7155,19 @@ function startCallPoll() {
 function stopCallPoll() {
   if (CALL_POLL_TIMER) { clearInterval(CALL_POLL_TIMER); CALL_POLL_TIMER = null; }
 }
+function showNotOnlinePill(name) {
+  // v6.2.25 (item j): "STH is not online" as a centred pill IN
+  // the thread (sample khp-panel-call-not-online-sample.png).
+  // Transient DOM only — the next full thread render wipes it,
+  // like a notice. Falls back to a toast when the list is gone.
+  const list = document.getElementById('msg-list');
+  if (!list) { toast(name + ' is not online'); return; }
+  const div = document.createElement('div');
+  div.className = 'msg-not-online';
+  div.innerHTML = '<span>' + esc(name) + ' is not online</span>';
+  list.appendChild(div);
+  try { list.scrollTop = list.scrollHeight; } catch (e) {}
+}
 async function startCallFromThread() {
   const peer = (typeof MSG_STATE !== 'undefined' && MSG_STATE) ? MSG_STATE.peer : null;
   if (!peer) { toast('Open a chat first to call'); return; }
@@ -6228,6 +7179,21 @@ async function startCallFromThread() {
     const j = await api('/api/calls/start', {method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({peer: peer})});
+    // v6.2.25 (item j): the callee is NOT online — NO call row,
+    // NO missed-call row (the server inserts nothing now). Stop
+    // the mic we just opened and show "X is not online" as a
+    // pill in the thread (sample). The `missed` branch below
+    // stays as a fallback for an older server.
+    if (j.not_online) {
+      // CALL.stream was never assigned (the call never started)
+      // — hand the mic to _callStopStream so it is really closed.
+      CALL.stream = stream;
+      _callStopStream();
+      CALL.id = null; CALL.state = 'idle';
+      hideCallOverlay();
+      showNotOnlinePill(title);
+      return;
+    }
     // v6.2.24 (item 11): the callee is offline — the server ended
     // the call at once and left a missed-call row in the thread.
     // No overlay, no offer: stop the mic we just opened and say so.
@@ -6326,3 +7292,186 @@ if (typeof document !== 'undefined' && document.getElementById &&
   startCallPoll();
 }
 
+
+/* ------------------------------------------------------------------
+   v6.2.25 (W3, items s/t/v/aa): Security — My password, two-factor
+   auth, login history, active sessions, audit log.
+   --- W3-SECURITY-START ---
+   Shared by the admin Security section (settings.html) and the
+   reseller Settings page (reseller_settings.html): the same element
+   IDs exist on both, only one page loads at a time, and every
+   function below guards for a missing element. */
+function fmtDateTime(ts) {
+  if (!ts) return 'never';
+  return new Date(ts * 1000).toLocaleString([], {day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit'});
+}
+function loadSecurity() {
+  loadTfaStatus();
+  loadLoginHistory();
+  loadSessions();
+  loadAuditLog();
+}
+async function loadTfaStatus() {
+  const el = document.getElementById('tfa-status');
+  if (!el) return;
+  try {
+    const j = await api('/api/me/tfa/status');
+    el.innerHTML = j.enabled
+      ? '<b style="color:var(--emerald-ink)">Two-factor is ON.</b> <span class="muted small">Recovery codes left: ' + j.recovery_codes_left + '.</span>'
+      : '<b>Two-factor is OFF.</b> <span class="muted small">Log in with password only.</span>';
+  } catch (e) { el.innerHTML = '<div class="error">Could not load two-factor status: ' + esc(e.message) + '</div>'; }
+}
+async function setupTfa() {
+  const msg = document.getElementById('tfa-msg');
+  try {
+    const j = await api('/api/me/tfa/setup', {method: 'POST'});
+    const sec = document.getElementById('tfa-secret');
+    if (sec) sec.value = j.secret;
+    const url = document.getElementById('tfa-otpauth');
+    if (url) url.textContent = j.otpauth_url;
+    const box = document.getElementById('tfa-setup-box');
+    if (box) box.style.display = '';
+    if (msg) msg.textContent = 'Secret ready — add it to your Authenticator app, then enter the code below.';
+  } catch (e) { if (msg) msg.textContent = 'Set-up failed: ' + e.message; }
+}
+function showRecoveryCodes(codes) {
+  const box = document.getElementById('tfa-codes-box');
+  const el = document.getElementById('tfa-codes');
+  if (box) box.style.display = '';
+  if (el) el.textContent = (codes || []).join('\n');
+}
+async function enableTfa() {
+  const msg = document.getElementById('tfa-msg');
+  const codeEl = document.getElementById('tfa-enable-code');
+  const code = codeEl ? codeEl.value.trim() : '';
+  if (!code) { if (msg) msg.textContent = 'Enter the 6-digit code from the app first.'; return; }
+  try {
+    const j = await api('/api/me/tfa/enable', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({code: code})});
+    showRecoveryCodes(j.recovery_codes);
+    const box = document.getElementById('tfa-setup-box');
+    if (box) box.style.display = 'none';
+    if (msg) msg.textContent = 'Two-factor is ON. Save the recovery codes above — they are shown only once.';
+    toast('Two-factor turned on');
+    loadTfaStatus();
+  } catch (e) { if (msg) msg.textContent = 'Could not turn on: ' + e.message; }
+}
+async function disableTfa() {
+  const msg = document.getElementById('tfa-msg');
+  const pwEl = document.getElementById('tfa-pw');
+  const pw = pwEl ? pwEl.value : '';
+  if (!pw) { if (msg) msg.textContent = 'Enter your password first (in the field below).'; return; }
+  try {
+    await api('/api/me/tfa/disable', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pw})});
+    if (pwEl) pwEl.value = '';
+    if (msg) msg.textContent = 'Two-factor is OFF.';
+    toast('Two-factor turned off');
+    loadTfaStatus();
+  } catch (e) { if (msg) msg.textContent = 'Could not turn off: ' + e.message; }
+}
+async function regenRecoveryCodes() {
+  const msg = document.getElementById('tfa-msg');
+  const pwEl = document.getElementById('tfa-pw');
+  const pw = pwEl ? pwEl.value : '';
+  if (!pw) { if (msg) msg.textContent = 'Enter your password first (in the field below).'; return; }
+  try {
+    const j = await api('/api/me/tfa/recovery-codes', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pw})});
+    if (pwEl) pwEl.value = '';
+    showRecoveryCodes(j.recovery_codes);
+    if (msg) msg.textContent = 'New recovery codes — the old ones no longer work. Save these now.';
+    loadTfaStatus();
+  } catch (e) { if (msg) msg.textContent = 'Could not make new codes: ' + e.message; }
+}
+async function adminResetTfa(username, btn) {
+  if (!btn) return;
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = '1';
+    btn.textContent = 'Click again to reset 2FA';
+    setTimeout(() => { delete btn.dataset.armed; if (btn.isConnected) btn.textContent = 'Reset 2FA'; }, 4000);
+    return;
+  }
+  delete btn.dataset.armed;
+  btn.textContent = 'Reset 2FA';
+  try {
+    await api('/api/users/' + encodeURIComponent(username) + '/tfa/reset', {method: 'POST'});
+    toast('Two-factor reset for ' + username);
+  } catch (e) { toast('Reset failed: ' + e.message); }
+}
+async function changeMyPassword() {
+  const msg = document.getElementById('my-pw-msg');
+  const curEl = document.getElementById('my-pw-current');
+  const newEl = document.getElementById('my-pw-new');
+  const cur = curEl ? curEl.value : '';
+  const nw = newEl ? newEl.value : '';
+  if (!cur || !nw) { if (msg) msg.textContent = 'Enter your current password and a new one.'; return; }
+  try {
+    await api('/api/me/password', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({current_password: cur, new_password: nw})});
+    if (curEl) curEl.value = '';
+    if (newEl) newEl.value = '';
+    if (msg) msg.textContent = 'Password changed.';
+    toast('Password changed');
+  } catch (e) { if (msg) msg.textContent = 'Change failed: ' + e.message; }
+}
+async function loadLoginHistory() {
+  const el = document.getElementById('login-history-list');
+  if (!el) return;
+  const filterEl = document.getElementById('lh-filter');
+  const who = filterEl ? filterEl.value.trim() : '';
+  try {
+    const j = await api('/api/login-history' + (who ? '?username=' + encodeURIComponent(who) : ''));
+    if (!j.logins.length) { el.innerHTML = '<div class="muted">No logins recorded yet.</div>'; return; }
+    el.innerHTML = j.logins.map(l =>
+      '<div class="row" style="padding:8px 0;border-bottom:1px solid var(--border)">' +
+      '<div class="grow"><b>' + esc(l.username) + '</b> <span class="muted small">' + esc(l.method || '') + '</span>' +
+      '<div class="muted small">' + esc(l.ip || '') + ' • ' + esc((l.user_agent || '').slice(0, 60)) + '</div></div>' +
+      '<div class="muted small" style="text-align:right">' + fmtDateTime(l.created_at) + '<br>' +
+      (l.success ? '<span style="color:var(--emerald-ink)">OK</span>' : '<span style="color:var(--red)">Failed</span>') +
+      (l.detail ? ' • ' + esc(l.detail) : '') + '</div></div>').join('');
+  } catch (e) { el.innerHTML = '<div class="error">Could not load login history: ' + esc(e.message) + '</div>'; }
+}
+async function loadSessions() {
+  const el = document.getElementById('sessions-list');
+  if (!el) return;
+  try {
+    const j = await api('/api/sessions');
+    const live = j.sessions.filter(s => !s.revoked);
+    if (!live.length) { el.innerHTML = '<div class="muted">No active sessions.</div>'; return; }
+    el.innerHTML = live.map(s =>
+      '<div class="row" style="padding:8px 0;border-bottom:1px solid var(--border)">' +
+      '<div class="grow"><b>' + esc(s.username) + '</b>' + (s.current ? ' <span class="badge-outline">THIS SESSION</span>' : '') +
+      '<div class="muted small">' + esc(s.ip || '') + ' • ' + esc((s.user_agent || '').slice(0, 60)) + '</div>' +
+      '<div class="muted small">Last seen ' + fmtDateTime(s.last_seen) + '</div></div>' +
+      (s.current ? '' : '<button class="btn ghost sm" onclick="kickSession(\'' + esc(s.token) + '\', this)">Kick</button>') +
+      '</div>').join('');
+  } catch (e) { el.innerHTML = '<div class="error">Could not load sessions: ' + esc(e.message) + '</div>'; }
+}
+async function kickSession(prefix, btn) {
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    await api('/api/sessions/' + encodeURIComponent(prefix) + '/kick', {method: 'POST'});
+    toast('Session kicked');
+    loadSessions();
+  } catch (e) { toast('Kick failed: ' + e.message); btn.disabled = false; }
+}
+async function loadAuditLog() {
+  const el = document.getElementById('audit-log-list');
+  if (!el) return;
+  try {
+    const j = await api('/api/audit-log?limit=100');
+    if (!j.audit.length) { el.innerHTML = '<div class="muted">No actions recorded yet.</div>'; return; }
+    el.innerHTML = j.audit.map(a =>
+      '<div class="row" style="padding:8px 0;border-bottom:1px solid var(--border)">' +
+      '<div class="grow"><b>' + esc(a.username) + '</b> ' + esc(a.action) +
+      '<div class="muted small">' + esc(a.detail || '') + (a.target ? ' • ' + esc(a.target) : '') + '</div></div>' +
+      '<div class="muted small" style="text-align:right">' + fmtDateTime(a.created_at) + '</div></div>').join('');
+  } catch (e) { el.innerHTML = '<div class="error">Could not load audit log: ' + esc(e.message) + '</div>'; }
+}
+/* --- W3-SECURITY-END --- */
