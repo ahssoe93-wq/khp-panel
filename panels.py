@@ -69,6 +69,17 @@ _SESSION_CACHE = {}   # (url, username) -> {"ts", "csrf", "cookies"}
 _TOKEN_CACHE = {}     # (url, username) -> {"ts", "token"}
 _SUBURI_CACHE = {}    # (url, username) -> {"ts", "data"}
 _INBOUNDS_CACHE = {}  # (url, username) -> {"ts", "data"}
+# v6.2.22 (W3, U1): (url, username, client email) -> subId. The
+# subId already arrives inside the cached inbounds list, but
+# list_clients()/list_vless_clients() used to throw it away and
+# subscription_link() then paid a fresh GET /panel/api/inbounds/get
+# per tap just to read it back. Keeping it here makes a Sub-info tap
+# after any list load cost 0 panel round trips. A subId is
+# panel-assigned and stable for a client's lifetime; every write
+# drops the inbounds cache, and _drop_inbounds_cache() drops these
+# entries with it, so the miss path re-fetches instead of ever
+# serving a stale link.
+_SUBID_CACHE = {}
 _CACHE_LOCK = threading.Lock()
 SESSION_TTL = 600
 SUBURI_TTL = 300
@@ -82,6 +93,15 @@ def clear_panel_caches():
         _TOKEN_CACHE.clear()
         _SUBURI_CACHE.clear()
         _INBOUNDS_CACHE.clear()
+        _SUBID_CACHE.clear()
+
+
+def _remember_subid(cache_key, email, sub_id):
+    """v6.2.22 (W3, U1): remember one client's subId, seen inside a
+    list fetch, so subscription_link() can answer without a fetch."""
+    if cache_key is not None and email and sub_id:
+        with _CACHE_LOCK:
+            _SUBID_CACHE[(cache_key, email)] = sub_id
 
 
 # ---------------------------------------------------------------- helpers
@@ -378,6 +398,10 @@ def merge_xui_clients(outline, vless):
             "vless": vl,
             "id": (ol or {}).get("id"),
             "uuid": (vl or {}).get("uuid"),
+            # v6.2.22 (W3, U1): carry the subId through the merge so
+            # a merged record still knows it (Outline side wins; a
+            # VLESS-only client carries its VLESS subId).
+            "subId": (ol or {}).get("subId") or (vl or {}).get("subId"),
             "method": (ol or {}).get("method",
                                      "chacha20-ietf-poly1305"),
             "password": (ol or {}).get("password", ""),
@@ -490,6 +514,11 @@ class XuiClient:
         if key is not None:
             with _CACHE_LOCK:
                 _INBOUNDS_CACHE.pop(key, None)
+                # v6.2.22 (W3, U1): a write may recreate the client
+                # with a new subId — drop this backend's remembered
+                # subIds with the list; the next tap re-fetches.
+                for k in [k for k in _SUBID_CACHE if k[0] == key]:
+                    _SUBID_CACHE.pop(k, None)
 
     def list_inbounds_raw(self, refresh=False):
         """Raw inbounds list from the panel (cached per instance; a write
@@ -634,7 +663,14 @@ class XuiClient:
                                         expiry, used or 0, total_gb),
                 "method": c.get("method", "chacha20-ietf-poly1305"),
                 "password": c.get("password", ""),
+                # v6.2.22 (W3, U1): keep the subId the panel already
+                # sent in this list — subscription_link() reads it
+                # from here instead of re-fetching the inbound.
+                # public_client() never copies it to the browser.
+                "subId": c.get("subId"),
             })
+            _remember_subid(getattr(self, "_cache_key", None), email,
+                            c.get("subId"))
         return clients
 
     def online_emails(self):
@@ -692,9 +728,15 @@ class XuiClient:
                         "status": client_status(enable, expiry,
                                                 used or 0, total_gb),
                         "inbounds": [v["id"]],
+                        # v6.2.22 (W3, U1): see list_clients() — the
+                        # subId rides along so a VLESS-only client's
+                        # Sub-info tap needs no re-fetch either.
+                        "subId": c.get("subId"),
                     }
                     merged[uid] = rec
                     order.append(uid)
+                    _remember_subid(getattr(self, "_cache_key", None),
+                                    email, c.get("subId"))
                 else:
                     rec["used"] = max(rec["used"], used or 0)
                     rec["limit"] = max(rec["limit"], total_gb)
@@ -702,6 +744,8 @@ class XuiClient:
                                    or expiry > rec["expiry"]):
                         rec["expiry"] = expiry
                     rec["enable"] = rec["enable"] and enable
+                    if not rec.get("subId") and c.get("subId"):
+                        rec["subId"] = c.get("subId")
                     if v["id"] not in rec["inbounds"]:
                         rec["inbounds"].append(v["id"])
                     rec["status"] = client_status(rec["enable"],
@@ -1295,7 +1339,18 @@ class XuiClient:
         sub_uri = (st.get("subURI") or "").strip()
         if not sub_uri:
             return None
-        sub_id = self._client_sub_id(email)
+        # v6.2.22 (W3, U1): the subId usually already arrived inside
+        # a list fetch (list_clients / list_vless_clients remember
+        # it) — read it from the cache first and pay 0 round trips.
+        # Only on a miss fall back to _client_sub_id() (the old
+        # fresh-GET path) and remember the answer for next time.
+        sub_id = None
+        with _CACHE_LOCK:
+            sub_id = _SUBID_CACHE.get((self._cache_key, email))
+        if not sub_id:
+            sub_id = self._client_sub_id(email)
+            if sub_id:
+                _remember_subid(self._cache_key, email, sub_id)
         if not sub_id:
             return None
         return sub_uri.rstrip("/") + "/" + sub_id
