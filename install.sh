@@ -74,6 +74,13 @@ CRON_LINE="30 20 * * * /opt/khp-panel/.venv/bin/python /opt/khp-panel/backup_cli
 # neutralises both so the cron line is always written.
 { crontab -u www-data -l 2>/dev/null | grep -v "backup_cli.py" || true; echo "$CRON_LINE"; } | crontab -u www-data -
 
+# v6.2.23: 23:58 confirmation recount — one fresh key-overview scan
+# per user with servers, so the midnight day-freeze stages the final
+# scan of the day (17:28 UTC = 23:58 Myanmar time). Same `|| true`
+# guard as above: crontab -l exits 1 with no crontab yet.
+RECOUNT_CRON_LINE="28 17 * * * /opt/khp-panel/.venv/bin/python /opt/khp-panel/recount_2358.py >> /opt/khp-panel/backups/cron.log 2>&1"
+{ crontab -u www-data -l 2>/dev/null | grep -v "recount_2358.py" || true; echo "$RECOUNT_CRON_LINE"; } | crontab -u www-data -
+
 # Systemd service (runs gunicorn on 127.0.0.1:5000)
 cp khp-panel.service /etc/systemd/system/khp-panel.service
 systemctl daemon-reload
