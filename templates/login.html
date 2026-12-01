@@ -11,19 +11,32 @@
     <h2>Welcome back</h2>
     <p class="muted">Log in to manage your servers.</p>
     {% if error %}<div class="error">{{ error }}</div>{% endif %}
-    <form method="post" onsubmit="return submitLogin(event)">
+    {# v6.2.25 (W3, items t+z): design A (Classic) + the TFA code
+       step. The Step 2 field is shown ONLY when the account needs
+       it: the server re-renders this page with tfa_required after
+       the password verifies and TFA is on for that account (or the
+       JS fetch path reveals it from the JSON reply). Accounts
+       without TFA never see it and log in with password only. #}
+    <form method="post" onsubmit="return submitLogin(event)" data-tfa-required="{{ '1' if tfa_required else '' }}">
       <label>Username</label>
-      <input type="text" name="username" required autocomplete="username" placeholder="admin" autofocus>
+      <input type="text" name="username" required autocomplete="username" placeholder="admin" value="{{ username or '' }}"{% if not tfa_required %} autofocus{% endif %}>
       <label>Password</label>
       <div class="pw-wrap">
         <input type="password" name="password" id="login-pw" required autocomplete="current-password">
         <button type="button" class="pw-toggle" onclick="toggleLoginPw(this)">SHOW</button>
+      </div>
+      <div id="tfa-step"{% if not tfa_required %} hidden{% endif %}>
+        <label class="tfa-label">Step 2 - Authenticator code</label>
+        <div class="tfa-sub">6-digit code</div>
+        <input type="text" name="totp_code" id="login-totp" autocomplete="one-time-code" placeholder="Enter the code from your app" maxlength="12"{% if tfa_required %} required autofocus{% endif %}>
+        <p class="muted small" style="margin-top:6px">Lost your phone? Enter a recovery code instead.</p>
       </div>
       <div style="height:16px"></div>
       <button class="btn block login-btn" type="submit">Login</button>
     </form>
   </div>
   <p class="muted small login-foot">One login • Only your servers</p>
+  <p class="muted small login-ver">KHP Family Panel Version {{ app_version }}</p>
 </div>
 {% endblock %}
 {% block scripts %}
@@ -33,6 +46,25 @@ function toggleLoginPw(btn) {
   if (pw.type === 'password') { pw.type = 'text'; btn.textContent = 'HIDE'; }
   else { pw.type = 'password'; btn.textContent = 'SHOW'; }
 }
+/* v6.2.25 (W3, item t): reveal the Step 2 field and require the
+   code for this submit. */
+function showTfaStep() {
+  const step = document.getElementById('tfa-step');
+  if (!step) return;
+  step.hidden = false;
+  const code = document.getElementById('login-totp');
+  if (code) { code.required = true; code.focus(); }
+}
+function showLoginError(msg) {
+  const card = document.querySelector('.login-card');
+  if (!card) return;
+  const old = card.querySelector('.error');
+  if (old) { old.textContent = msg; return; }
+  const div = document.createElement('div');
+  div.className = 'error';
+  div.textContent = msg;
+  card.insertBefore(div, card.querySelector('form'));
+}
 /* v6.2.19 (item 3): the login POST goes through fetch, and a
    successful login navigates with location.replace() — the /login
    entry is REPLACED by the dashboard, so the login page never sits
@@ -41,7 +73,11 @@ function toggleLoginPw(btn) {
    guard entry is re-pushed by JS, and on the real phone the stack
    still drained to /login.) A wrong password shows the server's
    error in place, with no navigation. Without JS the plain form
-   POST still works exactly as before. */
+   POST still works exactly as before.
+   v6.2.25 (W3, item t): the fetch sends Accept: application/json,
+   so the server answers JSON when a TFA code is needed (or wrong)
+   instead of a full page — the Step 2 field is revealed in place.
+   Password-only logins still get the plain redirect as before. */
 async function submitLogin(ev) {
   ev.preventDefault();
   const form = ev.target;
@@ -49,22 +85,23 @@ async function submitLogin(ev) {
   if (btn) btn.disabled = true;
   try {
     const r = await fetch('/login', {method: 'POST',
-      credentials: 'same-origin', body: new FormData(form)});
-    const text = await r.text();
+      credentials: 'same-origin',
+      headers: {'Accept': 'application/json'},
+      body: new FormData(form)});
     if (r.redirected) { location.replace(r.url); return false; }
+    const ct = r.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      const j = await r.json().catch(() => ({}));
+      if (j.tfa_required) showTfaStep();
+      if (j.error) showLoginError(j.error);
+      return false;
+    }
+    const text = await r.text();
     const doc = new DOMParser().parseFromString(text, 'text/html');
     const err = doc.querySelector('.error');
-    const card = document.querySelector('.login-card');
-    if (err && card) {
-      const old = card.querySelector('.error');
-      if (old) { old.textContent = err.textContent; }
-      else {
-        const div = document.createElement('div');
-        div.className = 'error';
-        div.textContent = err.textContent;
-        card.insertBefore(div, card.querySelector('form'));
-      }
-    }
+    if (err) showLoginError(err.textContent);
+    const tfaForm = doc.querySelector('form');
+    if (tfaForm && tfaForm.dataset.tfaRequired === '1') showTfaStep();
   } catch (e) {
     form.submit(); // network failure: plain POST fallback
   } finally {
