@@ -56,7 +56,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.22"
+APP_VERSION = "6.2.23"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1545,10 +1545,12 @@ def stage_and_freeze_sold(sold_rows, today):
     only); when the first scan of a new day runs, the staged rows
     for earlier dates — the LAST scan before midnight — are moved
     into the ledger and never touched again. A frozen day is
-    therefore the last scan before midnight, not exactly 00:00
-    (an exact 00:00 freeze would need a VPS cron); keys created
-    after the day's last scan are missed. Only call with a complete
-    scan (never on a failed/partial scan)."""
+    therefore the last scan before midnight — v6.2.23 added the
+    23:58 confirmation recount (recount_2358.py, VPS cron installed
+    by install.sh), so the staged rows are the final scan of the day
+    rather than whenever anyone last opened the dashboard; keys
+    created after the recount (23:58–00:00) are still missed. Only
+    call with a complete scan (never on a failed/partial scan)."""
     with _SOLD_LEDGER_LOCK:
         db = get_db()
         today_iso = today.isoformat()
@@ -3047,6 +3049,23 @@ def api_moves():
         rows = [dict(r) for r in db.execute(
             "SELECT * FROM panel_moves WHERE moved_by=? "
             "ORDER BY moved_at DESC, id DESC", (u["username"],)).fetchall()]
+    # v6.2.23 (item 1): panel_moves is kept forever, but a key deleted
+    # from its target server must stop counting — the Saw key (moved
+    # 2026-12-01 08:59 KHP-PRE1S → KHP-PRE3S, then deleted) kept
+    # showing TOTAL MOVED KEYS = 1 because nothing checked it still
+    # existed. Filter to moves whose key still has a live panel_keys
+    # row on its target server (DB-only, no panel calls; the overview
+    # scan prunes panel_keys rows for keys no longer live, and the
+    # move flow itself writes the target's panel_keys row with
+    # source='move', so a live moved key always passes). The
+    # panel_moves rows stay — they carry the original sale's
+    # attribution (see _move_sale_attribution). Every payload below
+    # derives from `own`, so this one filter covers the day list,
+    # the 30-day history, the TOTAL bar and the per-owner buckets.
+    live = {(r["server_id"], r["name"]) for r in db.execute(
+        "SELECT server_id, name FROM panel_keys").fetchall()}
+    rows = [r for r in rows
+            if (r["to_server_id"], r["key_name"]) in live]
     own = [_move_row_public(r, display_names) for r in rows]
     payload = {"ok": True, "date": day.isoformat(),
                "moves": _moves_day_payload(
