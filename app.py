@@ -56,7 +56,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.21"
+APP_VERSION = "6.2.22"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -474,6 +474,54 @@ def ensure_schema():
                               username TEXT NOT NULL,
                               last_delivered_id INTEGER NOT NULL DEFAULT 0,
                               PRIMARY KEY (thread_key, username))""")
+            # v6.2.22 (W1, voice calls): call records + signalling
+            # queue. Same CREATE TABLE IF NOT EXISTS pattern as
+            # message_delivered above. States: ringing (waiting for
+            # the callee), accepted (in call), ended, declined.
+            # No phone numbers anywhere — calls are by panel
+            # username only (users holds no numbers).
+            db.execute("""CREATE TABLE IF NOT EXISTS panel_calls (
+                              id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              caller TEXT NOT NULL,
+                              callee TEXT NOT NULL,
+                              state TEXT NOT NULL DEFAULT 'ringing',
+                              created_at INTEGER NOT NULL,
+                              updated_at INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS call_signals (
+                              id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              call_id INTEGER NOT NULL,
+                              sender TEXT NOT NULL,
+                              kind TEXT NOT NULL,
+                              payload TEXT NOT NULL DEFAULT '{}',
+                              created_at INTEGER NOT NULL)""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_call_signals_call "
+                       "ON call_signals(call_id, id)")
+            # v6.2.22 (W2, items 2+4): panel_moves — one row per key
+            # move, kept forever (history is never pruned). A move
+            # is NOT a sale: the target key is recorded with
+            # source='move' in panel_keys, and the sold scan skips
+            # it (see move_names). orig_created_at / months keep
+            # the ORIGINAL sale counting on the source server/day
+            # after the key is gone from there (see
+            # _move_sale_attribution); both are NULL when the moved
+            # key was not a sale (swap / test key / unknown origin).
+            db.execute("""CREATE TABLE IF NOT EXISTS panel_moves (
+                              id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              key_name TEXT NOT NULL,
+                              from_server_id INTEGER NOT NULL,
+                              to_server_id INTEGER NOT NULL,
+                              from_country TEXT NOT NULL DEFAULT '',
+                              to_country TEXT NOT NULL DEFAULT '',
+                              from_server_name TEXT NOT NULL DEFAULT '',
+                              to_server_name TEXT NOT NULL DEFAULT '',
+                              moved_by TEXT NOT NULL DEFAULT '',
+                              moved_at INTEGER NOT NULL,
+                              orig_created_at INTEGER,
+                              months INTEGER)""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_moves_to "
+                       "ON panel_moves(to_server_id, key_name, moved_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_moves_from "
+                       "ON panel_moves(from_server_id, moved_at)")
             # v6.2.17 (items 2-3): thread_reads is the Seen clock —
             # WHEN the user last opened a thread (not just how far
             # they read); user_presence is the last-seen clock for
@@ -785,6 +833,45 @@ def init_db():
                       username TEXT NOT NULL,
                       last_delivered_id INTEGER NOT NULL DEFAULT 0,
                       PRIMARY KEY (thread_key, username))""")
+    # v6.2.22 (W1, voice calls): call records + signalling queue
+    # (same shape as ensure_schema() above, for fresh DBs).
+    db.execute("""CREATE TABLE IF NOT EXISTS panel_calls (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      caller TEXT NOT NULL,
+                      callee TEXT NOT NULL,
+                      state TEXT NOT NULL DEFAULT 'ringing',
+                      created_at INTEGER NOT NULL,
+                      updated_at INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS call_signals (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      call_id INTEGER NOT NULL,
+                      sender TEXT NOT NULL,
+                      kind TEXT NOT NULL,
+                      payload TEXT NOT NULL DEFAULT '{}',
+                      created_at INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_call_signals_call "
+               "ON call_signals(call_id, id)")
+    # v6.2.22 (W2, items 2+4): panel_moves — same table as
+    # ensure_schema() creates for older DBs (see there for the
+    # column notes). History is kept forever; a move is never a
+    # sale.
+    db.execute("""CREATE TABLE IF NOT EXISTS panel_moves (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      key_name TEXT NOT NULL,
+                      from_server_id INTEGER NOT NULL,
+                      to_server_id INTEGER NOT NULL,
+                      from_country TEXT NOT NULL DEFAULT '',
+                      to_country TEXT NOT NULL DEFAULT '',
+                      from_server_name TEXT NOT NULL DEFAULT '',
+                      to_server_name TEXT NOT NULL DEFAULT '',
+                      moved_by TEXT NOT NULL DEFAULT '',
+                      moved_at INTEGER NOT NULL,
+                      orig_created_at INTEGER,
+                      months INTEGER)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_moves_to "
+               "ON panel_moves(to_server_id, key_name, moved_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_moves_from "
+               "ON panel_moves(from_server_id, moved_at)")
     # v6.2.17 (items 2-3): Seen clock + last-seen clock (same
     # shape as ensure_schema() above, for fresh DBs).
     db.execute("""CREATE TABLE IF NOT EXISTS thread_reads (
@@ -1063,6 +1150,166 @@ def sold_created_map(server_id):
     return {r["name"]: r["created_at"] for r in rows}
 
 
+# ---------------------------------------------------------------- v6.2.22 (W2, items 2+4): moved keys
+def note_move(key_name, from_server, to_server, moved_by,
+              orig_created_at=None, months=None):
+    """One panel_moves row per move. from_server / to_server are
+    server DB rows (dicts); the move time is now. History is kept
+    forever — moving the same key again adds another row, and the
+    card tag always shows the LATEST move."""
+    db = get_db()
+    db.execute(
+        "INSERT INTO panel_moves(key_name, from_server_id, "
+        "to_server_id, from_country, to_country, from_server_name, "
+        "to_server_name, moved_by, moved_at, orig_created_at, months) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (key_name, from_server["id"], to_server["id"],
+         from_server.get("country") or "",
+         to_server.get("country") or "",
+         from_server.get("name") or "",
+         to_server.get("name") or "",
+         moved_by, int(time.time()), orig_created_at, months))
+    db.commit()
+
+
+def move_names(server_id):
+    """Names this panel recorded as move arrivals (source='move').
+    v6.2.22 (W2): the sold-key scan must skip them BEFORE any
+    fallback — exactly like swap_names. A moved key also carries a
+    first-sight stamp on the target (and a Marzban move carries a
+    fresh native created_at), so excluding them only from
+    sold_created_map is not enough; a move is never a sale, by any
+    of the three date sources, on either server, on any day."""
+    rows = get_db().execute(
+        "SELECT name FROM panel_keys WHERE server_id=? "
+        "AND source='move'", (server_id,)).fetchall()
+    return {r["name"] for r in rows}
+
+
+def latest_move_for_server(server_id):
+    """name -> latest panel_moves row (as a dict) for keys whose
+    CURRENT server is server_id. The card tag reads this: one row
+    per key, the latest move wins (a key moved twice shows the
+    second move's arrow)."""
+    rows = get_db().execute(
+        "SELECT * FROM panel_moves WHERE to_server_id=? "
+        "ORDER BY moved_at DESC, id DESC", (server_id,)).fetchall()
+    out = {}
+    for r in rows:
+        d = dict(r)
+        if d["key_name"] not in out:
+            out[d["key_name"]] = d
+    return out
+
+
+def moves_from_server(server_id):
+    """panel_moves rows OUT of one server, newest first — the
+    sold-scan source for keeping the original sale counting after
+    the key is gone from there (see _move_sale_attribution)."""
+    rows = get_db().execute(
+        "SELECT * FROM panel_moves WHERE from_server_id=? "
+        "ORDER BY moved_at DESC, id DESC", (server_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _move_sale_attribution(server_id, name, rec):
+    """(orig_created_at, months) for a key ABOUT to be moved off
+    server_id — the sale attribution the sold scan needs after the
+    key is deleted from the source. (None, None) when the moved key
+    was NOT a sale, so nothing is ever counted for it afterwards.
+    A sale = this panel created it as 'add' (or, for a Marzban key
+    created elsewhere, its native created_at / first-sight stamp —
+    the same sources the sold scan itself counts), not a test key,
+    duration >= 15 days, bucketable months. A swap ('swap' row) is
+    never a sale, even when moved the same day it was swapped —
+    and neither is a MOVE ARRIVAL ('move' row): its sale, if any,
+    belongs to the server it came FROM, whose own move row already
+    carries the attribution. Letting a move arrival fall through
+    to a first-sight stamp would re-attribute the SAME sale to the
+    intermediate server on a second move (SG→JP→TH counted twice:
+    once on SG, once on JP) — so 'move' returns None up front,
+    before any fallback."""
+    db = get_db()
+    row = db.execute(
+        "SELECT created_at, source FROM panel_keys "
+        "WHERE server_id=? AND name=?", (server_id, name)).fetchone()
+    if row and (row["source"] or "add") in ("swap", "move"):
+        return None, None
+    orig = None
+    if row and (row["source"] or "add") == "add":
+        orig = row["created_at"] or None
+    if not orig:
+        orig = rec.get("created_at") or None
+    if not orig:
+        seen = db.execute(
+            "SELECT first_seen FROM key_first_seen "
+            "WHERE server_id=? AND name=?",
+            (server_id, name)).fetchone()
+        orig = seen["first_seen"] if seen else None
+    if not orig:
+        return None, None
+    if is_test_key(name):
+        return None, None
+    expiry = rec.get("expiry") or 0
+    if not expiry or (expiry - orig) < 15 * 86400:
+        return None, None
+    months = months_for_duration(orig, expiry)
+    if not months:
+        return None, None
+    return orig, months
+
+
+def _move_row_public(r, display_names):
+    """One panel_moves row as the /api/moves JSON row: the key name,
+    the short arrow (country codes only, never the long server
+    name), who moved it, and where it lives now (server_id + full
+    key name, so a tap jumps straight to the key)."""
+    return {"name": r["key_name"],
+            "key": r["key_name"],
+            "server_id": r["to_server_id"],
+            "from_country": (r["from_country"] or "").upper(),
+            "to_country": (r["to_country"] or "").upper(),
+            "from_server": r["from_server_name"] or "",
+            "to_server": r["to_server_name"] or "",
+            "moved_by": r["moved_by"] or "",
+            "moved_by_display":
+                display_names.get(r["moved_by"] or "",
+                                  r["moved_by"] or ""),
+            "moved_at": r["moved_at"],
+            "date": datetime.fromtimestamp(r["moved_at"], MM).date()
+                    .isoformat()}
+
+
+def _moves_day_payload(rows, day):
+    """One day of moves: newest first, rows capped at 200 (the
+    total stays true) — the same shape as sold_payload, so the
+    frontend's day navigation works exactly like the sold boxes."""
+    ordered = sorted(rows, key=lambda b: (-b["moved_at"], b["key"]))
+    return {"date": day.isoformat(),
+            "rows": ordered[:200],
+            "total": len(ordered)}
+
+
+def _moves_history_payload(all_rows, today):
+    """Last-30-days buckets (Yangon dates, newest first) + the
+    30-day total — the moved boxes' ‹ › navigation. Days with no
+    moves are left out (the arrows clamp to the 30-day window, and
+    a day with no moves renders its empty state)."""
+    by_date = {}
+    for r in all_rows:
+        d = datetime.fromtimestamp(r["moved_at"], MM).date()
+        if d > today or (today - d).days > 29:
+            continue
+        by_date.setdefault(d, []).append(r)
+    days = []
+    total30 = 0
+    for d in sorted(by_date, reverse=True):
+        p = _moves_day_payload(by_date[d], d)
+        days.append(p)
+        total30 += p["total"]
+    return {"days": days, "total30": total30}
+
+
 def panel_add_owners():
     """v6.2.14: name -> {server_ids} with a panel_keys 'add' row.
 
@@ -1199,9 +1446,13 @@ def ensure_first_seen(server_id, live_names):
     # 'add'/'swap') — a first-sight stamp (source='stamp') is just an
     # observation, so a TG/direct-panel key whose server page was
     # opened first still gets its first_seen stamp and counts.
+    # v6.2.22 (W2): 'move' joins them — a moved key is panel-created
+    # too, and stamping it would let it leak back into the target's
+    # sold list through the same fallback (the sold loop ALSO skips
+    # move names outright, so this is the second lock on that door).
     panel_names = {r["name"] for r in db.execute(
         "SELECT name FROM panel_keys WHERE server_id=? "
-        "AND source IN ('add', 'swap')",
+        "AND source IN ('add', 'swap', 'move')",
         (server_id,)).fetchall()}
     live = {n for n in live if n not in panel_names}
     if not live:
@@ -1857,6 +2108,72 @@ STALE_MAX_OVERVIEW = 600
 LAST_SEEN = {}
 
 
+# v6.2.22 (W3, S1): search index cache — backend_key ->
+# [fetched_at, merged_clients]. /api/search used to re-scan every
+# panel on every keystroke (216 round trips, ~4.5s at L=0.2s); a
+# repeat/keystroke search now reads lists fetched <SEARCH_TTL ago
+# and only re-fetches stale backends in the pool. The cached lists
+# are raw panel data, NOT rendered rows: visibility filtering and
+# the per-entry created/meta maps still happen at read time, so a
+# reseller never sees another owner's keys through the cache.
+# Cleared by invalidate_overview() on add/delete/renew/swap, so a
+# mutation the user just made is never stale. Per-worker memory,
+# like OVERVIEW_CACHE (a cold worker pays one scan per TTL).
+SEARCH_TTL = 45
+SEARCH_CACHE = {}
+_SEARCH_LOCK = threading.Lock()
+# v6.2.22 (W3, K3 folded into S1): the per-backend Online set, 30s
+# TTL. The list cache alone left every repeat search paying one
+# /clients/onlines round trip per XUI backend (41 RTs, 0.42s at
+# L=0.2 in the bench — the 0.1-0.3s S1 target needs this too). The
+# pill may read up to 30s stale, the same staleness the dashboard
+# already accepts for health (60s); a key action still triggers a
+# server-page reload, which re-reads. Cleared with SEARCH_CACHE.
+SEARCH_ONLINE_TTL = 30
+SEARCH_ONLINE_CACHE = {}
+
+
+def _search_backend_online(full, client):
+    """Online-email set for one XUI backend, via SEARCH_ONLINE_CACHE.
+    Returns None when the endpoint cannot be read (callers omit the
+    pill — never mark everyone Offline)."""
+    key = backend_key(full)
+    now = time.time()
+    with _SEARCH_LOCK:
+        ent = SEARCH_ONLINE_CACHE.get(key)
+        if ent and now - ent[0] < SEARCH_ONLINE_TTL:
+            return ent[1]
+    try:
+        online = set((client or make_client(full)).online_emails())
+    except Exception:  # noqa: BLE001
+        online = None
+    if online is not None:
+        with _SEARCH_LOCK:
+            SEARCH_ONLINE_CACHE[key] = [now, online]
+    return online
+
+
+def _search_backend_clients(full):
+    """(clients, client_or_None) for one backend, via SEARCH_CACHE.
+    On a hit the client object is None (the caller builds a fresh
+    one only if it needs the online read). Raises on a failed list
+    fetch — the caller turns that into [] for that backend."""
+    key = backend_key(full)
+    now = time.time()
+    with _SEARCH_LOCK:
+        ent = SEARCH_CACHE.get(key)
+        if ent and now - ent[0] < SEARCH_TTL:
+            return ent[1], None
+    client = make_client(full)
+    if full["type"] == "xui":
+        clients = client.list_merged_clients()
+    else:
+        clients = client.list_users()
+    with _SEARCH_LOCK:
+        SEARCH_CACHE[key] = [now, clients]
+    return clients, client
+
+
 def invalidate_overview():
     """v6.1.2: a delete changes the dashboard's key-overview scan, so
     drop the cached payloads — otherwise the next quiet refresh (the
@@ -1865,6 +2182,11 @@ def invalidate_overview():
     fetch re-scans the panels."""
     OVERVIEW_CACHE.clear()
     EXPIRING_CACHE.clear()
+    # v6.2.22 (W3, S1): the search index goes too — every caller of
+    # this function is a key mutation (add/delete/renew/swap), and a
+    # search right after it must see the new state, not a 45s-old list.
+    SEARCH_CACHE.clear()
+    SEARCH_ONLINE_CACHE.clear()
 
 
 def backend_key(server):
@@ -1925,8 +2247,11 @@ def server_all_clients(server):
     return client.list_users()
 
 
-def public_client(server_id, c, created=None, is_new=False):
-    """Client dict safe for JSON (no password, no raw link unless asked)."""
+def public_client(server_id, c, created=None, is_new=False, moved=None):
+    """Client dict safe for JSON (no password, no raw link unless asked).
+    v6.2.22 (W3, U1): the panel's per-client subId is deliberately NOT
+    copied here — it lives only in the server-side merged records and
+    the SUBID_CACHE, so it never reaches the browser payload."""
     d = {
         "name": c["name"],
         "server_id": server_id,
@@ -1958,6 +2283,17 @@ def public_client(server_id, c, created=None, is_new=False):
         "protocols": c.get("protocols",
                            [c.get("protocol", "outline")]),
     }
+    # v6.2.22 (W2, item 2): the moved-key tag — the latest move
+    # INTO this server for this key, if any. from/to are country
+    # CODES only (the tag reads "SG → JP"); the full origin server
+    # name + move date ride along for the tap (toast) and the
+    # moved-keys list. Absent = never moved here, and the card
+    # renders no tag.
+    if moved:
+        d["moved_from"] = (moved.get("from_country") or "").upper()
+        d["moved_to"] = (moved.get("to_country") or "").upper()
+        d["moved_from_server"] = moved.get("from_server_name") or ""
+        d["moved_at"] = moved.get("moved_at") or 0
     # v6.1: online is included ONLY when the panel actually supplied it
     # (3X-UI onlines endpoint, or Marzban online_at). Absent = unknown,
     # and the UI omits the pill instead of showing Offline.
@@ -2195,6 +2531,9 @@ def api_clients(server_id):
     created = created_map(server_id)
     meta = key_meta_map(server_id)
     _now = int(time.time())
+    # v6.2.22 (W2, item 2): the moved-key tag — the latest move
+    # into this server per key, so the card shows "SG → JP".
+    _moves = latest_move_for_server(server_id)
     return jsonify({"ok": True, "server": server["name"],
                     "vless": vless_info,
                     # v6.2.8 (item 4): the panel's own created_at wins;
@@ -2203,7 +2542,8 @@ def api_clients(server_id):
                     "clients": [public_client(server_id, c,
                                               created.get(c["name"]) or
                                               c.get("created_at") or 0,
-                                              _is_new_for(meta, c, _now))
+                                              _is_new_for(meta, c, _now),
+                                              _moves.get(c["name"]))
                                 for c in clients]})
 
 
@@ -2485,6 +2825,254 @@ def api_swap_key(server_id, name):
     return jsonify(resp)
 
 
+# ---------------------------------------------------------------- v6.2.22 (W2, items 2+4): change server + moved keys
+@app.route("/api/server/<int:server_id>/clients/<path:name>/move",
+           methods=["POST"])
+@login_required
+def api_move_key(server_id, name):
+    """Change Server: move a key to another server the caller owns.
+    The old key is DELETED and a new one is created on the target
+    with the SAME name + SAME expiry date + REMAINING GB (limit −
+    used) and a fresh password (Outline) / fresh UUID (VLESS) —
+    the same protocol side(s) the source key has. A move is NOT a
+    sale: the target key is recorded with source='move' (see
+    move_names — every sold-count path skips it exactly like a
+    swap), and a move row is kept in panel_moves forever.
+    Order matters: the target key is created FIRST and verified to
+    exist; only then is the source deleted. A failed create leaves
+    the source key UNTOUCHED (and rolls back any half-created
+    target side). A failed source delete AFTER a successful create
+    is reported honestly — the key then exists on both servers and
+    the old one must be deleted by hand."""
+    source, err = _key_action_server(server_id)
+    if err:
+        return err
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        target_id = int(data.get("target_server_id") or 0)
+    except (TypeError, ValueError):
+        target_id = 0
+    if not target_id:
+        return jsonify({"ok": False,
+                        "error": "target_server_id is required"}), 400
+    if target_id == server_id:
+        return jsonify({"ok": False,
+                        "error": "target is the current server"}), 400
+    target, terr = _owned_server(target_id)
+    if terr:
+        return terr
+    me = current_user()["username"]
+    try:
+        sclient = make_client(source)
+        if source["type"] == "xui":
+            cur = sclient.get_merged_client(name)
+        else:
+            cur = sclient.get_user(name)
+        if not cur:
+            return jsonify({"ok": False,
+                            "error": "client not found"}), 404
+        # Sides to move = the sides the source key actually has
+        # (Outline and/or VLESS); a dual customer moves both.
+        if source["type"] == "xui":
+            protocols = list(cur.get("protocols")
+                             or [cur.get("protocol", "outline")])
+        else:
+            protocols = ["outline"]  # Marzban users are shadowsocks
+        limit = cur.get("limit") or 0
+        used = cur.get("used") or 0
+        if limit:
+            remaining = limit - used
+            if remaining <= 0:
+                return jsonify({"ok": False,
+                                "error": "key has no GB left to move"}), 400
+        else:
+            remaining = 0  # unlimited key: no cap on the target either
+        expiry = cur.get("expiry") or 0
+        expiry_ms = int(expiry * 1000) if expiry else 0
+        was_enabled = bool(cur.get("enable", True))
+        # Sale attribution for the source server/day, BEFORE the
+        # source panel_keys row is deleted (see _move_sale_attribution).
+        orig_created, orig_months = _move_sale_attribution(
+            server_id, name, cur)
+        # The target must already hold a key with this name — refuse
+        # before creating anything.
+        tclient = make_client(target)
+        if target["type"] == "xui":
+            if tclient.get_merged_client(name):
+                return jsonify({"ok": False,
+                                "error": "target already has a key "
+                                "named " + name}), 409
+            # The target needs the SAME protocol inbound(s) as the
+            # source key — detected by protocol, never assumed
+            # (a panel's Outline is not always id 1; some panels
+            # have no Outline at all).
+            inbounds = tclient.detect_inbounds()
+            if "outline" in protocols and not inbounds.get("outline"):
+                return jsonify({"ok": False,
+                                "error": "target server has no "
+                                "Outline inbound"}), 400
+            if "vless" in protocols and not inbounds.get("vless"):
+                return jsonify({"ok": False,
+                                "error": "target server has no "
+                                "VLESS inbound"}), 400
+        else:
+            if tclient.get_user(name):
+                return jsonify({"ok": False,
+                                "error": "target already has a key "
+                                "named " + name}), 409
+            if "vless" in protocols:
+                return jsonify({"ok": False,
+                                "error": "target server has no "
+                                "VLESS inbound"}), 400
+        # Create on the TARGET first, side by side; verify each side
+        # exists before touching the source. A failure mid-way rolls
+        # back any side already created on the target.
+        created_sides = []
+        try:
+            if target["type"] == "xui":
+                if "outline" in protocols:
+                    tclient.create_client(name, remaining, expiry_ms)
+                    created_sides.append("outline")
+                if "vless" in protocols:
+                    tclient.create_vless_client(name, remaining,
+                                                expiry_ms)
+                    created_sides.append("vless")
+                rec = tclient.get_merged_client(name)
+                if not rec:
+                    raise PanelError("move: key not found on target "
+                                     "after create")
+                if not was_enabled:
+                    rec = tclient.toggle_merged_client(name, False)
+                link, links = _merged_links(tclient, rec)
+            else:
+                tclient.create_user(name, remaining, expiry)
+                created_sides.append("outline")
+                rec = tclient.get_user(name)
+                if not rec:
+                    raise PanelError("move: key not found on target "
+                                     "after create")
+                if not was_enabled:
+                    rec = tclient.update_user(name, status="disabled")
+                link = tclient.build_link(rec)
+                links = None
+        except Exception as exc:  # noqa: BLE001 - roll back, source untouched
+            for side in created_sides:
+                try:
+                    if target["type"] == "xui":
+                        if side == "outline":
+                            tclient.delete_client(name)
+                        else:
+                            tclient.delete_vless_client(name)
+                    else:
+                        tclient.delete_user(name)
+                except Exception:  # noqa: BLE001 - best effort only
+                    pass
+            return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    # Target verified: now delete the source key.
+    try:
+        if source["type"] == "xui":
+            sclient.delete_merged_client(name)
+        else:
+            sclient.delete_user(name)
+    except Exception as exc:  # noqa: BLE001 - the key now lives on
+        # BOTH servers; say so plainly instead of pretending the
+        # move failed (the target key is real and usable).
+        return jsonify({"ok": False,
+                        "error": "moved to " + target["name"] +
+                        " but the old key could not be deleted: " +
+                        str(exc)[:200] +
+                        " — delete it on the old server by hand"}), 502
+    note_key_deleted(server_id, name)
+    # The target key is a fresh issue for the Newest sort / New
+    # badge, but source='move' — never a sale, on either server.
+    note_key_created(target_id, name, source="move")
+    note_move(name, source, target, me, orig_created, orig_months)
+    HEALTH_CACHE.pop(server_id, None)
+    HEALTH_CACHE.pop(target_id, None)
+    invalidate_overview()  # a move changes the sold-key box (the
+    # moved sale stays on the source via the move record) and the
+    # moved-keys list — never serve the 60s stale overview.
+    resp = {"ok": True, "name": name, "link": link,
+            "expiry": rec.get("expiry") or 0,
+            "limit": remaining,
+            "remaining_h": fmt_gb(remaining) if remaining else "∞",
+            "from_server": {"id": source["id"], "name": source["name"],
+                            "country": source.get("country") or ""},
+            "to_server": {"id": target["id"], "name": target["name"],
+                          "country": target.get("country") or ""},
+            "moved_by": me,
+            "created_at": int(time.time())}
+    if links:
+        resp["links"] = links
+    if target["type"] == "xui":
+        resp["protocol"] = rec.get("protocol", "outline")
+    return jsonify(resp)
+
+
+@app.route("/api/moves")
+@login_required
+def api_moves():
+    """Moved-keys list for the cyan MOVED KEYS bars (item 4).
+    ?date=YYYY-MM-DD (default today, Yangon). The caller's own
+    moves ride `moves` + `moves_history` (a reseller sees ONLY
+    their own — moved_by == username); the admin additionally gets
+    `total_moves` (every owner, for the TOTAL bar) and
+    `moves_by_owner` (one bucket per owner, for the channel bars).
+    Counts stay SEPARATE from sold totals — this endpoint reads
+    only panel_moves, never panel_keys 'add' rows, and no sold
+    path reads panel_moves as sales."""
+    u = current_user()
+    today = today_mm_date()
+    raw_date = (request.args.get("date") or "").strip()
+    try:
+        day = (datetime.strptime(raw_date, "%Y-%m-%d").date()
+               if raw_date else today)
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "date must be YYYY-MM-DD"}), 400
+    if day > today:
+        day = today
+    display_names = {r["username"]: (r["display_name"] or r["username"])
+                     for r in get_db().execute(
+                         "SELECT username, display_name FROM users"
+                         ).fetchall()}
+    db = get_db()
+    if u["role"] == "admin":
+        rows = [dict(r) for r in db.execute(
+            "SELECT * FROM panel_moves ORDER BY moved_at DESC, id DESC"
+            ).fetchall()]
+    else:
+        rows = [dict(r) for r in db.execute(
+            "SELECT * FROM panel_moves WHERE moved_by=? "
+            "ORDER BY moved_at DESC, id DESC", (u["username"],)).fetchall()]
+    own = [_move_row_public(r, display_names) for r in rows]
+    payload = {"ok": True, "date": day.isoformat(),
+               "moves": _moves_day_payload(
+                   [m for m in own if m["date"] == day.isoformat()], day),
+               "moves_history": _moves_history_payload(own, today)}
+    if u["role"] == "admin":
+        # TOTAL bar: every owner's moves, same day navigation
+        # (for the admin, `own` already IS every move).
+        total_rows = own
+        payload["total_moves"] = _moves_day_payload(
+            [m for m in total_rows if m["date"] == day.isoformat()], day)
+        payload["total_moves_history"] = _moves_history_payload(
+            total_rows, today)
+        # One bucket per owner (moved_by), for the channel bars.
+        by_owner = {}
+        for owner in sorted({m["moved_by"] for m in total_rows}):
+            orows = [m for m in total_rows if m["moved_by"] == owner]
+            by_owner[owner] = {
+                "moves": _moves_day_payload(
+                    [m for m in orows
+                     if m["date"] == day.isoformat()], day),
+                "moves_history": _moves_history_payload(orows, today)}
+        payload["moves_by_owner"] = by_owner
+    return jsonify(payload)
+
+
 @app.route("/api/server/<int:server_id>/clients/<path:name>/toggle",
            methods=["POST"])
 @login_required
@@ -2715,31 +3303,51 @@ def api_search():
     servers = [get_server(s["id"]) for s in list_servers()]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
     meta_maps = {s["id"]: key_meta_map(s["id"]) for s in servers}
+    # v6.2.22 (W2, item 2): the moved-key tag on search cards too.
+    move_maps = {s["id"]: latest_move_for_server(s["id"])
+                 for s in servers}
     _now = int(time.time())
 
-    def scan(full):
-        # v6.2.7: ONE client per server for the list AND the onlines
+    # v6.2.22 (W3, S1+S3+S2): scan each BACKEND once (several server
+    # entries can share one panel — TH-XI/SBH-TH/WWW-TH/X-TH, ALL-JP2
+    # x3, SBH-JP-PREMIUM x2 — and the old code scanned each entry
+    # separately), read the per-backend client lists from SEARCH_CACHE
+    # when fresh, and run the pool 25 wide instead of 10. The pool
+    # fetches lists (+ the Online read, once per backend); matching
+    # still runs per ENTRY afterwards with that entry's own created /
+    # meta maps, so the result shape, sort order, 100-row cap and
+    # pasted-link matching are exactly as before.
+    by_backend = {}
+    for _full in servers:
+        by_backend.setdefault(backend_key(_full), []).append(_full)
+
+    def fetch(key):
+        entries = by_backend[key]
+        full0 = entries[0]
+        try:
+            clients, client = _search_backend_clients(full0)
+        except Exception:  # noqa: BLE001 - one down server must not break search
+            return key, [], None
+        # v6.2.7: ONE client per backend for the list AND the onlines
         # read — the old code built a second fresh client just for
         # online_emails(), paying a whole second login per server.
-        try:
-            client = make_client(full)
-            if full["type"] == "xui":
-                clients = client.list_merged_clients()
-            else:
-                clients = client.list_users()
-        except Exception:  # noqa: BLE001 - one down server must not break search
-            return []
+        # The Online pill is stamped on hits only; a failure here
+        # only omits the pill — the search itself never breaks.
+        online = None
+        if full0["type"] == "xui":
+            online = _search_backend_online(full0, client)
+        return key, clients, online
+
+    fetched = {}
+    with ThreadPoolExecutor(max_workers=25) as pool:
+        for key, clients, online in pool.map(fetch, by_backend):
+            fetched[key] = (clients, online)
+
+    def scan(full):
+        clients, online = fetched[backend_key(full)]
         created = created_maps[full["id"]]
         meta = meta_maps[full["id"]]
-        # v6.2.5: stamp Online/Offline on each hit (the server page
-        # does the same extra call). A failure here only omits the
-        # pill — the search itself never breaks.
-        online = None
-        if full["type"] == "xui":
-            try:
-                online = set(client.online_emails())
-            except Exception:  # noqa: BLE001
-                online = None
+        moves = move_maps[full["id"]]
         out = []
         for c in clients:
             if (link_name is not None or link_pw is not None
@@ -2755,18 +3363,23 @@ def api_search():
                 hit = q in c["name"].lower()
             if hit:
                 if online is not None:
+                    # v6.2.22 (W3): stamp on a COPY — these dicts are
+                    # the shared SEARCH_CACHE records now, and writing
+                    # "online" into them would leak one search's pill
+                    # state into the next.
+                    c = dict(c)
                     c["online"] = c["name"] in online
                 pc = public_client(full["id"], c, created.get(c["name"]),
-                                   _is_new_for(meta, c, _now))
+                                   _is_new_for(meta, c, _now),
+                                   moves.get(c["name"]))
                 pc["server_name"] = full["name"]
                 pc["server_type"] = full["type"]
                 out.append(pc)
         return out
 
     results = []
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        for part in pool.map(scan, servers):
-            results.extend(part)
+    for full in servers:
+        results.extend(scan(full))
     results.sort(key=lambda r: r["name"].lower())
     return jsonify({"ok": True, "results": results[:100]})
 
@@ -2883,6 +3496,13 @@ def api_key_overview():
     me = current_user()["username"]
     sold_maps = {s["id"]: sold_created_map(s["id"]) for s in servers}
     swap_maps = {s["id"]: swap_names(s["id"]) for s in servers}
+    # v6.2.22 (W2): moves are never sales either (see move_names),
+    # and moves OUT of a server carry the original sale's
+    # attribution (see _move_sale_attribution) so it keeps counting
+    # on the original server/day after the key is gone from there.
+    move_maps = {s["id"]: move_names(s["id"]) for s in servers}
+    move_out_maps = {s["id"]: moves_from_server(s["id"])
+                     for s in servers}
     # v6.2.14: shared-backend attribution — which entry created each
     # panel sale (see panel_add_owners), and which entries share each
     # backend (see backend_entry_ids).
@@ -3015,6 +3635,7 @@ def api_key_overview():
         if ok:
             sold_map = sold_maps[full["id"]]
             swaps = swap_maps[full["id"]]
+            moves = move_maps[full["id"]]
             if full["type"] == "xui":
                 seen = ensure_first_seen(
                     full["id"], [c["name"] for c in clients])
@@ -3028,6 +3649,8 @@ def api_key_overview():
             for c in clients:
                 if c["name"] in swaps:
                     continue  # v6.2.9: a swap is never a sale
+                if c["name"] in moves:
+                    continue  # v6.2.22 (W2): a move is never a sale
                 # v6.2.14: shared-backend attribution (Hoddify rule).
                 # This panel created this name on ANOTHER entry of
                 # the same backend, and not on this entry — it is
@@ -3075,6 +3698,43 @@ def api_key_overview():
                     "server_id": full["id"],
                     "key": c["name"],
                     "created_at": created})
+            # v6.2.22 (W2): a sale that moved AWAY still counts on
+            # its original server/day — the key is gone from this
+            # server's live list, so the scan above can no longer
+            # see it. Re-add it from the move record, but only when
+            # the move stored a sale attribution (a swap / test key
+            # stores none), and only while no live key with the
+            # same name sits on this server — a later re-issue of
+            # the same name counts on its own, never twice. ONE row
+            # per (server, key): a key moved away, moved back and
+            # moved away again leaves several move rows for one
+            # sale — the newest ATTRIBUTED row wins, the rest are
+            # skipped (a later unattributed row must not hide the
+            # earlier attributed one, so the key is only marked
+            # kept once an attributed row is used).
+            live_names = {c["name"] for c in clients}
+            _sale_kept = set()
+            for m in move_out_maps[full["id"]]:
+                if m["key_name"] in live_names:
+                    continue
+                if m["key_name"] in _sale_kept:
+                    continue
+                if not m.get("orig_created_at") or not m.get("months"):
+                    continue
+                _sale_kept.add(m["key_name"])
+                mdate = datetime.fromtimestamp(
+                    m["orig_created_at"], MM).date()
+                if mdate > today or (today - mdate).days > 29:
+                    continue
+                sold_by_owner_rows.setdefault(
+                    full["owner"], []).append({
+                    "name": strip_key_date(m["key_name"]),
+                    "months": m["months"],
+                    "country": full["country"],
+                    "server": full["name"],
+                    "server_id": full["id"],
+                    "key": m["key_name"],
+                    "created_at": m["orig_created_at"]})
     # v6.2.19 (item 4): the caller's own sold rows — exactly the
     # v6.2.9/10/15 set (own servers only), so staging, history and
     # the ledger below are unchanged.
@@ -4943,6 +5603,313 @@ def api_messages_file(mid):
                      download_name=r["attach_name"] or "file")
     resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
+
+
+# ---------------------------------------------------------------- v6.2.22 (W1): in-panel voice calls
+# WebRTC voice calls like FB Messenger — NOT SIM/dialer calls. The
+# panel stores NO phone numbers anywhere (users has username /
+# pw_hash / display_name / presets only); a call is always between
+# two panel usernames. Signalling is REST polling (same 3s pattern
+# as the message-thread poll): the caller POSTs an SDP offer, the
+# callee answers, both sides exchange ICE candidates through
+# call_signals, and the poll carries state changes (accepted /
+# declined / ended). WebRTC itself is peer-to-peer with the public
+# Google STUN server only — there is NO TURN server, so a call
+# between two symmetric-NAT peers may fail to connect; the common
+# case (reseller on mobile data <-> admin) should work.
+# Permission gate: a user may call ONLY a peer they can message —
+# can_message() (admin <-> any reseller; resellers only inside
+# CHAT_GROUP). The server enforces it on start AND on every
+# per-call action (only caller/callee may touch a call) — the
+# client is never trusted. No call history beyond the call record
+# itself; no recording; signals are plain SDP/ICE JSON, capped at
+# 64KB each. Stale calls self-heal: ringing older than 60s, or an
+# accepted call with no poll heartbeat for 180s, reads as ended.
+CALL_RING_SECS = 60
+CALL_ALIVE_SECS = 180
+CALL_SIGNAL_MAX_BYTES = 65536
+CALL_SIGNAL_KINDS = ("offer", "answer", "ice", "end")
+
+
+def _ensure_call_tables(db):
+    """CREATE the call tables on old DBs (same self-heal shape as
+    _mark_thread_delivered's message_delivered create)."""
+    db.execute("""CREATE TABLE IF NOT EXISTS panel_calls (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      caller TEXT NOT NULL,
+                      callee TEXT NOT NULL,
+                      state TEXT NOT NULL DEFAULT 'ringing',
+                      created_at INTEGER NOT NULL,
+                      updated_at INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS call_signals (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      call_id INTEGER NOT NULL,
+                      sender TEXT NOT NULL,
+                      kind TEXT NOT NULL,
+                      payload TEXT NOT NULL DEFAULT '{}',
+                      created_at INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_call_signals_call "
+               "ON call_signals(call_id, id)")
+
+
+def _call_dict(row):
+    return {"id": row["id"], "caller": row["caller"],
+            "callee": row["callee"], "state": row["state"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"]}
+
+
+def _call_cleanup(db, now=None):
+    """End stale calls: ringing unanswered for >60s (missed call),
+    or an accepted call whose heartbeat stopped >180s ago (a
+    browser that closed mid-call). Runs on start + poll."""
+    now = int(now if now is not None else time.time())
+    db.execute("UPDATE panel_calls SET state='ended', updated_at=? "
+               "WHERE state='ringing' AND created_at<?",
+               (now, now - CALL_RING_SECS))
+    db.execute("UPDATE panel_calls SET state='ended', updated_at=? "
+               "WHERE state='accepted' AND updated_at<?",
+               (now, now - CALL_ALIVE_SECS))
+
+
+def _my_active_call(db, username):
+    """The caller's one live call (ringing or accepted), if any."""
+    return db.execute(
+        "SELECT * FROM panel_calls WHERE state IN ('ringing', 'accepted') "
+        "AND (caller=? OR callee=?) ORDER BY id DESC LIMIT 1",
+        (username, username)).fetchone()
+
+
+@app.route("/api/calls/start", methods=["POST"])
+@login_required
+def api_calls_start():
+    """Ring a peer. Body: {peer}. One live call per user — a second
+    start while ringing/in a call is 409, and so is calling a peer
+    who is already in a call. The can_message() gate is the same
+    rule as /api/messages/peers."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    peer = (data.get("peer") or "").strip()
+    if not peer:
+        return jsonify({"ok": False, "error": "peer needed"}), 400
+    if peer == me["username"]:
+        return jsonify({"ok": False, "error": "cannot call yourself"}), 400
+    if not get_user(peer):
+        return jsonify({"ok": False, "error": "unknown peer"}), 400
+    if not can_message(me["username"], peer):
+        return jsonify({"ok": False,
+                        "error": "cannot call this user"}), 403
+    db = get_db()
+    _ensure_call_tables(db)
+    _call_cleanup(db)
+    if _my_active_call(db, me["username"]):
+        return jsonify({"ok": False, "error": "already in a call"}), 409
+    if _my_active_call(db, peer):
+        return jsonify({"ok": False, "error": "peer is busy"}), 409
+    now = int(time.time())
+    cur = db.execute(
+        "INSERT INTO panel_calls(caller, callee, state, created_at, "
+        "updated_at) VALUES(?, ?, 'ringing', ?, ?)",
+        (me["username"], peer, now, now))
+    db.commit()
+    row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify({"ok": True, "call": _call_dict(row)})
+
+
+@app.route("/api/calls/poll")
+@login_required
+def api_calls_poll():
+    """One poll serves both sides: ?call_id=<id>&since=<last signal
+    id>. Returns incoming ringing calls for me, the named call (if
+    I am a party — its state, plus new signals since `since`), and
+    nothing about anyone else's calls. Polling a live call IS the
+    heartbeat: it refreshes updated_at, so a closed browser stops
+    the clock and _call_cleanup ends the call. GET, like the thread
+    poll — the client runs it every 3s while the dashboard is open,
+    and with call_id while a call UI is open."""
+    me = current_user()
+    db = get_db()
+    _ensure_call_tables(db)
+    _call_cleanup(db)
+    # The cleanup above mutates rows — commit it even when this poll
+    # names no call (otherwise the teardown closes the connection
+    # and the stale-call update rolls back: ringing would stick).
+    db.commit()
+    now = int(time.time())
+    call_id = request.args.get("call_id", type=int)
+    try:
+        since = int(request.args.get("since") or 0)
+    except ValueError:
+        since = 0
+    incoming = []
+    for r in db.execute(
+            "SELECT * FROM panel_calls WHERE callee=? AND state='ringing' "
+            "ORDER BY id ASC", (me["username"],)).fetchall():
+        d = _call_dict(r)
+        d["caller_name"] = _display_of(r["caller"])
+        incoming.append(d)
+    call = None
+    signals = []
+    if call_id:
+        row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                         (call_id,)).fetchone()
+        if not row:
+            return jsonify({"ok": False, "error": "unknown call"}), 404
+        if me["username"] not in (row["caller"], row["callee"]):
+            return jsonify({"ok": False, "error": "not your call"}), 403
+        if row["state"] in ("ringing", "accepted"):
+            db.execute("UPDATE panel_calls SET updated_at=? WHERE id=?",
+                       (now, call_id))
+            db.commit()
+            row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                             (call_id,)).fetchone()
+        call = _call_dict(row)
+        call["peer"] = (row["callee"] if row["caller"] == me["username"]
+                        else row["caller"])
+        call["peer_name"] = _display_of(call["peer"])
+        for s in db.execute(
+                "SELECT * FROM call_signals WHERE call_id=? AND id>? "
+                "AND sender<>? ORDER BY id ASC", (call_id, since,
+                                                  me["username"])).fetchall():
+            try:
+                payload = json.loads(s["payload"])
+            except ValueError:
+                payload = {}
+            signals.append({"id": s["id"], "sender": s["sender"],
+                            "kind": s["kind"], "payload": payload})
+    return jsonify({"ok": True, "incoming": incoming, "call": call,
+                    "signals": signals})
+
+
+@app.route("/api/calls/<int:call_id>/signal", methods=["POST"])
+@login_required
+def api_calls_signal(call_id):
+    """Post one signalling message: {kind, payload}. kind offer
+    (caller only) / answer (callee only — also flips ringing to
+    accepted when the explicit accept has not) / ice (either party)
+    / end (either party — ends the call). Payload must be a JSON
+    object (SDP or ICE candidate), <= 64KB. Only a party may signal,
+    and only while the call is ringing or accepted."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    kind = data.get("kind")
+    if kind not in CALL_SIGNAL_KINDS:
+        return jsonify({"ok": False, "error": "bad signal kind"}), 400
+    payload = data.get("payload")
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False,
+                        "error": "payload must be an object"}), 400
+    raw = json.dumps(payload)
+    if len(raw.encode()) > CALL_SIGNAL_MAX_BYTES:
+        return jsonify({"ok": False, "error": "signal too large"}), 413
+    db = get_db()
+    _ensure_call_tables(db)
+    row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                     (call_id,)).fetchone()
+    if not row:
+        return jsonify({"ok": False, "error": "unknown call"}), 404
+    if me["username"] not in (row["caller"], row["callee"]):
+        return jsonify({"ok": False, "error": "not your call"}), 403
+    if row["state"] not in ("ringing", "accepted"):
+        return jsonify({"ok": False, "error": "call is over"}), 409
+    if kind == "offer" and me["username"] != row["caller"]:
+        return jsonify({"ok": False,
+                        "error": "only the caller offers"}), 403
+    if kind == "answer" and me["username"] != row["callee"]:
+        return jsonify({"ok": False,
+                        "error": "only the callee answers"}), 403
+    now = int(time.time())
+    cur = db.execute(
+        "INSERT INTO call_signals(call_id, sender, kind, payload, "
+        "created_at) VALUES(?, ?, ?, ?, ?)",
+        (call_id, me["username"], kind, raw, now))
+    if kind == "end":
+        db.execute("UPDATE panel_calls SET state='ended', updated_at=? "
+                   "WHERE id=?", (now, call_id))
+    elif kind == "answer":
+        db.execute("UPDATE panel_calls SET state='accepted', updated_at=? "
+                   "WHERE id=? AND state='ringing'", (now, call_id))
+    db.commit()
+    return jsonify({"ok": True, "signal_id": cur.lastrowid})
+
+
+@app.route("/api/calls/<int:call_id>/accept", methods=["POST"])
+@login_required
+def api_calls_accept(call_id):
+    """Callee only: ringing -> accepted. The caller's poll sees the
+    state change and the in-call screen appears on both sides."""
+    me = current_user()
+    db = get_db()
+    _ensure_call_tables(db)
+    row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                     (call_id,)).fetchone()
+    if not row:
+        return jsonify({"ok": False, "error": "unknown call"}), 404
+    if me["username"] != row["callee"]:
+        return jsonify({"ok": False,
+                        "error": "only the callee can accept"}), 403
+    if row["state"] != "ringing":
+        return jsonify({"ok": False,
+                        "error": "call is not ringing"}), 409
+    now = int(time.time())
+    db.execute("UPDATE panel_calls SET state='accepted', updated_at=? "
+               "WHERE id=?", (now, call_id))
+    db.commit()
+    row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                     (call_id,)).fetchone()
+    return jsonify({"ok": True, "call": _call_dict(row)})
+
+
+@app.route("/api/calls/<int:call_id>/decline", methods=["POST"])
+@login_required
+def api_calls_decline(call_id):
+    """Callee only: ringing -> declined. The caller's poll sees it
+    and shows 'declined'."""
+    me = current_user()
+    db = get_db()
+    _ensure_call_tables(db)
+    row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                     (call_id,)).fetchone()
+    if not row:
+        return jsonify({"ok": False, "error": "unknown call"}), 404
+    if me["username"] != row["callee"]:
+        return jsonify({"ok": False,
+                        "error": "only the callee can decline"}), 403
+    if row["state"] != "ringing":
+        return jsonify({"ok": False,
+                        "error": "call is not ringing"}), 409
+    now = int(time.time())
+    db.execute("UPDATE panel_calls SET state='declined', updated_at=? "
+               "WHERE id=?", (now, call_id))
+    db.commit()
+    row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                     (call_id,)).fetchone()
+    return jsonify({"ok": True, "call": _call_dict(row)})
+
+
+@app.route("/api/calls/<int:call_id>/end", methods=["POST"])
+@login_required
+def api_calls_end(call_id):
+    """Either party: ringing/accepted -> ended. Ending twice (both
+    sides hang up at once) is a no-op success — the second end
+    reads the already-ended row and still returns ok."""
+    me = current_user()
+    db = get_db()
+    _ensure_call_tables(db)
+    row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                     (call_id,)).fetchone()
+    if not row:
+        return jsonify({"ok": False, "error": "unknown call"}), 404
+    if me["username"] not in (row["caller"], row["callee"]):
+        return jsonify({"ok": False, "error": "not your call"}), 403
+    if row["state"] in ("ringing", "accepted"):
+        db.execute("UPDATE panel_calls SET state='ended', updated_at=? "
+                   "WHERE id=?", (int(time.time()), call_id))
+        db.commit()
+        row = db.execute("SELECT * FROM panel_calls WHERE id=?",
+                         (call_id,)).fetchone()
+    return jsonify({"ok": True, "call": _call_dict(row)})
 
 
 # ---------------------------------------------------------------- bulk server import (v6, Super Admin only)
