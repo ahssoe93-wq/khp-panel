@@ -146,7 +146,7 @@ html[data-theme="light"] .hdr-actions .theme-toggle { border-color: #f59e0b; }
 html[data-theme="light"] .hdr-actions .chip { color: #b91c1c; border-color: #b91c1c; }
 html[data-theme="light"] .hdr-actions .chip:hover { border-color: #b91c1c; }
 
-main { max-width: 720px; margin: 0 auto; padding: 16px 16px 110px; }
+main { max-width: 720px; margin: 0 auto; padding: 16px 16px 16px; }
 
 /* cards + stats */
 .stats { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 20px; }
@@ -583,8 +583,9 @@ h2.sec-exp { color: #0b1220; background: #f59e0b; }
 /* v6.2.12: the NEW badge is GONE (user order 2026-11-30) — its rules
    are removed, not just hidden. If a badge ever comes back, it goes
    ONLY on today's sold keys. */
-/* slimmer usage bar on key cards */
-.client .bar { height: 5px; margin-top: 8px; }
+/* slimmer usage bar on key cards — snug under the exp line
+   (v6.2.24, item 3: the compact card pulls the bar up). */
+.client .bar { height: 5px; margin-top: 4px; }
 /* collapsible key-section header (v4) — tap to show/hide */
 .sec-head {
   display: flex; align-items: center; gap: 10px;
@@ -818,7 +819,7 @@ nav.bottom a.nav-settings { background: #a855f7; color: #fff; }
 
 /* ---- v6.1.2 ---- */
 /* Resellers have no bottom nav (admin-only, see base.html), so the
-   110px bottom padding that clears the fixed nav would be dead space
+   large bottom padding that clears the fixed nav would be dead space
    on their pages — and the toast's 90px bottom offset would float it. */
 body[data-role="reseller"] main { padding-bottom: 24px; }
 body[data-role="reseller"] #toast { bottom: 24px; }
@@ -964,7 +965,7 @@ nav.bottom a {
   flex: 1 1 0; min-width: 0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-main { padding-bottom: calc(110px + env(safe-area-inset-bottom, 0px)); }
+main { padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
 
 /* Country-group (and reseller channel) headers: the meta gets its own
    dedicated line — the name row keeps flag + name + dot + "+" +
@@ -1006,8 +1007,11 @@ footer.ver-foot b { color: var(--muted); font-weight: 700; margin-left: 4px; }
    The margin puts the space back. */
 /* v6.2.18 (item 3): main clearance back to 52px (footer only) —
    the pills are in flow now, so the 138px fixed-bar clearance is
-   gone; the nav's own 40px bottom margin clears the footer. */
-main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
+   gone; the nav's own 40px bottom margin clears the footer.
+   v6.2.24 (item 8): clearance is 16px now — the pills sit ONE small
+   gap below the last total box, like the gap between the total
+   boxes. The nav margin below still clears the fixed footer. */
+main { padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
 body[data-role="reseller"] main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 #toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
@@ -1553,6 +1557,14 @@ html, body { overscroll-behavior-y: none; }
 .msg-attach-menu { display: flex; gap: 8px; flex-wrap: wrap; flex: none;
   margin-bottom: 10px; }
 .msg-attach-menu[hidden] { display: none; }
+/* v6.2.24 (item 12): the file inputs are visually hidden OFFSCREEN,
+   NOT display:none — Android Chrome often refuses to open the
+   system picker (Files + Camera + Gallery) from a programmatic
+   .click() on a display:none input, so the File option looked dead
+   even though the upload path worked. Offscreen + opacity 0 keeps
+   the input "visible" to the browser while invisible to the user. */
+.msg-file-input { position: absolute; width: 1px; height: 1px;
+  opacity: 0; overflow: hidden; }
 .msg-attach-menu button { flex: 1 1 auto; background: var(--surface);
   color: var(--text); border: 1px solid var(--border); border-radius: 999px;
   padding: 9px 12px; font-size: 14px; font-weight: 800; cursor: pointer; }
@@ -1604,9 +1616,11 @@ html, body { overscroll-behavior-y: none; }
 
 /* ---- v6.2.21 (items 8-10) ---- */
 /* (item 9) Messages list header: the back arrow is a BIG bold
-   green ← (~44px). Scoped to .msg-head so the Down Servers view
-   and the thread header keep their own small ‹. */
-.msg-head .down-back { font-size: 44px; font-weight: 900; color: #22C55E; line-height: 1; padding: 0 8px 0 0; }
+   green ← (52px since v6.2.24, item 14 — was ~44px). Scoped to
+   .msg-head so the Down Servers view and the thread header keep
+   their own small ‹. The button is a flex box so the glyph sits
+   vertically centred on the "Messages" line. */
+.msg-head .down-back { font-size: 52px; font-weight: 900; color: #22C55E; line-height: 1; padding: 0 8px 0 0; display: flex; align-items: center; justify-content: center; }
 /* (item 9) Section headings are solid BLUE boxes (#2563EB, white
    bold text, full-width) instead of plain muted text. This rule
    overrides the earlier .msg-sec-label (muted, no background);
@@ -1636,12 +1650,14 @@ html, body { overscroll-behavior-y: none; }
   padding: 3px 10px; }
 html[data-theme="light"] .client .name { color: #fff; background: #2563EB; }
 .client > .row { align-items: flex-start; }
-/* 7a: BIG GB number on its own line (used) + smaller "/ limit",
-   exp date on the next line, then the usage bar. No "days left"
+/* 7a: the usage line is SMALL and MUTED now (v6.2.24, item 3):
+   the whole "48.9 GB / 400.0 GB" reads at 15px like the old
+   "/ limit" part — the big 22px number is gone. The exp date
+   sits on the next line, then the usage bar. No "days left"
    chip and no usage percent are rendered anywhere on the card
    (renderClients never prints either — the bar keeps its width). */
-.client .usage-big { font-size: 22px; font-weight: 800;
-  color: var(--text); margin-top: 10px; line-height: 1.2; }
+.client .usage-big { font-size: 15px; font-weight: 700;
+  color: var(--muted); margin-top: 4px; line-height: 1.2; }
 .client .usage-big .muted { font-size: 15px; font-weight: 700; }
 /* 7b: the LIFECYCLE badge — same shape/width as the v6.2.18 New
    badge it replaces, in the same 3rd spot of the .badges column
@@ -1651,18 +1667,19 @@ html[data-theme="light"] .client .name { color: #fff; background: #2563EB; }
 .pill-life { background: #64748B; color: #fff; font-size: 12px;
   font-weight: 800; padding: 3px 9px; border-radius: 12px;
   white-space: nowrap; }
-.pill-life-new { background: #22C55E; }
-.pill-life-plan { background: #64748B; }
+.pill-life-new { background: #8B5CF6; }
+.pill-life-plan { background: #8B5CF6; }
 .pill-life-amber { background: #F59E0B; }
 .pill-life-orange { background: #F97316; }
 .pill-life-red { background: #EF4444; }
-/* 7c: collapse / expand. The "▼ Show buttons" strip is hidden
-   while the card is expanded; when collapsed the .actions grid
-   hides and the strip shows, so the card ends after the usage
-   bar + strip. The strip is a slim full-width ghost pill. */
-.card.client .show-strip { display: none; width: 100%;
-  margin-top: 10px; padding: 8px 6px; font-size: 13px;
-  color: var(--muted); border-radius: 999px; }
+/* 7c: collapse / expand. The "▼ Show" pill is hidden while the
+   card is expanded; when collapsed the .actions grid hides and
+   the pill shows — v6.2.24 (item 3): a SMALL ghost pill at the
+   RIGHT corner (variant A, like Hide), WHITE text, NOT a
+   full-width strip. The card ends after the usage bar + pill. */
+.card.client .show-strip { display: none; width: fit-content;
+  margin-top: 8px; margin-left: auto; padding: 7px 14px; font-size: 13px;
+  font-weight: 700; color: #fff; border-radius: 999px; }
 .card.client.collapsed .actions { display: none; }
 .card.client.collapsed .show-strip { display: block; }
 
@@ -1714,6 +1731,10 @@ button, .nav-pill, .sale-badge,
      KEY" 234px at 16px (was 245px with the S). Desktop 15px
      untouched. */
   h2.sec-sold .sales-title, h2.sec-chsold .sales-title { font-size: 16px; }
+  /* v6.2.24 (item 5): FIND A KEY is 16px now, like TODAY'S SOLD KEY
+     (was 19px). Scoped to the key box only — FIND A SERVER keeps
+     19px. Desktop untouched. */
+  .findbox.find-key .findbox-head { font-size: 16px; }
 }
 /* v6.2.22 W2: change server + moved keys */
 /* Item 2 — Change Server: full-width BLUE button, ROW 4 under the
@@ -1773,6 +1794,63 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .moved-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .moved-main .sold-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .moved-sub { font-size: 13px; font-weight: 600; color: var(--muted); }
+/* v6.2.24 W3: long-press message menu (item 10) + missed call (item 11).
+   Solid panel colors (var(--surface) / var(--text) / var(--border)),
+   like the attach menu — no dark-card-with-accent-edge. The sheet is
+   a fixed bottom sheet above the thread (z-index 40) and the call
+   overlay (z-index 60). */
+.msg-missed { display: flex; justify-content: center; margin: 8px 0; }
+.msg-missed span { background: var(--surface2); color: var(--muted);
+  font-size: 13px; font-weight: 700; border-radius: 999px;
+  padding: 6px 14px; }
+.msg-quote { font-size: 12px; color: var(--muted);
+  background: var(--surface2); border-left: 3px solid #2563EB;
+  border-radius: 6px; padding: 4px 8px; margin-bottom: 4px;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.msg-reactions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+.msg-react-chip { background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: 999px;
+  padding: 2px 8px; font-size: 13px; cursor: pointer; }
+.msg-react-chip.mine { background: #2563EB; color: #fff;
+  border-color: #2563EB; }
+.msg-pinned-bar { display: flex; align-items: center; gap: 8px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 8px 12px; margin-bottom: 8px;
+  cursor: pointer; font-size: 13px; color: var(--text); }
+.msg-pinned-text { flex: 1 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.msg-reply-bar { display: flex; align-items: center; gap: 8px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 8px 12px; margin-bottom: 8px;
+  font-size: 13px; color: var(--text); flex: none; }
+.msg-reply-bar[hidden] { display: none; }
+.msg-reply-text { flex: 1 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.msg-reply-x { flex: none; background: none; border: 0;
+  color: var(--muted); font-size: 20px; line-height: 1; cursor: pointer; }
+#msg-action-backdrop { position: fixed; inset: 0; z-index: 70;
+  background: rgba(0, 0, 0, 0.45); }
+#msg-action-backdrop[hidden] { display: none; }
+#msg-action-sheet { position: fixed; left: 0; right: 0; bottom: 0;
+  z-index: 71; display: flex; justify-content: center;
+  padding: 0 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
+#msg-action-sheet[hidden] { display: none; }
+.msg-sheet { width: 100%; max-width: 420px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 16px;
+  padding: 12px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5); }
+.msg-sheet-reacts { display: flex; justify-content: space-around;
+  padding: 4px 0 10px; border-bottom: 1px solid var(--border);
+  margin-bottom: 6px; }
+.msg-sheet-emoji { font-size: 28px; line-height: 1; background: none;
+  border: 0; padding: 6px; cursor: pointer; }
+.msg-sheet-btn { display: block; width: 100%; text-align: left;
+  background: var(--surface); color: var(--text);
+  border: 0; border-radius: 10px; padding: 12px;
+  font-size: 15px; font-weight: 700; cursor: pointer; }
+.msg-sheet-btn:hover { background: var(--surface2); }
+.msg-sheet-danger { color: #EF4444; }
+
 /* v6.2.22 W1: voice calls */
 .msg-call-btn { flex: none; width: 40px; height: 40px; border-radius: 50%;
   border: 2px solid #22C55E; background: transparent; color: #22C55E;
