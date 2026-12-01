@@ -8,11 +8,22 @@
   <div class="row">
     <div class="flag">{{ flag(server.country) }}</div>
     <div class="grow">
-      <h2>{{ server.name }}{% if server.is_free %}<span class="badge-free">FREE</span>{% endif %}{% if server.is_sales %}<span class="badge-sales">SALES</span>{% endif %}{% if server.sale_today %}<span class="sale-badge">SALE</span>{% endif %}</h2>
+      <h2 id="srv-name">{{ server.name }}{% if server.is_free %}<span class="badge-free">FREE</span>{% endif %}{% if server.is_sales %}<span class="badge-sales">SALES</span>{% endif %}{% if server.sale_today %}<span class="sale-badge">SALE</span>{% endif %}</h2>
       <div class="muted small">{{ server.country }} • {{ '3X-UI' if server.type=='xui' else 'Marzban' }} • <span id="srv-status">checking…</span></div>
     </div>
     <span class="dot" id="srv-dot"></span>
   </div>
+</div>
+
+{# v6.2.25 (W4, w): per-user server note — only YOU see your note
+   (a reseller's note never shows on the Admin's panel and vice
+   versa). Saved to /api/me/server-notes by saveServerNote(). #}
+<div class="card" id="srv-note-card" style="margin-bottom:16px">
+  <label style="margin-top:0">Server note (only you see this)</label>
+  <input id="srv-note-input" type="text" maxlength="500" placeholder="e.g. Mytel slow at night" autocomplete="off">
+  <div style="height:10px"></div>
+  <button class="btn block" onclick="saveServerNote()">Save note</button>
+  <div class="muted small" id="srv-note-msg" style="margin-top:8px"></div>
 </div>
 
 <div class="row" style="margin-bottom:16px">
@@ -36,14 +47,21 @@
 <div class="chips" id="sort-chips">
   <span class="muted small" style="align-self:center">Sort:</span>
   <button type="button" class="chip-btn sel" data-sort="newest">Newest</button>
-  <button type="button" class="chip-btn" data-sort="expiry">Expiry ↓</button>
+  <button type="button" class="chip-btn" data-sort="expiry">Expiry</button>
   <button type="button" class="chip-btn" data-sort="usage">Usage</button>
-  <button type="button" class="chip-btn" data-sort="name">Name</button>
 </div>
-<div class="chips" id="filter-chips">
-  <button type="button" class="chip-btn sel blue" data-filter="all">All <span id="count-all"></span></button>
-  <button type="button" class="chip-btn" data-filter="expiring">Expiring</button>
-  <button type="button" class="chip-btn" data-filter="high">High usage</button>
+{# v6.2.25 (item b): the filter row is GONE — the list is always
+   All. #count-all stays (hidden) because loadServerPage /
+   silentReloadServer / refreshServerKeys still stamp the key
+   count into it; the count itself shows in #page-info. #}
+<span id="count-all" hidden></span>
+{# v6.2.25 (items c+d): "‹ Back to servers" (C -> B only, never
+   straight to A — the return-memory landing in app.js does the
+   work) beside "↻ Refresh" (same real re-fetch as triple-tap).
+   The top "‹ All servers" link above still goes to A, as before. #}
+<div class="back-refresh-row">
+  <a class="btn back-btn" href="/dashboard" onclick="return navTab(this, event)">‹ Back to servers</a>
+  <button type="button" class="btn ghost refresh-btn" id="refresh-keys-btn" onclick="refreshServerKeys(this)">↻ Refresh</button>
 </div>
 <div id="client-list"><div class="spin">Loading keys…</div></div>
 <div class="muted small" id="page-info" style="margin:6px 2px 10px"></div>
@@ -153,20 +171,12 @@ let ALL_CLIENTS = [];
 // Create modals offer the Outline/VLESS switch.
 let HAS_VLESS = false;
 loadServerPage();
-document.getElementById('client-filter').addEventListener('input', () => { clearHighlight(); SHOWN = PAGE_SIZE; renderClients(); });
+document.getElementById('client-filter').addEventListener('input', () => { onClientFilterInput(); });
 document.querySelectorAll('#sort-chips .chip-btn').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('#sort-chips .chip-btn').forEach(x => x.classList.remove('sel'));
   b.classList.add('sel');
   clearHighlight();
   SORT_BY = b.dataset.sort;
-  SHOWN = PAGE_SIZE;
-  renderClients();
-}));
-document.querySelectorAll('#filter-chips .chip-btn').forEach(b => b.addEventListener('click', () => {
-  document.querySelectorAll('#filter-chips .chip-btn').forEach(x => x.classList.remove('sel'));
-  b.classList.add('sel');
-  clearHighlight();
-  FILTER_BY = b.dataset.filter;
   SHOWN = PAGE_SIZE;
   renderClients();
 }));
