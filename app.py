@@ -30,7 +30,10 @@ import json
 import os
 import re
 import secrets
+import shlex
+import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -56,7 +59,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.24"
+APP_VERSION = "6.2.25"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -456,6 +459,112 @@ def _ensure_message_v6224(db):
                       message_id INTEGER NOT NULL,
                       username TEXT NOT NULL,
                       PRIMARY KEY (thread_key, message_id, username))""")
+    # v6.2.25 (item g): per-user thread pins + per-user thread
+    # hides (chat-list long-press). A thread pin is NOT the
+    # message pin above — it pins the whole CONVERSATION to the
+    # top of the caller's chat list. A hide is delete-for-me at
+    # thread level: the thread leaves the caller's list, the
+    # other side keeps it. Sending in the thread again clears
+    # the hide for both sides (see api_messages_send).
+    db.execute("""CREATE TABLE IF NOT EXISTS thread_pins (
+                      thread_key TEXT NOT NULL,
+                      username TEXT NOT NULL,
+                      pinned_at INTEGER NOT NULL,
+                      PRIMARY KEY (thread_key, username))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS thread_hidden (
+                      thread_key TEXT NOT NULL,
+                      username TEXT NOT NULL,
+                      PRIMARY KEY (thread_key, username))""")
+
+
+# v6.2.25 (W3, items t/v/aa): TFA + login history + sessions +
+# audit log. Same self-heal shape as _ensure_message_v6224 above:
+# CREATE TABLE IF NOT EXISTS, called from ensure_schema() and
+# init_db(). Audit + login history are kept forever (like
+# panel_moves) — the 2026-11-30 deleted-key question ("who did
+# it?") is exactly what the audit log answers.
+def _ensure_v6225_w3(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS user_tfa (
+                      username TEXT PRIMARY KEY,
+                      secret_enc TEXT NOT NULL,
+                      enabled INTEGER NOT NULL DEFAULT 0,
+                      last_counter INTEGER NOT NULL DEFAULT 0,
+                      created_at INTEGER NOT NULL,
+                      updated_at INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS tfa_recovery_codes (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      username TEXT NOT NULL,
+                      code_hash TEXT NOT NULL,
+                      used INTEGER NOT NULL DEFAULT 0,
+                      created_at INTEGER NOT NULL,
+                      used_at INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_tfa_codes_user "
+               "ON tfa_recovery_codes(username, used)")
+    db.execute("""CREATE TABLE IF NOT EXISTS login_history (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      username TEXT NOT NULL,
+                      created_at INTEGER NOT NULL,
+                      ip TEXT NOT NULL DEFAULT '',
+                      user_agent TEXT NOT NULL DEFAULT '',
+                      success INTEGER NOT NULL DEFAULT 0,
+                      method TEXT NOT NULL DEFAULT 'password',
+                      detail TEXT NOT NULL DEFAULT '')""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_login_hist_user "
+               "ON login_history(username, created_at)")
+    # Server-side session registry: the Flask cookie stays the auth
+    # token, but every login also registers a row here, so a session
+    # can be kicked (revoked) from the Sessions view. A revoked or
+    # unknown token is rejected in login_required.
+    db.execute("""CREATE TABLE IF NOT EXISTS panel_sessions (
+                      token TEXT PRIMARY KEY,
+                      username TEXT NOT NULL,
+                      created_at INTEGER NOT NULL,
+                      last_seen INTEGER NOT NULL,
+                      ip TEXT NOT NULL DEFAULT '',
+                      user_agent TEXT NOT NULL DEFAULT '',
+                      revoked INTEGER NOT NULL DEFAULT 0,
+                      revoked_at INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user "
+               "ON panel_sessions(username, last_seen)")
+    db.execute("""CREATE TABLE IF NOT EXISTS audit_log (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      username TEXT NOT NULL,
+                      action TEXT NOT NULL,
+                      detail TEXT NOT NULL DEFAULT '',
+                      target TEXT NOT NULL DEFAULT '',
+                      server_id INTEGER,
+                      created_at INTEGER NOT NULL,
+                      ip TEXT NOT NULL DEFAULT '')""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_audit_created "
+               "ON audit_log(created_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_audit_user "
+               "ON audit_log(username, created_at)")
+
+
+# v6.2.25 (W4): per-user labels (k) + per-user server notes (w).
+# Same self-heal shape as _ensure_message_v6224 above: CREATE TABLE
+# IF NOT EXISTS, called from ensure_schema() and init_db().
+# user_labels: ONE store for both per-user renames — kind 'channel'
+# (ref_id '' — the reseller's own channel name, visible to them
+# only) and kind 'server' (ref_id = str(server_id) — their own
+# server name, visible to them only). The canonical names in
+# users.display_name / servers.name are NEVER touched by these.
+# user_server_notes: (server_id, username) -> note, visible to that
+# user only. An empty label/note is stored as NO row (cleared).
+def _ensure_v6225_w4_tables(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS user_labels (
+                      username TEXT NOT NULL,
+                      kind TEXT NOT NULL,
+                      ref_id TEXT NOT NULL,
+                      label TEXT NOT NULL,
+                      updated_at INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (username, kind, ref_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS user_server_notes (
+                      server_id INTEGER NOT NULL,
+                      username TEXT NOT NULL,
+                      note TEXT NOT NULL,
+                      updated_at INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (server_id, username))""")
 
 
 def ensure_schema():
@@ -498,6 +607,8 @@ def ensure_schema():
                        "ON panel_messages(recipient, is_read)")
             _ensure_message_attach_cols(db)
             _ensure_message_v6224(db)
+            _ensure_v6225_w3(db)
+            _ensure_v6225_w4_tables(db)
             db.execute("""CREATE TABLE IF NOT EXISTS message_reads (
                               thread_key TEXT NOT NULL,
                               username TEXT NOT NULL,
@@ -862,6 +973,8 @@ def init_db():
                "ON panel_messages(recipient, is_read)")
     _ensure_message_attach_cols(db)
     _ensure_message_v6224(db)
+    _ensure_v6225_w3(db)
+    _ensure_v6225_w4_tables(db)
     db.execute("""CREATE TABLE IF NOT EXISTS message_reads (
                       thread_key TEXT NOT NULL,
                       username TEXT NOT NULL,
@@ -1699,6 +1812,306 @@ def delete_user(username):
     db = get_db()
     db.execute("DELETE FROM users WHERE username=?", (username,))
     db.execute("DELETE FROM user_presets WHERE username=?", (username,))
+    db.execute("DELETE FROM user_labels WHERE username=?", (username,))
+    db.execute("DELETE FROM user_server_notes WHERE username=?",
+               (username,))
+    db.commit()
+
+
+# ---------------------------------------------------------------- v6.2.25 (W4, k/w/x/r)
+# Per-user labels (k): {"channel": str|None, "servers": {id: label}}.
+# Per-user server notes (w): {server_id: note}. Both read/write
+# only the caller's own rows — callers validate visibility first.
+def get_user_labels(username):
+    _ensure_v6225_w4_tables(get_db())
+    rows = get_db().execute(
+        "SELECT kind, ref_id, label FROM user_labels WHERE username=?",
+        (username,)).fetchall()
+    out = {"channel": None, "servers": {}}
+    for r in rows:
+        if r["kind"] == "channel":
+            out["channel"] = r["label"]
+        elif r["kind"] == "server":
+            try:
+                out["servers"][int(r["ref_id"])] = r["label"]
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def set_user_labels(username, channel=None, servers=None):
+    """channel=None leaves it alone; channel='' clears it. servers is
+    {server_id: label} — a label of '' clears that server's label."""
+    db = get_db()
+    _ensure_v6225_w4_tables(db)
+    now = int(time.time())
+    if channel is not None:
+        if channel:
+            db.execute(
+                "INSERT INTO user_labels(username, kind, ref_id, label, "
+                "updated_at) VALUES(?, 'channel', '', ?, ?) "
+                "ON CONFLICT(username, kind, ref_id) DO UPDATE SET "
+                "label=excluded.label, updated_at=excluded.updated_at",
+                (username, channel, now))
+        else:
+            db.execute("DELETE FROM user_labels WHERE username=? "
+                       "AND kind='channel'", (username,))
+    if servers is not None:
+        for sid, label in servers.items():
+            try:
+                sid = int(sid)
+            except (TypeError, ValueError):
+                continue
+            if label:
+                db.execute(
+                    "INSERT INTO user_labels(username, kind, ref_id, "
+                    "label, updated_at) VALUES(?, 'server', ?, ?, ?) "
+                    "ON CONFLICT(username, kind, ref_id) DO UPDATE SET "
+                    "label=excluded.label, "
+                    "updated_at=excluded.updated_at",
+                    (username, str(sid), label, now))
+            else:
+                db.execute("DELETE FROM user_labels WHERE username=? "
+                           "AND kind='server' AND ref_id=?",
+                           (username, str(sid)))
+    db.commit()
+
+
+def get_user_notes(username):
+    _ensure_v6225_w4_tables(get_db())
+    rows = get_db().execute(
+        "SELECT server_id, note FROM user_server_notes "
+        "WHERE username=?", (username,)).fetchall()
+    return {r["server_id"]: r["note"] for r in rows}
+
+
+def set_user_note(username, server_id, note):
+    db = get_db()
+    _ensure_v6225_w4_tables(db)
+    if note:
+        db.execute(
+            "INSERT INTO user_server_notes(server_id, username, note, "
+            "updated_at) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(server_id, username) DO UPDATE SET "
+            "note=excluded.note, updated_at=excluded.updated_at",
+            (int(server_id), username, note, int(time.time())))
+    else:
+        db.execute("DELETE FROM user_server_notes WHERE server_id=? "
+                   "AND username=?", (int(server_id), username))
+    db.commit()
+
+
+# Auto-lock (x): per-user idle timeout, minutes. Stored in meta as
+# 'idle_timeout_<username>' — no new table, survives DB backups
+# like every other meta value. Default 30, choices 15 / 30 / 60.
+IDLE_TIMEOUT_CHOICES = (15, 30, 60)
+IDLE_TIMEOUT_DEFAULT = 30
+
+
+def get_idle_timeout_minutes(username):
+    try:
+        raw = meta_get("idle_timeout_%s" % username)
+        val = int(raw) if raw is not None else IDLE_TIMEOUT_DEFAULT
+    except (TypeError, ValueError):
+        val = IDLE_TIMEOUT_DEFAULT
+    return val if val in IDLE_TIMEOUT_CHOICES else IDLE_TIMEOUT_DEFAULT
+
+
+def set_idle_timeout_minutes(username, minutes):
+    meta_set("idle_timeout_%s" % username, str(int(minutes)))
+
+
+# KHP notice (r): ONE notice, stored in meta as JSON
+# {"text": str, "updated_at": epoch, "posted_by": username}.
+# Empty text = no notice. meta keeps it in the backed-up DB.
+def notice_get():
+    try:
+        raw = meta_get("khp_notice")
+        d = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        d = {}
+    text = (d.get("text") or "").strip()
+    if not text:
+        return {"text": "", "updated_at": 0, "posted_by": ""}
+    return {"text": text, "updated_at": d.get("updated_at") or 0,
+            "posted_by": d.get("posted_by") or ""}
+
+
+def notice_set(text, posted_by):
+    text = (text or "").strip()
+    if not text:
+        meta_set("khp_notice", json.dumps({"text": ""}))
+        return {"text": "", "updated_at": 0, "posted_by": ""}
+    d = {"text": text, "updated_at": int(time.time()),
+         "posted_by": posted_by}
+    meta_set("khp_notice", json.dumps(d))
+    return d
+
+
+# Today's-money price (m): the Outline preset price for a duration
+# in months. Outline tiers are unique per months for every user, so
+# months alone resolves the price; a VLESS tier with the same months
+# is the fallback (MK's three 1M VLESS tiers share months, so the
+# first — cheapest — is used only when no Outline tier matches).
+# Returns 0 when the user has no tier for those months.
+def _price_for_months(username, months):
+    presets = get_user_presets(username)
+    for t in presets.get("outline", []):
+        if t["months"] == months:
+            return t["price"]
+    for t in presets.get("vless", []):
+        if t["months"] == months:
+            return t["price"]
+    return 0
+
+
+# ---------------------------------------------------------------- v6.2.25 (W3): TOTP / audit / login history / sessions
+# TOTP is stdlib only (hmac/hashlib, RFC 6238) — requirements.txt has
+# no pyotp and no new dependency is added. The secret is encrypted
+# with the panel Fernet key at rest (same as panel passwords);
+# recovery codes are stored as sha256 hashes, single-use.
+_TOTP_STEP = 30
+_TOTP_WINDOW = 1  # accept the previous / current / next 30s step
+
+
+def _client_ip():
+    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return fwd or (request.remote_addr or "")
+
+
+def _audit(action, detail="", target="", server_id=None, username=None):
+    """Best-effort audit write — an audit failure must never break
+    the action it records (same philosophy as _touch_presence)."""
+    try:
+        db = get_db()
+        db.execute(
+            "INSERT INTO audit_log(username, action, detail, target, "
+            "server_id, created_at, ip) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (username or (current_user().get("username") or ""),
+             action, detail or "", target or "",
+             server_id, int(time.time()), _client_ip()))
+        db.commit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _record_login(username, success, method, detail=""):
+    try:
+        db = get_db()
+        db.execute(
+            "INSERT INTO login_history(username, created_at, ip, "
+            "user_agent, success, method, detail) VALUES(?, ?, ?, ?, "
+            "?, ?, ?)",
+            (username, int(time.time()), _client_ip(),
+             (request.headers.get("User-Agent") or "")[:300],
+             1 if success else 0, method, detail or ""))
+        db.commit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _totp_secret_new():
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+
+def _totp_code(secret_b32, when=None):
+    secret = base64.b32decode(secret_b32 + "=" * (-len(secret_b32) % 8))
+    counter = int((when if when is not None else time.time()) // _TOTP_STEP)
+    msg = counter.to_bytes(8, "big")
+    digest = hmac.new(secret, msg, hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    code = ((digest[off] & 0x7F) << 24 | (digest[off + 1] & 0xFF) << 16
+            | (digest[off + 2] & 0xFF) << 8 | (digest[off + 3] & 0xFF))
+    return "%06d" % (code % 1000000), counter
+
+
+def _totp_verify(secret_b32, code, last_counter):
+    """Verify a 6-digit code against steps -1..+1. Returns the
+    matching counter, or None (wrong code, or a replayed step)."""
+    code = (code or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        return None
+    now = int(time.time())
+    for delta in (-_TOTP_WINDOW, 0, _TOTP_WINDOW):
+        cand, counter = _totp_code(secret_b32, now + delta * _TOTP_STEP)
+        if secrets.compare_digest(cand, code) and counter > last_counter:
+            return counter
+    return None
+
+
+def _recovery_code_new():
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    raw = "".join(secrets.choice(alphabet) for _ in range(8))
+    return raw[:4] + "-" + raw[4:]
+
+
+def _recovery_hash(code):
+    norm = (code or "").replace("-", "").replace(" ", "").upper()
+    return hashlib.sha256(norm.encode()).hexdigest()
+
+
+def _new_recovery_codes(username):
+    """Replace all of a user's recovery codes; returns the 8 plain
+    codes — shown to the user ONCE, never stored in plain text."""
+    codes = [_recovery_code_new() for _ in range(8)]
+    db = get_db()
+    db.execute("DELETE FROM tfa_recovery_codes WHERE username=?",
+               (username,))
+    now = int(time.time())
+    for c in codes:
+        db.execute("INSERT INTO tfa_recovery_codes(username, code_hash, "
+                   "created_at) VALUES(?, ?, ?)",
+                   (username, _recovery_hash(c), now))
+    db.commit()
+    return codes
+
+
+def _verify_recovery_code(username, code):
+    h = _recovery_hash(code)
+    db = get_db()
+    row = db.execute(
+        "SELECT id FROM tfa_recovery_codes WHERE username=? "
+        "AND code_hash=? AND used=0", (username, h)).fetchone()
+    if not row:
+        return False
+    db.execute("UPDATE tfa_recovery_codes SET used=1, used_at=? "
+               "WHERE id=?", (int(time.time()), row["id"]))
+    db.commit()
+    return True
+
+
+def get_tfa(username):
+    row = get_db().execute(
+        "SELECT username, secret_enc, enabled, last_counter, "
+        "created_at, updated_at FROM user_tfa WHERE username=?",
+        (username,)).fetchone()
+    return dict(row) if row else None
+
+
+def _tfa_enabled(username):
+    t = get_tfa(username)
+    return bool(t and t["enabled"])
+
+
+def _register_panel_session(user):
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    db = get_db()
+    db.execute(
+        "INSERT INTO panel_sessions(token, username, created_at, "
+        "last_seen, ip, user_agent) VALUES(?, ?, ?, ?, ?, ?)",
+        (token, user["username"], now, now, _client_ip(),
+         (request.headers.get("User-Agent") or "")[:300]))
+    db.commit()
+    session["session_token"] = token
+    session["session_last_seen"] = now
+    return token
+
+
+def _revoke_panel_session(token):
+    db = get_db()
+    db.execute("UPDATE panel_sessions SET revoked=1, revoked_at=? "
+               "WHERE token=?", (int(time.time()), token))
     db.commit()
 
 
@@ -1910,6 +2323,62 @@ def login_required(fn):
             if request.path.startswith("/api/"):
                 return jsonify({"ok": False, "error": "login required"}), 401
             return redirect(url_for("login"))
+        # v6.2.25 (W3): a login registers a panel_sessions row; a
+        # revoked (kicked) or unknown token ends the session here.
+        # Sessions created before 6.2.25 have no token — register
+        # one now so they can be kicked too.
+        try:
+            tok = session.get("session_token")
+            if not tok:
+                _register_panel_session(current_user())
+            else:
+                row = get_db().execute(
+                    "SELECT revoked FROM panel_sessions WHERE token=?",
+                    (tok,)).fetchone()
+                if not row or row["revoked"]:
+                    session.clear()
+                    if request.path.startswith("/api/"):
+                        return jsonify({"ok": False,
+                                        "error": "session revoked"}), 401
+                    return redirect(url_for("login"))
+                now = int(time.time())
+                if now - int(session.get("session_last_seen") or 0) >= 60:
+                    get_db().execute(
+                        "UPDATE panel_sessions SET last_seen=? "
+                        "WHERE token=?", (now, tok))
+                    get_db().commit()
+                    session["session_last_seen"] = now
+        except Exception:  # noqa: BLE001 — a session-store failure
+            pass           # must never lock a logged-in user out
+        # v6.2.25 (W4, x): AUTO-LOCK — server-side enforcement on
+        # every request, so the client idle timer is never the only
+        # guard. last_activity is stamped only on page loads and
+        # non-GET API calls (real user actions): the 60s dashboard
+        # refresh and the 3s message poll are GETs and must NOT keep
+        # an idle session alive forever. An expired session is
+        # cleared at once — 401 for APIs, login page for pages.
+        try:
+            _timeout = get_idle_timeout_minutes(
+                session.get("username") or "admin")
+        except Exception:  # noqa: BLE001 — a DB hiccup must never
+            _timeout = IDLE_TIMEOUT_DEFAULT  # lock a live session out
+        _now = int(time.time())
+        _last = session.get("last_activity")
+        if _last:
+            try:
+                _idle = _now - int(_last)
+            except (TypeError, ValueError):
+                _idle = 0
+            if _idle > _timeout * 60:
+                session.clear()
+                if request.path.startswith("/api/"):
+                    return jsonify({"ok": False,
+                                    "error": "session expired — "
+                                             "logged out for inactivity"}), 401
+                return redirect(url_for("login"))
+        if not (request.path.startswith("/api/") and
+                request.method == "GET"):
+            session["last_activity"] = _now
         # v6.2.17 (item 3): authenticated API activity stamps the
         # caller's last_seen (throttled to ~1 write/min per user
         # inside _touch_presence). Pages are excluded — only API
@@ -1944,6 +2413,7 @@ def _set_session(user):
     session["username"] = user["username"]
     session["role"] = user["role"]
     session["display_name"] = user["display_name"] or user["username"]
+    session["last_activity"] = int(time.time())
 
 
 @app.before_request
@@ -2000,8 +2470,21 @@ def setup():
             # v6: first run creates the Super Admin user (username admin).
             create_user("admin", pw, "admin", "KHP PANEL")
             _set_session(get_user("admin"))
+            try:
+                _register_panel_session(get_user("admin"))
+                _record_login("admin", True, "setup")
+            except Exception:  # noqa: BLE001
+                pass
             return redirect(url_for("dashboard"))
     return render_template("setup.html", error=error)
+
+
+def _login_wants_json():
+    # The login page's fetch (submitLogin) sends Accept:
+    # application/json; a plain form POST does not. JSON replies
+    # carry tfa_required so the page can reveal the Step 2 field
+    # without a reload; plain POSTs re-render the template.
+    return "application/json" in request.headers.get("Accept", "")
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -2015,20 +2498,89 @@ def login():
     if request.method == "GET" and session.get("logged_in"):
         return redirect(url_for("dashboard"))
     error = None
+    tfa_required = False
+    username = ""
     if request.method == "POST":
         # v6: username + password; one generic message for both an
         # unknown user and a wrong password (never say which).
-        user = user_check(request.form.get("username", "").strip(),
-                          request.form.get("password", ""))
-        if user:
-            _set_session(user)
-            return redirect(url_for("dashboard"))
-        error = "Wrong username or password."
-    return render_template("login.html", error=error)
+        username = request.form.get("username", "").strip()
+        user = user_check(username, request.form.get("password", ""))
+        if not user:
+            _record_login(username, False, "password", "wrong password")
+            _audit("login_failed", "wrong username or password",
+                   target=username, username=username)
+            error = "Wrong username or password."
+        else:
+            # v6.2.25 (W3, item t): per-account opt-in TFA. Password
+            # first; only when it is right AND TFA is enabled for
+            # this account is a code asked for. Password-only
+            # accounts log in exactly as before.
+            tfa = get_tfa(user["username"])
+            if tfa and tfa["enabled"]:
+                code = (request.form.get("totp_code") or "").strip()
+                if not code:
+                    tfa_required = True
+                    error = "Enter the code from your app."
+                else:
+                    method = None
+                    secret = FERNET.decrypt(
+                        tfa["secret_enc"].encode()).decode()
+                    counter = _totp_verify(secret, code,
+                                           tfa["last_counter"])
+                    if counter is not None:
+                        db = get_db()
+                        db.execute("UPDATE user_tfa SET last_counter=?, "
+                                   "updated_at=? WHERE username=?",
+                                   (counter, int(time.time()),
+                                    user["username"]))
+                        db.commit()
+                        method = "totp"
+                    elif _verify_recovery_code(user["username"], code):
+                        method = "recovery"
+                    if method is None:
+                        tfa_required = True
+                        _record_login(user["username"], False, "totp",
+                                      "wrong authenticator code")
+                        _audit("login_failed",
+                               "wrong authenticator code",
+                               target=user["username"],
+                               username=user["username"])
+                        error = ("Wrong authenticator code. Try again "
+                                 "or use a recovery code.")
+                    else:
+                        _set_session(user)
+                        _register_panel_session(user)
+                        _record_login(user["username"], True, method)
+                        _audit("login", "logged in (%s)" % method,
+                               target=user["username"],
+                               username=user["username"])
+                        return redirect(url_for("dashboard"))
+            else:
+                _set_session(user)
+                _register_panel_session(user)
+                _record_login(user["username"], True, "password")
+                _audit("login", "logged in (password only)",
+                       target=user["username"],
+                       username=user["username"])
+                return redirect(url_for("dashboard"))
+        if error and _login_wants_json():
+            return jsonify({"ok": False, "error": error,
+                            "tfa_required": tfa_required})
+    return render_template("login.html", error=error,
+                           tfa_required=tfa_required, username=username)
 
 
 @app.route("/logout")
 def logout():
+    # v6.2.25 (W3): revoke this session's registry row so a copied
+    # cookie cannot keep working after logout.
+    try:
+        _audit("logout", "logged out")
+        tok = session.get("session_token")
+        if tok:
+            _revoke_panel_session(tok)
+    except Exception:  # noqa: BLE001
+        pass
     session.clear()
     return redirect(url_for("login"))
 
@@ -2708,6 +3260,7 @@ def api_add_key(server_id):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     note_key_created(server_id, name)
+    _audit("key_created", "Outline key %s created (%dM)" % (name, months), target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     gb_disp = str(int(gb)) if float(gb).is_integer() else str(gb)
     if is_preset and custom_date is None:
@@ -2745,6 +3298,7 @@ def api_delete_key(server_id):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     note_key_deleted(server_id, name)
+    _audit("key_deleted", "Outline key %s deleted from %s" % (name, server["name"]), target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.1.2: keep dashboard sections from resurrecting this row
     return jsonify({"ok": True, "name": name, "gone": True})
@@ -2810,6 +3364,7 @@ def api_renew_key(server_id, name):
     # v6.2.18 (item 1): a renewal is a fresh issue for 24h — stamp
     # renewed_at on the (new) name so the green New badge lights.
     note_key_renewed(server_id, new_name)
+    _audit("key_renewed", "Key %s renewed +%dM -> %s" % (name, months, new_name), target=new_name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     resp = {"ok": True, "old_name": name, "name": new_name,
             "link": link,
@@ -2853,6 +3408,7 @@ def api_swap_key(server_id, name):
     # v6.2.9: source='swap' — a swap is a replacement, not a sale, so
     # the sold-key box ignores it.
     note_key_created(server_id, name, source="swap")
+    _audit("key_swapped", "Key %s swapped (new password/UUID)" % name, target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.2.9: a swap changes the sold-key box
     # (the swapped key leaves today's list) — without this the next
@@ -3039,6 +3595,7 @@ def api_move_key(server_id, name):
     # badge, but source='move' — never a sale, on either server.
     note_key_created(target_id, name, source="move")
     note_move(name, source, target, me, orig_created, orig_months)
+    _audit("key_moved", "Key %s moved %s -> %s" % (name, source["name"], target["name"]), target=name, server_id=target_id)
     HEALTH_CACHE.pop(server_id, None)
     HEALTH_CACHE.pop(target_id, None)
     invalidate_overview()  # a move changes the sold-key box (the
@@ -3160,6 +3717,7 @@ def api_toggle_key(server_id, name):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     HEALTH_CACHE.pop(server_id, None)
+    _audit("key_toggled", "Key %s %s" % (name, "enabled" if enable else "disabled"), target=name, server_id=server_id)
     return jsonify({"ok": True, "name": name, "enable": rec.get("enable"),
                     "status": rec.get("status")})
 
@@ -3190,6 +3748,7 @@ def api_gb_key(server_id, name):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     HEALTH_CACHE.pop(server_id, None)
+    _audit("key_gb_changed", "Key %s GB limit set to %d GB" % (name, gb), target=name, server_id=server_id)
     return jsonify({"ok": True, "name": name, "gb": gb,
                     "limit": rec.get("limit")})
 
@@ -3293,6 +3852,7 @@ def api_edit_key(server_id, name):
             and new_date > _old_date:
         note_key_renewed(server_id, new_name)
     HEALTH_CACHE.pop(server_id, None)
+    _audit("key_edited", "Key %s edited -> %s" % (name, new_name), target=new_name, server_id=server_id)
     resp = {"ok": True, "old_name": name, "name": new_name,
             "link": link,
             "expiry": rec.get("expiry") or 0,
@@ -3449,6 +4009,43 @@ def api_search():
         results.extend(scan(full))
     results.sort(key=lambda r: r["name"].lower())
     return jsonify({"ok": True, "results": results[:100]})
+
+
+@app.route("/api/server/<int:server_id>/match-link", methods=["POST"])
+@login_required
+def api_match_link(server_id):
+    # v6.2.25 (item i): the server page's pasted-WHOLE-link search.
+    # The browser payload (public_client) deliberately omits
+    # passwords, so the match must happen HERE, by name OR
+    # password/UUID — exactly like /api/search, but for ONE server
+    # (no all-server scan). Returns the matched client name, or
+    # null when the link matches nothing on this server. The
+    # password/UUID itself never leaves the server.
+    server, err = _owned_server(server_id)
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    link = (data.get("link") or "").strip()
+    link_name, link_pw = _parse_ss_link(link)
+    vless_name, vless_uuid = _parse_vless_link(link)
+    if (link_name is None and link_pw is None
+            and vless_name is None and vless_uuid is None):
+        return jsonify({"ok": True, "name": None})
+    try:
+        clients = server_all_clients(server)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    for c in clients:
+        hit = ((link_name and c["name"].lower() == link_name.lower())
+               or (link_pw and c.get("password")
+                   and c["password"] == link_pw)
+               or (vless_uuid and c.get("uuid")
+                   and c["uuid"] == vless_uuid)
+               or (vless_name and c["name"].lower()
+                   == vless_name.lower()))
+        if hit:
+            return jsonify({"ok": True, "name": c["name"]})
+    return jsonify({"ok": True, "name": None})
 
 
 @app.route("/api/expiring")
@@ -3613,6 +4210,14 @@ def api_key_overview():
     total = 0
     n_online = 0
     n_expiring = n_low = n_expired = 0
+    # v6.2.25 (W4, q): keys over 90% GB used (admin only) — counted
+    # in this same scan, never a second pass. A key counts once per
+    # BACKEND (shared-backend entries share one client list, so the
+    # (backend, name) key dedupes the 4 TH entries); expired keys
+    # (used >= limit) are already out by the is_expired branch.
+    over90_keys = []
+    over90_seen = set()
+    over90_count = 0
     per_server_online = {}
     buckets = {}
     # v6.2.12: fetch each backend ONCE and share the client list
@@ -3666,6 +4271,20 @@ def api_key_overview():
             if enable and (not exp or exp > now) and \
                     (not limit or used < limit):
                 active += 1
+            # v6.2.25 (W4, q): 90%+ GB used, not expired — the amber
+            # warning strip on the admin dashboard. pct comes from
+            # public_client, so the strip and the list agree exactly.
+            if limit and used * 100 >= 90 * limit:
+                _dk = (backend_key(full), c.get("name"))
+                if _dk not in over90_seen:
+                    over90_seen.add(_dk)
+                    over90_count += 1
+                    if len(over90_keys) < OVERVIEW_LIST_CAP:
+                        _pc = public_client(
+                            full["id"], c, created.get(c["name"]),
+                            _is_new_for(meta, c, now))
+                        _pc["server_name"] = full["name"]
+                        over90_keys.append(_pc)
             if exp and now < exp <= now + 3 * 86400:
                 n_expiring += 1
                 b["n_expiring"] += 1
@@ -3913,6 +4532,88 @@ def api_key_overview():
             d["history"] = {"days": owner_days,
                             "total30": owner_total30}
             sold_by_owner[owner] = d
+    # v6.2.25 (W4, q/m): dashboard additions from the same sold rows
+    # (no new scan, no sold-logic change — sold_by_owner_rows is the
+    # already-attributed set: swaps / test keys / <15-day excluded).
+    # today_vs_yesterday: today vs yesterday key counts by Yangon
+    # date. Admin sees the GRAND total across all owners; a reseller
+    # sees only their own servers (their sold rows are already
+    # scoped that way by the scan).
+    _yesterday = today - timedelta(days=1)
+
+    def _count_on(rows, day):
+        return sum(1 for b in rows
+                   if datetime.fromtimestamp(
+                       b["created_at"], MM).date() == day)
+
+    if current_user()["role"] == "admin":
+        _all_sold_rows = [b for _rows in sold_by_owner_rows.values()
+                          for b in _rows]
+    else:
+        _all_sold_rows = sold_by_owner_rows.get(me, [])
+    today_vs_yesterday = {
+        "today": _count_on(_all_sold_rows, today),
+        "yesterday": _count_on(_all_sold_rows, _yesterday)}
+    # Resellers online (q, admin only): presence clock, same 5-min
+    # window as the thread Online pill (PRESENCE_ONLINE_SECS).
+    resellers_online = None
+    if current_user()["role"] == "admin":
+        _presence = {r["username"]: r["last_seen"] for r in
+                     get_db().execute(
+                         "SELECT username, last_seen FROM user_presence"
+                         ).fetchall()}
+        _online_names = []
+        _total_resellers = 0
+        for _u in list_users():
+            if _u["role"] != "reseller":
+                continue
+            _total_resellers += 1
+            _last_seen = _presence.get(_u["username"]) or 0
+            if _last_seen and now - _last_seen <= PRESENCE_ONLINE_SECS:
+                _online_names.append(_u["display_name"] or _u["username"])
+        resellers_online = {"online": _online_names,
+                            "online_count": len(_online_names),
+                            "total": _total_resellers}
+    # TODAY'S MONEY (m, admin only): per reseller, keys + total
+    # months + total money (Ks) from THEIR preset prices x keys
+    # created today. CAVEAT — this is preset price x created, NOT
+    # cash received: a credit key still counts at its preset price.
+    # Order: KHP first, then the resellers in the dashboard's order;
+    # any owner outside that order is appended by display name.
+    today_money = None
+    if current_user()["role"] == "admin":
+        _money_order = ["admin", "sth28", "sbh04", "www93", "mk10",
+                        "xxx09", "mt95"]
+        _money_short = {"admin": "KHP", "sth28": "STH", "sbh04": "SBH",
+                        "www93": "WWW", "mk10": "MK", "xxx09": "X",
+                        "mt95": "MT"}
+        _money_owners = list(_money_order)
+        for _o in sorted(sold_by_owner_rows):
+            if _o not in _money_owners:
+                _money_owners.append(_o)
+        _money_rows = []
+        _gm_keys = _gm_months = _gm_money = 0
+        for _owner in _money_owners:
+            _trows = [b for b in sold_by_owner_rows.get(_owner, [])
+                      if datetime.fromtimestamp(
+                          b["created_at"], MM).date() == today]
+            _keys = len(_trows)
+            _months = sum(b["months"] for b in _trows)
+            _money = sum(_price_for_months(_owner, b["months"])
+                         for b in _trows)
+            _gm_keys += _keys
+            _gm_months += _months
+            _gm_money += _money
+            _money_rows.append({
+                "owner": _owner,
+                "short": _money_short.get(
+                    _owner, owner_display.get(_owner, _owner)),
+                "display": owner_display.get(_owner, _owner),
+                "keys": _keys, "months": _months, "money": _money})
+        today_money = {"date": today.isoformat(), "rows": _money_rows,
+                       "total_keys": _gm_keys,
+                       "total_months": _gm_months,
+                       "total_money": _gm_money}
     payload = {"ok": True,
                "stats": {"total": total, "active": active,
                          "expiring_3d": n_expiring, "low_gb": n_low,
@@ -3929,7 +4630,14 @@ def api_key_overview():
                # v6.2.10 (item 2): SOLD KEYS history — last 30 days.
                "sold_history": {"days": history_days,
                                 "total30": total30},
-               "sold_by_owner": sold_by_owner}
+               "sold_by_owner": sold_by_owner,
+               # v6.2.25 (W4, q/m): admin-only fields are None for a
+               # reseller — their numbers never leave the server.
+               "over90": ({"count": over90_count, "keys": over90_keys}
+                          if current_user()["role"] == "admin" else None),
+               "resellers_online": resellers_online,
+               "today_vs_yesterday": today_vs_yesterday,
+               "today_money": today_money}
     # v6.2.12: stale-on-failure (see STALE_MAX_OVERVIEW above). A
     # partial scan must never overwrite the last good numbers: one
     # slow backend used to swing Active Keys 5,017 -> 4,409 and back
@@ -3958,6 +4666,159 @@ def api_test(server_id):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "online": False,
                         "error": str(exc)[:300]}), 502
+
+
+@app.route("/api/server/<int:server_id>/clients/<path:name>/diagnose",
+           methods=["POST"])
+@login_required
+def api_diagnose_key(server_id, name):
+    """v6.2.25 (item bb1) Key Doctor: one tap diagnoses a key, in
+    order — (1) panel reachability for this server, (2) the client
+    record (enabled, GB left, expiry), (3) test connection. There
+    is NO server-side test-connect mechanism in this codebase
+    (verified: no Shadowsocks/VLESS probe anywhere in app.py or
+    panels.py — the panel only logs into the 3X-UI/Marzban panel
+    API), so step 3 is NOT performed and the verdict says so
+    plainly: the last check has to happen on the customer's phone.
+    A plain TCP connect to the share host:port is included as an
+    extra, clearly labelled server-side check — it proves the VPN
+    port answers from the panel, never that the key itself works.
+    Read-only: nothing is created, changed or deleted."""
+    server, err = _owned_server(server_id)
+    if err:
+        return err
+    now = time.time()
+    checks = []
+    verdict = ""
+    action = ""
+    # (1) panel reachability — a live check, not the 60s cache.
+    server_up = False
+    server_err = ""
+    try:
+        h = server_health(server, force=True)
+        server_up = bool(h.get("online"))
+        server_err = h.get("error") or ""
+    except Exception as exc:  # noqa: BLE001
+        server_err = str(exc)[:200]
+    if server_up:
+        checks.append({"key": "server", "label": "Server reachable",
+                       "ok": True,
+                       "detail": "%s panel answered" % server["name"]})
+    else:
+        checks.append({"key": "server", "label": "Server reachable",
+                       "ok": False,
+                       "detail": server_err or
+                       "panel did not answer"})
+    if not server_up:
+        verdict = ("Server is down — this key cannot work until "
+                   "the server is back.")
+        action = ("Retry the server from the dashboard, then "
+                  "diagnose again.")
+    else:
+        # Extra server-side check: the VPN port itself answers a
+        # TCP connect from the panel. Inconclusive on failure (the
+        # panel's network is not the customer's) — never a verdict.
+        host = server.get("share_host") or ""
+        port = int(server.get("share_port") or 1080)
+        try:
+            sock = socket.create_connection((host, port), timeout=3)
+            sock.close()
+            checks.append({"key": "port", "label": "VPN port open",
+                           "ok": True,
+                           "detail": "%s:%d answered" % (host, port)})
+        except Exception:  # noqa: BLE001 - inconclusive, not fatal
+            checks.append({"key": "port", "label": "VPN port open",
+                           "ok": None,
+                           "detail": "%s:%d not reachable from the "
+                           "panel — inconclusive, try from the "
+                           "customer's phone" % (host, port)})
+        # (2) the client record.
+        rec = None
+        rec_err = ""
+        try:
+            client = make_client(server)
+            if server["type"] == "xui":
+                rec = client.get_merged_client(name)
+            else:
+                rec = client.get_user(name)
+        except Exception as exc:  # noqa: BLE001
+            rec_err = str(exc)[:200]
+        if rec is None:
+            checks.append({"key": "found", "label": "Key on server",
+                           "ok": False,
+                           "detail": rec_err or
+                           "no key with this name on %s"
+                           % server["name"]})
+            verdict = ("Key not found on this server — it may have "
+                       "been deleted or moved.")
+            action = ("Check the other servers, or create a fresh "
+                      "key.")
+        else:
+            checks.append({"key": "found", "label": "Key on server",
+                           "ok": True,
+                           "detail": "%s on %s"
+                           % (rec.get("protocol", "outline")
+                              if server["type"] == "xui" else "marzban",
+                              server["name"])})
+            enabled = bool(rec.get("enable", True))
+            checks.append({"key": "enabled", "label": "Key enabled",
+                           "ok": enabled,
+                           "detail": "" if enabled else
+                           "the key is disabled on the server"})
+            used = rec.get("used") or 0
+            limit = rec.get("limit") or 0
+            if limit:
+                left = limit - used
+                gb_ok = left > 0
+                checks.append({"key": "gb", "label": "GB left",
+                               "ok": gb_ok,
+                               "detail": "%s left of %s"
+                               % (fmt_gb(max(left, 0)), fmt_gb(limit))})
+            else:
+                gb_ok = True
+                checks.append({"key": "gb", "label": "GB left",
+                               "ok": True, "detail": "no GB limit"})
+            expiry = rec.get("expiry") or 0
+            if expiry:
+                exp_ok = expiry > now
+                checks.append({"key": "expiry", "label": "Not expired",
+                               "ok": exp_ok,
+                               "detail": "expires %s"
+                               % datetime.fromtimestamp(
+                                   expiry, MM).strftime("%d %b %Y")})
+            else:
+                exp_ok = True
+                checks.append({"key": "expiry", "label": "Not expired",
+                               "ok": True, "detail": "no expiry date"})
+            if not enabled:
+                verdict = "Key is disabled — enable it or swap it."
+                action = ("Tap Enable on the key card, or Swap it "
+                          "for a fresh link.")
+            elif not exp_ok:
+                verdict = ("Key expired on %s — renew it."
+                           % datetime.fromtimestamp(
+                               expiry, MM).strftime("%d %b %Y"))
+                action = "Tap Renew on the key card."
+            elif not gb_ok:
+                verdict = ("Key used up all its GB — top it up or "
+                           "swap it.")
+                action = ("Tap Edit to raise the GB, or Swap it for "
+                          "a fresh key.")
+            else:
+                verdict = ("Key is fine — customer's network problem.")
+                action = ("Ask the customer to reconnect in Outline, "
+                          "try mobile data or another Wi-Fi, and load "
+                          "a page.")
+    # (3) test connection — NOT performed server-side (see docstring).
+    checks.append({"key": "test_connect",
+                   "label": "Test connection", "ok": None,
+                   "detail": "Not tested from the panel — the panel "
+                   "cannot test-connect a key itself. Open the key "
+                   "in Outline on the customer's phone and load a "
+                   "page."})
+    return jsonify({"ok": True, "name": name,
+                    "server": server["name"], "checks": checks,
+                    "verdict": verdict, "action": action})
 
 
 @app.route("/api/servers", methods=["POST"])
@@ -4008,6 +4869,7 @@ def api_add_server():
         db.commit()
     except Exception:  # noqa: BLE001
         pass
+    _audit("server_added", "Server %s added (%s)" % (data.get("name"), data.get("base_url")), target=data.get("name") or "")
     return jsonify({"ok": True, "id": new_id})
 
 
@@ -4041,6 +4903,7 @@ def api_edit_server(server_id):
     db.execute("UPDATE servers SET %s WHERE id=?" % ", ".join(fields), values)
     db.commit()
     HEALTH_CACHE.pop(server_id, None)
+    _audit("server_edited", "Server %s edited" % server["name"], target=server["name"], server_id=server_id)
     return jsonify({"ok": True})
 
 
@@ -4059,6 +4922,7 @@ def api_delete_server(server_id):
     db.execute("DELETE FROM servers WHERE id=?", (server_id,))
     db.commit()
     HEALTH_CACHE.pop(server_id, None)
+    _audit("server_deleted", "Server %s deleted" % server["name"], target=server["name"], server_id=server_id)
     return jsonify({"ok": True})
 
 
@@ -4222,6 +5086,7 @@ def api_add_vless_key(server_id):
     else:
         summary = "VLESS • %s GB • exp %s" % (gb_disp,
                                               exp_date.isoformat())
+    _audit("key_created", "VLESS key %s created (%dM)" % (name, months), target=name, server_id=server_id)
     return jsonify({"ok": True, "name": name, "links": links,
                     "link": links["primary"],
                     "expiry": exp_date.isoformat(), "expiry_ts": exp_ts,
@@ -4342,6 +5207,7 @@ def api_bulk_add_key(server_id):
         created_keys.append({"name": name, "link": link,
                              "protocol": protocol})
     HEALTH_CACHE.pop(server_id, None)
+    _audit("key_created", "Bulk create: %d keys on %s" % (len(created_keys), server["name"]), server_id=server_id)
     return jsonify({"ok": True, "created": created_keys,
                     "created_count": len(created_keys),
                     "expiry": exp_date.isoformat(),
@@ -4396,6 +5262,7 @@ def api_bulk_delete_key(server_id):
             failed.append({"name": name, "error": str(exc)[:120]})
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.1.2: keep dashboard sections from resurrecting deleted rows
+    _audit("key_deleted", "Bulk delete on %s: %d deleted, %d failed" % (server["name"], len(deleted), len(failed)), server_id=server_id)
     return jsonify({"ok": True, "deleted": deleted, "failed": failed})
 
 
@@ -4465,6 +5332,7 @@ def api_bulk_renew_key(server_id):
             failed.append({"name": name, "error": str(exc)[:120]})
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # renewed keys leave the expiring lists
+    _audit("key_renewed", "Bulk renew on %s: %d renewed, %d failed" % (server["name"], len(renewed), len(failed)), server_id=server_id)
     return jsonify({"ok": True, "renewed": renewed, "failed": failed})
 
 
@@ -4543,6 +5411,7 @@ def api_delete_vless_key(server_id):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     note_key_deleted(server_id, name)
+    _audit("key_deleted", "VLESS key %s deleted from %s" % (name, server["name"]), target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.1.2: keep dashboard sections from resurrecting this row
     return jsonify({"ok": True, "name": name, "gone": True})
@@ -4587,6 +5456,7 @@ def api_renew_vless_key(server_id, name):
     resp = _vless_action_response(new_name, rec, links)
     resp["old_name"] = name
     resp["months"] = months
+    _audit("key_renewed", "VLESS key %s renewed +%dM -> %s" % (name, months, new_name), target=new_name, server_id=server_id)
     return jsonify(resp)
 
 
@@ -4605,6 +5475,7 @@ def api_swap_vless_key(server_id, name):
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     # v6.2.9: source='swap' — a swap is a replacement, not a sale.
     note_key_created(server_id, name, source="swap")
+    _audit("key_swapped", "VLESS key %s swapped (new UUID)" % name, target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.2.9: see api_swap_key — a swap changes
     # the sold-key box, so the cached overview must drop at once.
@@ -4629,6 +5500,7 @@ def api_toggle_vless_key(server_id, name):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     HEALTH_CACHE.pop(server_id, None)
+    _audit("key_toggled", "VLESS key %s %s" % (name, "enabled" if enable else "disabled"), target=name, server_id=server_id)
     return jsonify(_vless_action_response(name, rec, links))
 
 
@@ -4656,6 +5528,7 @@ def api_gb_vless_key(server_id, name):
     HEALTH_CACHE.pop(server_id, None)
     resp = _vless_action_response(name, rec, links)
     resp["gb"] = gb
+    _audit("key_gb_changed", "VLESS key %s GB limit set to %d GB" % (name, gb), target=name, server_id=server_id)
     return jsonify(resp)
 
 
@@ -4732,6 +5605,7 @@ def api_edit_vless_key(server_id, name):
     HEALTH_CACHE.pop(server_id, None)
     resp = _vless_action_response(new_name, rec, links)
     resp["old_name"] = name
+    _audit("key_edited", "VLESS key %s edited -> %s" % (name, new_name), target=new_name, server_id=server_id)
     return jsonify(resp)
 
 
@@ -4786,6 +5660,7 @@ def api_set_user_presets(username):
                          body.get("vless"))
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    _audit("presets_changed", "Presets changed for %s" % username, target=username)
     return jsonify({"ok": True, "username": username,
                     "presets": get_user_presets(username)})
 
@@ -4812,6 +5687,7 @@ def api_add_user():
                         "error": "username already exists"}), 400
     # Role is ALWAYS reseller here — only the setup flow creates an admin.
     create_user(username, password, "reseller", display)
+    _audit("user_added", "Reseller %s added (%s)" % (username, display))
     return jsonify({"ok": True, "username": username})
 
 
@@ -4834,6 +5710,7 @@ def api_edit_user(username):
         changed = True
     if not changed:
         return jsonify({"ok": False, "error": "nothing to change"}), 400
+    _audit("user_edited", "User %s edited (password/display name)" % username, target=username)
     return jsonify({"ok": True})
 
 
@@ -4848,7 +5725,296 @@ def api_delete_user(username):
     if not get_user(username):
         return jsonify({"ok": False, "error": "user not found"}), 404
     delete_user(username)
+    _audit("user_deleted", "User %s deleted" % username, target=username)
     return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------- v6.2.25 (W3): TFA / sessions / login history / audit log / My password
+# All endpoints below are NEW in 6.2.25. TFA is per-account opt-in:
+# without it, password-only login works exactly as before.
+# --- W3-SECURITY-START ---
+
+
+def _tfa_status_payload(username):
+    t = get_tfa(username)
+    db = get_db()
+    left = 0
+    if t and t["enabled"]:
+        left = db.execute(
+            "SELECT COUNT(*) FROM tfa_recovery_codes WHERE username=? "
+            "AND used=0", (username,)).fetchone()[0]
+    return {"ok": True, "username": username,
+            "enabled": bool(t and t["enabled"]),
+            "setup_started": bool(t and not t["enabled"]),
+            "recovery_codes_left": left}
+
+
+@app.route("/api/me/tfa/status")
+@login_required
+def api_my_tfa_status():
+    return jsonify(_tfa_status_payload(current_user()["username"]))
+
+
+@app.route("/api/me/tfa/setup", methods=["POST"])
+@login_required
+def api_my_tfa_setup():
+    """Step 1 of enrolment: generate a fresh secret (replaces any
+    unfinished setup) and return it + the otpauth:// URL for manual
+    entry in an Authenticator app. Nothing is enabled yet — the
+    secret only takes effect after /enable verifies a code from it.
+    No QR image is generated (no qrcode dependency); the app accepts
+    the secret typed by hand, or the otpauth URL pasted."""
+    me = current_user()["username"]
+    secret = _totp_secret_new()
+    now = int(time.time())
+    db = get_db()
+    db.execute(
+        "INSERT INTO user_tfa(username, secret_enc, enabled, "
+        "last_counter, created_at, updated_at) VALUES(?, ?, 0, 0, ?, ?)"
+        " ON CONFLICT(username) DO UPDATE SET secret_enc=excluded."
+        "secret_enc, enabled=0, last_counter=0, updated_at=excluded."
+        "updated_at",
+        (me, FERNET.encrypt(secret.encode()).decode(), now, now))
+    db.execute("DELETE FROM tfa_recovery_codes WHERE username=?", (me,))
+    db.commit()
+    issuer = "KHP Panel"
+    url = ("otpauth://totp/%s:%s?secret=%s&issuer=%s&period=30&digits=6"
+           % (urllib.parse.quote(issuer), urllib.parse.quote(me),
+              secret, urllib.parse.quote(issuer)))
+    return jsonify({"ok": True, "secret": secret, "otpauth_url": url})
+
+
+@app.route("/api/me/tfa/enable", methods=["POST"])
+@login_required
+def api_my_tfa_enable():
+    """Step 2: verify a code from the pending secret, then enable
+    TFA and issue 8 single-use recovery codes (shown ONCE)."""
+    me = current_user()["username"]
+    data = request.get_json(force=True, silent=True) or {}
+    t = get_tfa(me)
+    if not t:
+        return jsonify({"ok": False,
+                        "error": "set up two-factor first"}), 400
+    if t["enabled"]:
+        return jsonify({"ok": False,
+                        "error": "two-factor is already on"}), 400
+    secret = FERNET.decrypt(t["secret_enc"].encode()).decode()
+    counter = _totp_verify(secret, data.get("code"), t["last_counter"])
+    if counter is None:
+        return jsonify({"ok": False,
+                        "error": "wrong code — check the app and "
+                                 "try again"}), 400
+    db = get_db()
+    db.execute("UPDATE user_tfa SET enabled=1, last_counter=?, "
+               "updated_at=? WHERE username=?",
+               (counter, int(time.time()), me))
+    db.commit()
+    codes = _new_recovery_codes(me)
+    _audit("tfa_enabled", "Two-factor auth turned on", target=me)
+    return jsonify({"ok": True, "enabled": True,
+                    "recovery_codes": codes})
+
+
+@app.route("/api/me/tfa/disable", methods=["POST"])
+@login_required
+def api_my_tfa_disable():
+    """Turn your own TFA off — requires your current password (the
+    phone may be lost, so a code cannot be the only proof)."""
+    me = current_user()["username"]
+    data = request.get_json(force=True, silent=True) or {}
+    if not user_check(me, data.get("password") or ""):
+        return jsonify({"ok": False,
+                        "error": "wrong password"}), 400
+    db = get_db()
+    db.execute("DELETE FROM user_tfa WHERE username=?", (me,))
+    db.execute("DELETE FROM tfa_recovery_codes WHERE username=?", (me,))
+    db.commit()
+    _audit("tfa_disabled", "Two-factor auth turned off", target=me)
+    return jsonify({"ok": True, "enabled": False})
+
+
+@app.route("/api/me/tfa/recovery-codes", methods=["POST"])
+@login_required
+def api_my_tfa_recovery_codes():
+    """Regenerate recovery codes (old ones stop working) — requires
+    your current password. Only when TFA is on."""
+    me = current_user()["username"]
+    data = request.get_json(force=True, silent=True) or {}
+    if not _tfa_enabled(me):
+        return jsonify({"ok": False,
+                        "error": "two-factor is not on"}), 400
+    if not user_check(me, data.get("password") or ""):
+        return jsonify({"ok": False,
+                        "error": "wrong password"}), 400
+    codes = _new_recovery_codes(me)
+    _audit("tfa_recovery_regenerated", "Recovery codes regenerated",
+           target=me)
+    return jsonify({"ok": True, "recovery_codes": codes})
+
+
+@app.route("/api/me/password", methods=["POST"])
+@login_required
+def api_my_password():
+    """v6.2.25 (W3, item s): the Super Admin changes his OWN
+    password — the panel had no way to do this before (reseller
+    rows have a New password field, the admin row did not). The
+    current password must verify first. Admin-only: reseller
+    passwords stay under admin control (v6.2.15 decision)."""
+    if current_user()["role"] != "admin":
+        return jsonify({"ok": False, "error": "admin only"}), 403
+    data = request.get_json(force=True, silent=True) or {}
+    current = data.get("current_password") or ""
+    new = data.get("new_password") or ""
+    if not user_check("admin", current):
+        return jsonify({"ok": False,
+                        "error": "current password is wrong"}), 400
+    if len(new) < 6:
+        return jsonify({"ok": False,
+                        "error": "new password must be at least "
+                                 "6 characters"}), 400
+    set_user_password("admin", new)
+    _audit("password_changed", "Admin changed his own password")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/users/<username>/tfa/reset", methods=["POST"])
+@login_required
+@require_admin
+def api_admin_reset_tfa(username):
+    """Admin resets/disables a RESELLER's 2FA (e.g. phone lost) —
+    the secret + recovery codes are deleted, so the reseller logs
+    in with password only until they set TFA up again. The admin
+    account itself is separate: use your own Security section to
+    turn your own TFA off."""
+    if username == "admin":
+        return jsonify({"ok": False,
+                        "error": "use your own Security section to "
+                                 "turn off your two-factor"}), 400
+    if not get_user(username):
+        return jsonify({"ok": False, "error": "user not found"}), 404
+    db = get_db()
+    db.execute("DELETE FROM user_tfa WHERE username=?", (username,))
+    db.execute("DELETE FROM tfa_recovery_codes WHERE username=?",
+               (username,))
+    db.commit()
+    _audit("tfa_reset", "Admin reset two-factor auth for %s" % username,
+           target=username)
+    return jsonify({"ok": True, "username": username})
+
+
+@app.route("/api/users/<username>/tfa/status")
+@login_required
+@require_admin
+def api_admin_tfa_status(username):
+    if not get_user(username):
+        return jsonify({"ok": False, "error": "user not found"}), 404
+    return jsonify(_tfa_status_payload(username))
+
+
+@app.route("/api/sessions")
+@login_required
+def api_sessions():
+    """Active sessions: admin sees every user, a reseller sees only
+    their own. `current` marks this browser's session (it cannot
+    be kicked from here)."""
+    u = current_user()
+    db = get_db()
+    if u["role"] == "admin":
+        rows = db.execute(
+            "SELECT token, username, created_at, last_seen, ip, "
+            "user_agent, revoked, revoked_at FROM panel_sessions "
+            "ORDER BY last_seen DESC LIMIT 200").fetchall()
+    else:
+        rows = db.execute(
+            "SELECT token, username, created_at, last_seen, ip, "
+            "user_agent, revoked, revoked_at FROM panel_sessions "
+            "WHERE username=? ORDER BY last_seen DESC LIMIT 200",
+            (u["username"],)).fetchall()
+    me_tok = session.get("session_token")
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["current"] = (d["token"] == me_tok)
+        d["token"] = d["token"][:8]  # never hand the full token out
+        out.append(d)
+    return jsonify({"ok": True, "sessions": out})
+
+
+@app.route("/api/sessions/<token>/kick", methods=["POST"])
+@login_required
+def api_kick_session(token):
+    """Revoke one session (kick). Admin may kick any session; a
+    reseller only their own. The current session cannot be kicked
+    (use Logout for that). The kicked browser is rejected on its
+    next request by login_required."""
+    u = current_user()
+    db = get_db()
+    row = db.execute(
+        "SELECT token, username, revoked FROM panel_sessions "
+        "WHERE token LIKE ?", (token + "%",)).fetchone()
+    if not row:
+        return jsonify({"ok": False, "error": "session not found"}), 404
+    full = row["token"]
+    if full == session.get("session_token"):
+        return jsonify({"ok": False,
+                        "error": "cannot kick your current session — "
+                                 "use Logout"}), 400
+    if u["role"] != "admin" and row["username"] != u["username"]:
+        return jsonify({"ok": False, "error": "not your session"}), 403
+    if row["revoked"]:
+        return jsonify({"ok": True, "already_revoked": True})
+    _revoke_panel_session(full)
+    _audit("session_kicked", "Kicked session of %s" % row["username"],
+           target=row["username"])
+    return jsonify({"ok": True, "username": row["username"]})
+
+
+@app.route("/api/login-history")
+@login_required
+def api_login_history():
+    """Who logged in when / from where. Admin sees everyone
+    (optional ?username= filter); a reseller sees only their own."""
+    u = current_user()
+    who = (request.args.get("username") or "").strip()
+    db = get_db()
+    if u["role"] == "admin":
+        if who:
+            rows = db.execute(
+                "SELECT * FROM login_history WHERE username=? "
+                "ORDER BY created_at DESC, id DESC LIMIT 200",
+                (who,)).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT * FROM login_history ORDER BY created_at DESC, "
+                "id DESC LIMIT 200").fetchall()
+    else:
+        rows = db.execute(
+            "SELECT * FROM login_history WHERE username=? "
+            "ORDER BY created_at DESC, id DESC LIMIT 200",
+            (u["username"],)).fetchall()
+    return jsonify({"ok": True,
+                    "logins": [dict(r) for r in rows]})
+
+
+@app.route("/api/audit-log")
+@login_required
+@require_admin
+def api_audit_log():
+    """Admin-only audit log (item aa): every recorded action, newest
+    first. Kept forever, like panel_moves."""
+    db = get_db()
+    try:
+        limit = int(request.args.get("limit") or 100)
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(limit, 200))
+    rows = db.execute(
+        "SELECT * FROM audit_log ORDER BY created_at DESC, id DESC "
+        "LIMIT ?", (limit,)).fetchall()
+    return jsonify({"ok": True, "audit": [dict(r) for r in rows]})
+
+
+# --- W3-SECURITY-END ---
 
 
 # ---------------------------------------------------------------- v6.2.15 (items 12-14): reseller self-service + messages
@@ -5005,6 +6171,45 @@ def _msg_row_json(r, me=None, reactions_by_id=None, reply_by_id=None):
         if "attach_name" in r.keys() and r["attach_name"]:
             d["attach_name"] = r["attach_name"]
     return d
+
+
+def _msg_reactions_replies(db, rows, me_username):
+    """v6.2.25 (item u): the reaction + reply-quote maps a thread
+    fetch pre-loads for its rows, factored out of
+    api_messages_thread so the thread search serves the same
+    JSON shape. Returns (reactions_by_id, reply_by_id)."""
+    # v6.2.24 (item 10): reactions for the served rows, one query
+    # (count per emoji + whether I reacted with it). ORDER BY
+    # rowid, not the (message_id, username) PK index — the chips
+    # show in first-reaction-first order, not username order.
+    reactions_by_id = {}
+    if rows:
+        ids = [r["id"] for r in rows]
+        for rr in db.execute(
+                "SELECT message_id, emoji, username FROM "
+                "message_reactions WHERE message_id IN (%s) "
+                "ORDER BY rowid" %
+                ",".join("?" * len(ids)), ids).fetchall():
+            lst = reactions_by_id.setdefault(rr["message_id"], [])
+            hit = next((x for x in lst if x["emoji"] == rr["emoji"]),
+                       None)
+            if hit is None:
+                hit = {"emoji": rr["emoji"], "count": 0, "mine": False}
+                lst.append(hit)
+            hit["count"] += 1
+            if rr["username"] == me_username:
+                hit["mine"] = True
+    # v6.2.24 (item 10): the quoted messages, one query.
+    reply_by_id = {}
+    rt_ids = sorted({r["reply_to_id"] for r in rows
+                     if "reply_to_id" in r.keys() and r["reply_to_id"]})
+    if rt_ids:
+        for rr in db.execute(
+                "SELECT id, sender, body FROM panel_messages "
+                "WHERE id IN (%s)" % ",".join("?" * len(rt_ids)),
+                rt_ids).fetchall():
+            reply_by_id[rr["id"]] = rr
+    return reactions_by_id, reply_by_id
 
 
 def thread_key_for(a, b):
@@ -5271,7 +6476,11 @@ def api_me():
     u = current_user()
     return jsonify({"ok": True, "username": u["username"],
                     "role": u["role"],
-                    "display_name": _display_of(u["username"])})
+                    "display_name": _display_of(u["username"]),
+                    # v6.2.25 (W4, x): the caller's auto-lock minutes
+                    # (default 30) — the client idle timer reads it.
+                    "idle_timeout_minutes":
+                        get_idle_timeout_minutes(u["username"])})
 
 
 @app.route("/api/me/display-name", methods=["PUT"])
@@ -5289,6 +6498,7 @@ def api_my_display_name():
         return jsonify({"ok": False,
                         "error": "display name too long"}), 400
     set_user_display_name(current_user()["username"], name)
+    _audit("display_name_changed", "Channel name changed to %s" % name)
     return jsonify({"ok": True, "display_name": name})
 
 
@@ -5309,9 +6519,137 @@ def api_my_presets_put():
                          body.get("outline"), body.get("vless"))
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    _audit("presets_changed", "Own presets changed")
     return jsonify({"ok": True,
                     "presets": get_user_presets(
                         current_user()["username"])})
+
+
+# ---------------------------------------------------------------- v6.2.25 (W4, k/w/x/r)
+@app.route("/api/me/labels")
+@login_required
+def api_my_labels():
+    """The caller's own per-user labels (k): their channel label and
+    their server labels. Canonical names are never in this payload."""
+    return jsonify({"ok": True,
+                    "labels": get_user_labels(
+                        current_user()["username"])})
+
+
+@app.route("/api/me/labels", methods=["PUT"])
+@login_required
+def api_my_labels_put():
+    """Save the caller's own labels. {channel: str, servers: {id:
+    label}} — either key may be omitted; an empty string clears
+    that label (back to the canonical name). A server id the caller
+    cannot see is rejected, so a reseller can never label (or probe)
+    another owner's servers."""
+    me = current_user()["username"]
+    data = request.get_json(force=True, silent=True) or {}
+    channel = data.get("channel")
+    servers = data.get("servers")
+    if channel is not None:
+        if not isinstance(channel, str) or len(channel.strip()) > 64:
+            return jsonify({"ok": False,
+                            "error": "channel name too long"}), 400
+        channel = channel.strip()
+    if servers is not None:
+        if not isinstance(servers, dict):
+            return jsonify({"ok": False,
+                            "error": "servers must be an object"}), 400
+        visible = {s["id"] for s in list_servers()}
+        clean = {}
+        for sid, label in servers.items():
+            try:
+                sid = int(sid)
+            except (TypeError, ValueError):
+                return jsonify({"ok": False,
+                                "error": "bad server id"}), 400
+            if sid not in visible:
+                return jsonify({"ok": False,
+                                "error": "not your server"}), 403
+            if not isinstance(label, str) or len(label.strip()) > 64:
+                return jsonify({"ok": False,
+                                "error": "server name too long"}), 400
+            clean[sid] = label.strip()
+        servers = clean
+    set_user_labels(me, channel=channel, servers=servers)
+    return jsonify({"ok": True, "labels": get_user_labels(me)})
+
+
+@app.route("/api/me/server-notes")
+@login_required
+def api_my_server_notes():
+    """The caller's own server notes (w): {server_id: note}."""
+    return jsonify({"ok": True,
+                    "notes": get_user_notes(current_user()["username"])})
+
+
+@app.route("/api/me/server-notes", methods=["PUT"])
+@login_required
+def api_my_server_notes_put():
+    """Save one note: {server_id, note}. An empty note clears it.
+    The server must be visible to the caller (resellers: own only);
+    admin may note any server — the note stays theirs alone."""
+    me = current_user()["username"]
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        sid = int(data.get("server_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "server_id needed"}), 400
+    note = data.get("note")
+    if not isinstance(note, str):
+        return jsonify({"ok": False, "error": "note must be text"}), 400
+    note = note.strip()
+    if len(note) > 500:
+        return jsonify({"ok": False, "error": "note too long"}), 400
+    if not visible_server(sid):
+        return jsonify({"ok": False, "error": "not your server"}), 403
+    set_user_note(me, sid, note)
+    return jsonify({"ok": True, "server_id": sid, "note": note})
+
+
+@app.route("/api/me/auto-lock", methods=["PUT"])
+@login_required
+def api_my_auto_lock():
+    """Auto-lock (x): the caller's idle timeout in minutes — one of
+    15 / 30 / 60. Default 30. Takes effect on the next request (the
+    server enforces it) and on the next client timer arm."""
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        minutes = int(data.get("minutes"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "minutes needed"}), 400
+    if minutes not in IDLE_TIMEOUT_CHOICES:
+        return jsonify({"ok": False,
+                        "error": "minutes must be 15, 30 or 60"}), 400
+    set_idle_timeout_minutes(current_user()["username"], minutes)
+    return jsonify({"ok": True, "idle_timeout_minutes": minutes})
+
+
+@app.route("/api/notice")
+@login_required
+def api_notice():
+    """KHP notice (r): the current notice for every logged-in user
+    (admin and resellers alike — the admin sees it as posted)."""
+    return jsonify({"ok": True, "notice": notice_get()})
+
+
+@app.route("/api/notice", methods=["PUT"])
+@login_required
+@require_admin
+def api_notice_put():
+    """Admin posts / edits / clears the notice. {text} — empty text
+    clears it. Max 500 characters."""
+    data = request.get_json(force=True, silent=True) or {}
+    text = data.get("text")
+    if not isinstance(text, str):
+        return jsonify({"ok": False, "error": "text must be text"}), 400
+    if len(text.strip()) > 500:
+        return jsonify({"ok": False, "error": "notice too long"}), 400
+    return jsonify({"ok": True,
+                    "notice": notice_set(
+                        text, current_user()["username"])})
 
 
 @app.route("/api/messages/unread")
@@ -5371,6 +6709,19 @@ def api_messages_threads():
             continue
         if me["role"] != "admin" and me["username"] not in parts:
             continue
+        # v6.2.25 (item g): a thread I deleted-for-me stays out of
+        # MY list (the other side still sees it). A new message
+        # in the thread clears the hide (see api_messages_send).
+        hid = db.execute(
+            "SELECT 1 FROM thread_hidden "
+            "WHERE thread_key=? AND username=?",
+            (k, me["username"])).fetchone()
+        if hid:
+            continue
+        pinned = db.execute(
+            "SELECT 1 FROM thread_pins "
+            "WHERE thread_key=? AND username=?",
+            (k, me["username"])).fetchone() is not None
         # v6.2.24 (item 10): the last VISIBLE message for the
         # caller — a delete-for-me message is not the preview and
         # must not set last_at either.
@@ -5406,8 +6757,11 @@ def api_messages_threads():
                     "last_at": last["created_at"],
                     "last_sender": _display_of(last["sender"]),
                     "unread": _thread_unread(db, k, me["username"]),
+                    "pinned": pinned,
                     "writable": writable})
-    out.sort(key=lambda t: -t["last_at"])
+    # v6.2.25 (item g): pinned threads stay on TOP of the list;
+    # each group is newest-message-first, as before.
+    out.sort(key=lambda t: (0 if t["pinned"] else 1, -t["last_at"]))
     return jsonify({"ok": True, "threads": out})
 
 
@@ -5453,37 +6807,8 @@ def api_messages_thread(key):
         "WHERE thread_key=? AND username=?) "
         "ORDER BY id ASC LIMIT 500",
         (key, key, me["username"])).fetchall()
-    # v6.2.24 (item 10): reactions for the served rows, one query
-    # (count per emoji + whether I reacted with it). ORDER BY
-    # rowid, not the (message_id, username) PK index — the chips
-    # show in first-reaction-first order, not username order.
-    reactions_by_id = {}
-    if rows:
-        ids = [r["id"] for r in rows]
-        for rr in db.execute(
-                "SELECT message_id, emoji, username FROM "
-                "message_reactions WHERE message_id IN (%s) "
-                "ORDER BY rowid" %
-                ",".join("?" * len(ids)), ids).fetchall():
-            lst = reactions_by_id.setdefault(rr["message_id"], [])
-            hit = next((x for x in lst if x["emoji"] == rr["emoji"]),
-                       None)
-            if hit is None:
-                hit = {"emoji": rr["emoji"], "count": 0, "mine": False}
-                lst.append(hit)
-            hit["count"] += 1
-            if rr["username"] == me["username"]:
-                hit["mine"] = True
-    # v6.2.24 (item 10): the quoted messages, one query.
-    reply_by_id = {}
-    rt_ids = sorted({r["reply_to_id"] for r in rows
-                     if "reply_to_id" in r.keys() and r["reply_to_id"]})
-    if rt_ids:
-        for rr in db.execute(
-                "SELECT id, sender, body FROM panel_messages "
-                "WHERE id IN (%s)" % ",".join("?" * len(rt_ids)),
-                rt_ids).fetchall():
-            reply_by_id[rr["id"]] = rr
+    reactions_by_id, reply_by_id = _msg_reactions_replies(
+        db, rows, me["username"])
     # v6.2.24 (item 10): the thread's ONE pinned message, if any.
     pinned = None
     pin = db.execute(
@@ -5527,6 +6852,57 @@ def api_messages_thread(key):
                     "peer_presence": peer_presence_out,
                     "peer_typing": peer_typing_out,
                     "pinned": pinned,
+                    "messages": [_msg_row_json(r, me["username"],
+                                               reactions_by_id,
+                                               reply_by_id)
+                                 for r in rows]})
+
+
+@app.route("/api/messages/thread/<path:key>/search")
+@login_required
+def api_messages_thread_search(key):
+    """v6.2.25 (item u): search old messages INSIDE one thread.
+    ?q=<substring> — case-insensitive, matches the message body
+    or an attachment filename. Same membership rule as the thread
+    fetch (resellers only their own threads; admin any thread,
+    read access). Only messages visible to the caller are
+    matched (delete-for-me hides stay hidden). Oldest first,
+    max 100. The client FILTERS the list to these matches —
+    no inline highlight."""
+    me = current_user()
+    key = _resolve_thread_key(key, me["username"])
+    parts = key.split("|")
+    if len(parts) != 2:
+        return jsonify({"ok": False, "error": "bad thread"}), 400
+    if me["role"] != "admin" and me["username"] not in parts:
+        return jsonify({"ok": False, "error": "not your thread"}), 403
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return jsonify({"ok": False, "error": "q needed"}), 400
+    if len(q) > 200:
+        return jsonify({"ok": False, "error": "q too long"}), 400
+    db = get_db()
+    _ensure_message_v6224(db)
+    # LIKE wildcards in the query are literal text, never
+    # patterns — escape \, % and _ before wrapping in %...%.
+    esc_q = q.replace("\\", "\\\\").replace("%", "\\%").replace(
+        "_", "\\_")
+    like = "%" + esc_q + "%"
+    rows = db.execute(
+        "SELECT id, sender, body, created_at, attach_kind, attach_path, "
+        "attach_name, reply_to_id, msg_kind "
+        "FROM panel_messages "
+        "WHERE thread_key=? "
+        "AND (body LIKE ? ESCAPE '\\' COLLATE NOCASE "
+        "OR attach_name LIKE ? ESCAPE '\\' COLLATE NOCASE) "
+        "AND id NOT IN (SELECT message_id FROM message_hidden "
+        "WHERE thread_key=? AND username=?) "
+        "ORDER BY id ASC LIMIT 100",
+        (key, like, like, key, me["username"])).fetchall()
+    reactions_by_id, reply_by_id = _msg_reactions_replies(
+        db, rows, me["username"])
+    return jsonify({"ok": True, "key": key, "q": q,
+                    "count": len(rows),
                     "messages": [_msg_row_json(r, me["username"],
                                                reactions_by_id,
                                                reply_by_id)
@@ -5605,6 +6981,10 @@ def api_messages_send():
         "body, created_at, is_read, reply_to_id, msg_kind) "
         "VALUES(?, ?, ?, ?, ?, 0, ?, 'text')",
         (key, me["username"], peer, body, int(time.time()), reply_to_id))
+    # v6.2.25 (item g): a new message restores a thread deleted
+    # for me — for the sender AND the recipient — so a hidden
+    # chat reappears when either side writes in it again.
+    db.execute("DELETE FROM thread_hidden WHERE thread_key=?", (key,))
     # v6.2.21 (item 10): sending in a thread proves you read it —
     # stamp the thread read here, before commit, or the sender's
     # own unread badge keeps counting every message sent before
@@ -5747,6 +7127,82 @@ def api_messages_delete(mid):
     return jsonify({"ok": True, "id": mid, "scope": "everyone"})
 
 
+def _thread_visible_key(key, me):
+    """v6.2.25 (item g): resolve + visibility-check a thread key
+    for the pin / hide endpoints. The admin sees every thread;
+    a reseller only threads they belong to (read-only r2r
+    threads are visible to the admin, so he may pin/hide them
+    in HIS list). Returns (key, None) or (None, (status, err))."""
+    key = _resolve_thread_key(key, me["username"])
+    parts = key.split("|")
+    if len(parts) != 2:
+        return None, (400, "bad thread")
+    if me["role"] != "admin" and me["username"] not in parts:
+        return None, (403, "not your thread")
+    return key, None
+
+
+@app.route("/api/messages/thread/pin", methods=["POST"])
+@login_required
+def api_messages_thread_pin():
+    """v6.2.25 (item g): pin / unpin a whole CONVERSATION for the
+    caller. Body: {key, pin: bool}. Per-user (thread_pins) — the
+    other side's list is untouched, and this is NOT the message
+    pin (/api/messages/<id>/pin). A pinned thread sorts to the
+    top of the caller's chat list."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    pin = data.get("pin")
+    if not isinstance(pin, bool):
+        return jsonify({"ok": False, "error": "pin must be bool"}), 400
+    key, err = _thread_visible_key((data.get("key") or "").strip(),
+                                   me)
+    if err:
+        return jsonify({"ok": False, "error": err[1]}), err[0]
+    db = get_db()
+    _ensure_message_v6224(db)
+    if pin:
+        db.execute(
+            "INSERT INTO thread_pins(thread_key, username, pinned_at) "
+            "VALUES(?, ?, ?) "
+            "ON CONFLICT(thread_key, username) DO UPDATE SET "
+            "pinned_at=excluded.pinned_at",
+            (key, me["username"], int(time.time())))
+    else:
+        db.execute("DELETE FROM thread_pins "
+                   "WHERE thread_key=? AND username=?",
+                   (key, me["username"]))
+    db.commit()
+    return jsonify({"ok": True, "key": key, "pinned": pin})
+
+
+@app.route("/api/messages/thread/hide", methods=["POST"])
+@login_required
+def api_messages_thread_hide():
+    """v6.2.25 (item g): delete a conversation FOR ME ONLY.
+    Body: {key}. The thread leaves the caller's chat list (and
+    drops its pin); the other side keeps it, and the messages
+    themselves are NOT deleted. A new message in the thread
+    restores it for both sides (see api_messages_send). NO
+    delete-for-everyone in this version."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    key, err = _thread_visible_key((data.get("key") or "").strip(),
+                                   me)
+    if err:
+        return jsonify({"ok": False, "error": err[1]}), err[0]
+    db = get_db()
+    _ensure_message_v6224(db)
+    db.execute(
+        "INSERT OR IGNORE INTO thread_hidden(thread_key, username) "
+        "VALUES(?, ?)", (key, me["username"]))
+    db.execute("DELETE FROM thread_pins "
+               "WHERE thread_key=? AND username=?",
+               (key, me["username"]))
+    db.commit()
+    return jsonify({"ok": True, "key": key, "hidden": True})
+
+
 @app.route("/api/messages/typing", methods=["POST"])
 @login_required
 def api_messages_typing():
@@ -5860,6 +7316,9 @@ def api_messages_upload():
         "attach_name) VALUES(?, ?, ?, ?, ?, 0, ?, ?, ?)",
         (key, me["username"], peer, caption, int(time.time()),
          kind, name, label))
+    # v6.2.25 (item g): same as text send — a new message restores
+    # a thread deleted for me (see api_messages_send).
+    db.execute("DELETE FROM thread_hidden WHERE thread_key=?", (key,))
     # v6.2.21 (item 10): same as text send — sending proves you
     # read the thread (see api_messages_send).
     _mark_thread_read(db, key, me["username"])
@@ -6034,25 +7493,19 @@ def api_calls_start():
     if _my_active_call(db, peer):
         return jsonify({"ok": False, "error": "peer is busy"}), 409
     now = int(time.time())
-    # v6.2.24 (item 11): the callee is NOT online (a last_seen
-    # exists but is older than PRESENCE_ONLINE_SECS) — do NOT ring
-    # for 60s: the call ends at once and a missed-call row lands
-    # in the thread, so the caller sees "Missed call" immediately.
-    # Presence unknown (never seen — last_seen None) rings normally:
-    # fail-open, never a false missed call.
+    # v6.2.25 (item j): the callee is NOT online (a last_seen
+    # exists but is older than PRESENCE_ONLINE_SECS) — NO call
+    # row, NO missed-call row. The caller just sees "Not online".
+    # Missed call stays ONLY for: rang 60s + no answer, or
+    # Decline (those paths still record it). Presence unknown
+    # (never seen — last_seen None) rings normally: fail-open,
+    # never a false missed call.
     pres = peer_presence(db, peer, now)
     if pres["last_seen"] is not None and not pres["online"]:
-        cur = db.execute(
-            "INSERT INTO panel_calls(caller, callee, state, created_at, "
-            "updated_at) VALUES(?, ?, 'ended', ?, ?)",
-            (me["username"], peer, now, now))
-        row = {"caller": me["username"], "callee": peer}
-        _record_missed_call(db, row, now)
+        # _call_cleanup above may have ended a stale call — commit
+        # that, but insert nothing for this call.
         db.commit()
-        row = db.execute("SELECT * FROM panel_calls WHERE id=?",
-                         (cur.lastrowid,)).fetchone()
-        return jsonify({"ok": True, "call": _call_dict(row),
-                        "missed": True})
+        return jsonify({"ok": True, "not_online": True, "peer": peer})
     cur = db.execute(
         "INSERT INTO panel_calls(caller, callee, state, created_at, "
         "updated_at) VALUES(?, ?, 'ringing', ?, ?)",
@@ -6334,6 +7787,7 @@ def api_import_servers():
             errors.append({"index": i, "name": name,
                            "error": str(exc)[:200]})
     db.commit()
+    _audit("servers_imported", "Bulk import: %d added, %d skipped" % (added, skipped))
     return jsonify({"ok": True, "added": added, "skipped": skipped,
                     "errors": errors})
 
@@ -6359,6 +7813,49 @@ BACKUP_KEEP = 7
 BACKUP_NAME_RE = re.compile(r"^khp-panel-backup-\d{8}-\d{6}\.zip$")
 CLEANUP_MIN_DAYS = 30
 CLEANUP_BACKUP_MAX_AGE = 26 * 3600  # cleanup needs a good backup <26h old
+
+# v6.2.25 (item p): in-panel update — the installer one-liner the
+# Update button runs, detached, AFTER create_backup() succeeds.
+# The installer ONLY replaces code (git pull + venv rebuild +
+# service restart): the SQLite DB and secret.key are untracked
+# (see .gitignore), so a pull never touches them — verified from
+# install.sh, which deletes nothing but the .venv it rebuilds.
+# REPO_URL is the same repo as the install one-liner in the SPEC.
+PANEL_REPO_URL = os.environ.get(
+    "KHP_PANEL_REPO_URL",
+    "https://github.com/ahssoe93-wq/khp-panel.git")
+PANEL_INSTALL_SH = os.environ.get(
+    "KHP_PANEL_INSTALL_SH", "/opt/khp-panel/install.sh")
+CADDYFILE_PATH = os.environ.get(
+    "KHP_PANEL_CADDYFILE", "/etc/caddy/Caddyfile")
+# Fallback when the live Caddyfile cannot be read: the three live
+# domains (SPEC). The live file's first line is the DOMAIN list the
+# installer wrote ("d1 d2 d3 {"), so parsing it keeps every domain
+# the panel already serves.
+PANEL_DOMAINS_FALLBACK = ["khp25-servers.cyou", "khp25.com",
+                          "khp25-outline.com"]
+
+
+def panel_update_domains(caddyfile=CADDYFILE_PATH):
+    """Domains the panel currently serves, read from the first
+    non-comment line of the live Caddyfile ("d1 d2 d3 {") — the
+    update must pass ALL of them back to the installer, or the
+    ones left out drop off HTTPS. Falls back to the three known
+    domains when the file cannot be read or has no domains."""
+    try:
+        with open(caddyfile) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                line = line.rstrip("{").strip()
+                domains = [p for p in line.split() if "." in p]
+                if domains:
+                    return domains
+                return list(PANEL_DOMAINS_FALLBACK)
+    except OSError:
+        pass
+    return list(PANEL_DOMAINS_FALLBACK)
 
 
 def _backup_token():
@@ -6716,6 +8213,57 @@ def api_backup_regenerate_token():
     token = secrets.token_hex(24)
     meta_set("backup_token", token)
     return jsonify({"ok": True, "token": token})
+
+
+@app.route("/api/version")
+@login_required
+def api_version():
+    """v6.2.25 (item p): the running version, for the Update button
+    to poll — it reloads once this changes after an update."""
+    return jsonify({"ok": True, "version": APP_VERSION})
+
+
+@app.route("/api/panel/update", methods=["POST"])
+@login_required
+@require_admin
+def api_panel_update():
+    """v6.2.25 (item p): in-panel update — BACKUP FIRST, then the
+    installer runs DETACHED so this response is never killed by its
+    own restart: nohup + sleep 2s + the installer one-liner, stdout
+    to backups/panel-update.log. Returns at once; the frontend
+    polls /api/version until the version changes, then reloads.
+    The installer only replaces code — the DB and secret.key are
+    untracked, so a git pull never touches them (verified from
+    install.sh). NOTE: install.sh refuses to run as non-root, and
+    the panel service runs as www-data — on the live server this
+    needs a sudoers entry for the installer (or the update fails
+    with "Run as root." in panel-update.log)."""
+    backup = create_backup()
+    if not backup.get("ok"):
+        return jsonify({"ok": False,
+                        "error": "backup failed: %s"
+                                 % backup.get("error", "")}), 502
+    domains = panel_update_domains()
+    meta_set("panel_update_started_at", str(int(time.time())))
+    meta_set("panel_update_from_version", APP_VERSION)
+    meta_set("panel_update_domains", " ".join(domains))
+    meta_set("panel_update_backup_file", backup.get("file", ""))
+    log_path = os.path.join(BACKUP_DIR, "panel-update.log")
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    cmd = ("sleep 2; REPO_URL=%s DOMAIN=%s bash %s >> %s 2>&1"
+           % (shlex.quote(PANEL_REPO_URL),
+              shlex.quote(" ".join(domains)),
+              shlex.quote(PANEL_INSTALL_SH),
+              shlex.quote(log_path)))
+    subprocess.Popen(["nohup", "bash", "-c", cmd],
+                     stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL,
+                     stdin=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True)
+    return jsonify({"ok": True, "backup": backup.get("file"),
+                    "domains": domains,
+                    "from_version": APP_VERSION,
+                    "log": "panel-update.log"})
 
 
 if __name__ == "__main__":
