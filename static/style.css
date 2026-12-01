@@ -645,10 +645,17 @@ nav.bottom a.on.nav-settings { background: #f59e0b; color: var(--bg); }
 .login-card {
   border: 2px solid var(--emerald);
   box-shadow: 0 0 18px rgba(0, 255, 129, 0.25);
+  padding: 22px 20px 26px;
 }
 .login-card h2 { font-size: 22px; margin-bottom: 2px; }
-.login-btn { box-shadow: 0 0 16px rgba(0, 255, 129, 0.45); }
+/* v6.2.25 (W3, item z): design A (Classic) — big green pill Login
+   button, green Step 2 label, version line under the card. */
+.login-btn { box-shadow: 0 0 16px rgba(0, 255, 129, 0.45); border-radius: 999px; font-size: 19px; padding: 16px; }
 .login-foot { text-align: center; margin-top: 16px; }
+.login-ver { text-align: center; margin-top: 6px; }
+.tfa-label { color: var(--emerald-ink); font-weight: 800; font-size: 17px; }
+.tfa-sub { color: var(--muted); font-size: 14px; margin: 2px 0 6px; }
+#tfa-step { margin-top: 14px; }
 .pw-wrap { position: relative; }
 .pw-wrap input { padding-right: 64px; }
 .pw-toggle {
@@ -1203,6 +1210,7 @@ nav.bottom a.nav-circle { flex: none; width: 64px; height: 64px;
 .set-m-adduser { background: #F59E0B; color: #431407; }
 .set-m-backup { background: #3B82F6; color: #fff; }
 .set-m-import { background: #F97316; color: #431407; }
+.set-m-update { background: #EC4899; color: #fff; }
 .set-back { margin-bottom: 4px; }
 /* ITEM 6 — owner groups inside SERVERS, per-reseller rows inside
    USERS. KHP (admin) starts open, the rest collapsed; a chevron
@@ -1768,6 +1776,26 @@ button, .nav-pill, .sale-badge,
 .move-pick.current .move-hint { color: var(--muted); }
 .move-pick.armed { border-color: #22C55E; background: rgba(34, 197, 94, 0.12); }
 .move-pick.armed .move-hint { color: #22C55E; }
+/* v6.2.25 (item bb1) Key Doctor: full-width Diagnose button under
+   Change Server (row 5), hidden with the grid when the card is
+   collapsed. The result box: one bold verdict line, then one row
+   per check — green ✓ / red ✗ / amber ? (unknown, e.g. the
+   test-connect check, which the panel never performs itself). */
+.diag-btn { width: 100%; margin-top: 8px; }
+.card.client.collapsed .diag-btn { display: none; }
+.diag-box { margin-top: 10px; border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px; background: var(--surface2); }
+.card.client.collapsed .diag-box { display: none; }
+.diag-verdict { font-size: 15px; font-weight: 800; color: var(--text);
+  margin-bottom: 8px; }
+.diag-check { display: flex; gap: 8px; font-size: 14px;
+  color: var(--text); margin-bottom: 4px; }
+.diag-check span { min-width: 0; overflow-wrap: anywhere; }
+.diag-check:last-of-type { margin-bottom: 0; }
+.diag-mark { flex: none; font-weight: 800; width: 18px; text-align: center; }
+.diag-mark.ok { color: #22C55E; }
+.diag-mark.bad { color: #EF4444; }
+.diag-mark.na { color: #F59E0B; }
 .move-pick-note { font-size: 13px; color: var(--muted); margin-top: 8px; line-height: 1.4; }
 .move-pick-loading { font-size: 14px; color: var(--muted); padding: 4px 0; }
 /* Item 2 — the moved-key tag: 4th pill in the .badges column, UNDER
@@ -1882,3 +1910,177 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .call-mute { background: var(--surface2); color: var(--text);
   border: 1px solid var(--border); }
 .call-mute.muted { background: #F59E0B; color: #fff; border-color: #F59E0B; }
+/* v6.2.25 (item a) — collapsed key-card v2 (smallest box, per the
+   sample): a 2-column grid, 4 rows. Left column: name / GB / exp /
+   usage bar. Right column: status / Online / lifecycle badge /
+   Show. So the GB row sits on the SAME line as Offline, expiry on
+   the SAME line as the lifecycle badge, and the bar shares its row
+   with Show. The collapsed card's padding shrinks too (10px 12px
+   vs 14px) — the box hugs its content. The expanded card keeps
+   its old layout (the .row / .usage-big / .actions rules above). */
+.card.client.collapsed { padding: 10px 12px; }
+.client .cc-grid { display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "name status" "gb online" "exp life" "bar show";
+  column-gap: 8px; row-gap: 5px; align-items: center; }
+.client .cc-name { grid-area: name; display: flex; align-items: center;
+  gap: 8px; min-width: 0; }
+.client .cc-name .name { flex: 1 1 auto; min-width: 0; }
+.client .cc-status { grid-area: status; display: flex; justify-content: flex-end; }
+.client .cc-gb { grid-area: gb; font-size: 15px; font-weight: 700;
+  color: var(--muted); line-height: 1.2; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.client .cc-gb .muted { font-size: 15px; font-weight: 700; }
+.client .cc-online { grid-area: online; display: flex; justify-content: flex-end; }
+.client .cc-online:empty { display: none; }
+.client .cc-exp { grid-area: exp; line-height: 1.2; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.client .cc-life { grid-area: life; display: flex; flex-direction: column;
+  align-items: flex-end; gap: 4px; }
+.client .cc-life:empty { display: none; }
+.client .cc-bar { grid-area: bar; min-width: 0; }
+.client .cc-bar .bar { margin-top: 0; }
+.client .cc-show { grid-area: show; display: flex; justify-content: flex-end; }
+.client .cc-grid .show-strip { margin: 0; }
+/* v6.2.25 (items c+d) — "‹ Back to servers" + "↻ Refresh" row under
+   the Sort row on the server key page (per the samples): Back is a
+   solid BLUE button (#2563EB, same blue as the key-name box) that
+   grows to fill the row; Refresh is a cyan-outlined pill beside it.
+   The <a> Back reuses navTab, so it goes through the SPA swap (and
+   the return-memory landing) instead of a full reload. */
+.back-refresh-row { display: flex; gap: 8px; margin-bottom: 12px; }
+.back-refresh-row .back-btn { flex: 1 1 auto; min-width: 0;
+  background: #2563EB; color: #fff; border: 0; text-align: center;
+  text-decoration: none; padding: 10px 6px; font-size: 15px;
+  font-weight: 800; border-radius: 10px; }
+.back-refresh-row .refresh-btn { flex: none; background: transparent;
+  color: #38BDF8; border: 1px solid #38BDF8; border-radius: 10px;
+  padding: 10px 14px; font-size: 15px; font-weight: 800; }
+
+/* ---- v6.2.25 (W2, items f/g/j/u) ---- */
+/* (f) Messages list back arrow: 52px -> 84px AND shifted UP so
+   the arrow shaft sits on the center of the "M" of "Messages"
+   (sample khp-panel-msg-arrow-v2-sample.png, "B ok"). Same
+   specificity as the v6.2.21 rule above, later wins — the
+   original rule is left untouched. transform moves the rendered
+   glyph without disturbing the flex row layout.
+   DEVIATION FROM THE SPEC NUMBER (44px) — read before changing:
+   the spec says "up 44px", but measured in a real flex-centered
+   render the UNSHIFTED 84px shaft already sits ~on the M center
+   (+2.5px DejaVu, +0.5px Noto, +15.5px Liberation — Pillow probe
+   /tmp/arrow_probe.py), so -44px would put the shaft ~40px ABOVE
+   the M center, the opposite of the approved sample. The sample's
+   own drawing shifts A->B by only ~18px (1x), not 44px. -8px is
+   the minimax across the three measured fonts (shaft within 8px
+   of the M center for all of them). The phone's arrow glyph is
+   Roboto (U+2190 is MISSING from the bundled DejaVu woff2, so it
+   falls back per-glyph) — its exact geometry is unmeasurable here,
+   so the final arbiter is the real phone: if the shaft still
+   sits low there, raise the shift toward -44px; it is one number
+   in this rule. */
+.msg-head .down-back { font-size: 84px; transform: translateY(-8px); }
+/* (g) PINNED pill on a pinned chat row — green outline pill at
+   the right end of the row, like the sample. The row being
+   long-pressed gets a green ring while the sheet is open. */
+.msg-pinned-pill { flex: none; border: 1.5px solid #22C55E;
+  color: #22C55E; border-radius: 999px; padding: 2px 8px;
+  font-size: 11px; font-weight: 800; letter-spacing: 0.02em; }
+.msg-thread-row.lp-active { box-shadow: 0 0 0 1.5px #22C55E; }
+/* (g) The thread name at the top of the long-press sheet,
+   centred and muted like the sample. */
+.msg-sheet-title { text-align: center; font-size: 14px;
+  font-weight: 700; color: var(--muted); padding: 4px 0 10px;
+  border-bottom: 1px solid var(--border); margin-bottom: 6px; }
+/* (j) "X is not online" — a centred green-outline pill IN the
+   thread (sample khp-panel-call-not-online-sample.png), NOT a
+   missed-call row and NOT a toast. Transient DOM only: the next
+   full thread render wipes it, like a notice. */
+.msg-not-online { display: flex; justify-content: center; margin: 8px 0; }
+.msg-not-online span { background: var(--surface);
+  border: 1.5px solid #22C55E; color: var(--text);
+  font-size: 15px; font-weight: 800; border-radius: 999px;
+  padding: 8px 18px; }
+/* (u) Search inside a thread — a pill input under the thread
+   header, + a small result-count line. The clear × is hidden
+   until a query is typed. */
+.msg-search-row { display: flex; align-items: center; gap: 8px;
+  margin-bottom: 8px; }
+.msg-search-row input { flex: 1 1 auto; min-width: 0;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 999px; padding: 8px 14px; font-size: 14px;
+  color: var(--text); outline: none; }
+.msg-search-row input:focus { border-color: #22C55E; }
+.msg-search-clear { flex: none; width: 32px; height: 32px;
+  border-radius: 50%; border: 1px solid var(--border);
+  background: var(--surface); color: var(--muted);
+  font-size: 18px; line-height: 1; cursor: pointer; }
+.msg-search-clear[hidden] { display: none; }
+.msg-search-info { font-size: 12px; color: var(--muted);
+  text-align: center; margin-bottom: 8px; }
+
+
+/* ---- v6.2.25 (W4) ---- */
+/* (r) KHP notice banner — solid blue box at the very top of the
+   dashboard (same bold solid-box look as the other boxes). */
+.khp-notice { background: #2563EB; color: #fff; border-radius: 12px;
+  padding: 12px 14px; font-size: 15px; font-weight: 700;
+  margin-bottom: 12px; line-height: 1.4; }
+/* (q) the amber 90% warning strip — right under the Down Servers
+   strip, same amber as the sample (#F59E0B, dark text). */
+.over90-strip { display: flex; align-items: center; gap: 8px;
+  width: 100%; background: #F59E0B; color: #1c1005;
+  border: 0; border-radius: 12px; padding: 12px 14px;
+  font-size: 16px; font-weight: 800; cursor: pointer;
+  margin-bottom: 12px; text-align: left; }
+.over90-strip .os-chev { margin-left: auto; font-size: 20px;
+  font-weight: 800; line-height: 1; }
+.over90-list { background: var(--surface); border: 2px solid #F59E0B;
+  border-top: 0; border-radius: 0 0 10px 10px;
+  margin: -12px 0 12px; padding: 10px 12px 12px; }
+.over90-row { display: flex; align-items: center; gap: 8px;
+  background: var(--surface2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 8px 12px; margin-bottom: 6px;
+  font-size: 15px; font-weight: 700; cursor: pointer; }
+.over90-name { flex: 1 1 auto; min-width: 0; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.over90-srv { color: var(--muted); font-size: 13px; flex: none; }
+.over90-pct { color: #F59E0B; flex: none; }
+/* (q) admin extra rows — resellers online + today vs yesterday.
+   Plain two-column rows under the strips, same width as the page. */
+.dash-extra-row { display: flex; align-items: baseline; gap: 8px;
+  flex-wrap: wrap;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px; margin-bottom: 8px;
+  font-size: 15px; font-weight: 700; }
+.dash-extra-label { color: var(--muted); flex: none; }
+.dash-extra-val { margin-left: auto; text-align: right;
+  flex: 1 1 120px; min-width: 0; }
+/* (m) TODAY'S MONEY — solid amber box, exactly the sample's shape:
+   dark text on #F59E0B, rows name / keys • months / amount, TOTAL
+   row with a top rule, footnote under the box. */
+.money-box { background: #F59E0B; color: #1c1005; border-radius: 16px;
+  padding: 14px 16px 12px; margin-bottom: 12px; }
+.money-title { font-size: 19px; font-weight: 800; letter-spacing: .02em; }
+.money-sub { font-size: 13px; font-weight: 700; opacity: .75;
+  margin-bottom: 8px; }
+.money-row { display: flex; align-items: baseline; gap: 8px;
+  padding: 5px 0; font-size: 14px; font-weight: 700; }
+.money-name { flex: none; width: 48px; font-weight: 800; }
+.money-mid { flex: 1 1 auto; min-width: 0; }
+.money-amt { flex: none; font-weight: 800; text-align: right; }
+.money-total { border-top: 2px solid #1c1005; margin-top: 6px;
+  padding-top: 10px; font-weight: 800; }
+.money-foot { font-size: 13px; font-weight: 700; opacity: .75;
+  margin-top: 8px; line-height: 1.4; }
+/* (q) reseller Contact KHP shortcut on the dashboard. */
+.reseller-contact-btn { margin-bottom: 12px; }
+/* (w) per-user note line on a dashboard server row. */
+.srv-note { font-style: italic; }
+/* (k) reseller server-names editor rows: canonical name left,
+   the caller's label input right. */
+.rs-srv-row { display: flex; align-items: center; gap: 10px;
+  margin-bottom: 8px; }
+.rs-srv-canon { flex: 1 1 40%; min-width: 0; color: var(--muted);
+  font-size: 15px; font-weight: 700; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.rs-srv-input { flex: 1 1 60%; min-width: 0; }
