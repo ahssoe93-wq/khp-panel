@@ -640,7 +640,7 @@ function bindServerPtr() {
    re-render of the stale local list, so a key deleted elsewhere
    disappears at once. Sort / filter / search stay exactly as the
    user left them (no resetListToNewest here); scroll is untouched.
-   Used by BOTH the Refresh button (d2) and the triple-tap (d1). */
+   Used by BOTH the Refresh button (d2) and the double-tap (d1). */
 let REFRESHING_KEYS = false;
 async function refreshServerKeys(btn) {
   if (REFRESHING_KEYS) return;
@@ -663,11 +663,11 @@ async function refreshServerKeys(btn) {
   if (b) b.disabled = false;
   REFRESHING_KEYS = false;
 }
-/* v6.2.25 (item d1): triple-tap on any EMPTY space inside a key
-   card (3 taps on the same card within 700ms) triggers the same
+/* v6.2.25 (item d1), v6.2.27: double-tap on any EMPTY space inside a key
+   card (2 taps on the same card within 700ms) triggers the same
    real refresh. Taps on buttons, the checkbox, links or the move
    picker are NOT empty space and never count — so Show/Hide,
-   Renew, Delete etc. can never triple-fire a refresh. Bound once
+   Renew, Delete etc. can never double-fire a refresh. Bound once
    on #client-list (the element survives renderClients, only its
    innerHTML is replaced). */
 let CARD_TAPS = {t: 0, n: 0, key: ''};
@@ -686,7 +686,7 @@ function bindClientListTap() {
     if (CARD_TAPS.key === key && now - CARD_TAPS.t < 700) CARD_TAPS.n += 1;
     else CARD_TAPS = {t: now, n: 1, key: key};
     CARD_TAPS.t = now;
-    if (CARD_TAPS.n >= 3) { CARD_TAPS.n = 0; refreshServerKeys(); }
+    if (CARD_TAPS.n >= 2) { CARD_TAPS.n = 0; refreshServerKeys(); }
   });
 }
 /* v6.1.1: one overview payload feeds the blue/yellow/red stat cards
@@ -771,15 +771,25 @@ async function loadMyLabelsAndNotes() {
 }
 /* (r) notice bars at the top of the dashboard — every notice the
    caller may see (admin + reseller notices, server-enforced via
-   /api/notices). Each bar is gold (v6.2.26 item 17) and labelled
-   with who posted it ("WWW notice: ..."); the writer sees their
-   own too. */
+   /api/notices). v6.2.27 (item 10): WHITE card, violet stripe +
+   "!" badge, violet "<label> notice:" label, message dark bold;
+   a second line of the notice text (after the first newline, if
+   any) renders muted grey underneath. Same text, same recipients,
+   same stacking — presentation only. */
 function renderNotice() {
   const el = document.getElementById('khp-notice-box');
   if (!el) return;
-  el.innerHTML = (NOTICES || []).filter(n => n && n.text).map(n =>
-    '<div class="khp-notice"><b>' + esc(n.posted_by_label || 'KHP') +
-    ' notice:</b> ' + esc(n.text) + '</div>').join('');
+  el.innerHTML = (NOTICES || []).filter(n => n && n.text).map(n => {
+    const lines = String(n.text).split('\n');
+    const main = esc(lines[0]);
+    const rest = lines.slice(1).join('\n').trim();
+    const sub = rest ? '<span class="khp-notice-line2">' +
+      esc(rest).replace(/\n/g, '<br>') + '</span>' : '';
+    return '<div class="khp-notice"><span class="khp-notice-badge">!</span>' +
+      '<span class="khp-notice-body"><span class="khp-notice-label">' +
+      esc(n.posted_by_label || 'KHP') + ' notice:</span> ' + main + sub +
+      '</span></div>';
+  }).join('');
 }
 async function loadNotice() {
   try {
@@ -788,13 +798,15 @@ async function loadNotice() {
   } catch (e) { /* notices stay as-is on a failed fetch */ }
   renderNotice();
 }
-/* (q) the amber 90% strip, RIGHT UNDER the Down Servers strip on
-   the ADMIN dashboard only. Tap it to see those keys; tap a key
-   to open its server page. Count is the TRUE total (the list is
-   capped at 100 rows by the server). */
+/* (q) the amber 90% strip — v6.2.27 (item 9b): moved OFF the
+   dashboard into Settings > STATS. Same strip, same tap: tap it
+   to see those keys; tap a key to open its server page. Count is
+   the TRUE total (the list is capped at 100 rows by the server).
+   Rendered into #stats-over90-wrap by renderStatsRows(); on the
+   dashboard that element does not exist, so this is a no-op there. */
 let OV90_OPEN = false;
 function renderOver90Strip() {
-  const wrap = document.getElementById('over90-strip-wrap');
+  const wrap = document.getElementById('stats-over90-wrap');
   if (!wrap) return;
   if (!IS_ADMIN || !OV_OVER90) { wrap.innerHTML = ''; return; }
   const n = OV_OVER90.count || 0;
@@ -818,109 +830,96 @@ function toggleOver90() {
   OV90_OPEN = !OV90_OPEN;
   renderOver90Strip();
 }
-/* v6.2.26 (item 1): the resellers-online row is a solid GREEN box
-   (#22C55E, dark text #0F172A) in the same spot under the 90% strip.
-   (item 3) Today & Yesterday starts COLLAPSED on fresh load — the
-   bar shows the key numbers (Today N • Yesterday N + diff) and a
-   tap opens the same numbers broken out as detail rows. Collapse
-   state is per device + user, like the sold-key box (localStorage,
-   default collapsed); the Main Back landing (item 4, W4) forces
-   these keys to '1'. */
+/* v6.2.27 (item 9): the merged TODAY bar + the moved STATS rows.
+   - The merged bar (renderAdminDashRows) is ONE Violet #8B5CF6 bar
+     holding Today & Yesterday AND TODAY'S INCOME: header line 1 is
+     "TODAY • N keys • M Ks", line 2 is "Yesterday N (▼ -76)"; a tap
+     opens BOTH details stacked (the today/yesterday rows, then the
+     per-reseller income rows + TOTAL). The Resellers online row and
+     the 90% strip no longer live on the dashboard — they render in
+     Settings > STATS (renderStatsRows) from the same /api/key-overview
+     payload.
+   - Collapse state is per device + user (localStorage, default
+     collapsed), like the sold-key box. The merged bar is open only
+     when BOTH old keys are '0'; the Main Back landing (item 4, W4)
+     forces both keys to '1', so it still lands collapsed. The old
+     toggleTvyBox / toggleMoneyBox names stay as aliases so existing
+     callers keep working. */
 function tvyCollapsed() {
   try {
     return localStorage.getItem('khp_tvy_' + BODY_USER + '_collapsed') !== '0';
   } catch (e) { return true; } // default collapsed
 }
-function toggleTvyBox() {
-  try {
-    localStorage.setItem('khp_tvy_' + BODY_USER + '_collapsed',
-      tvyCollapsed() ? '0' : '1');
-  } catch (e) {}
-  renderAdminDashRows();
-}
-function renderAdminDashRows() {
-  const el = document.getElementById('dash-admin-rows');
-  if (!el) return;
-  if (!IS_ADMIN) { el.innerHTML = ''; return; }
-  let html = '';
-  if (OV_RESELLERS_ONLINE) {
-    const names = OV_RESELLERS_ONLINE.online || [];
-    html += '<div class="resellers-online-box"><span class="ro-label">Resellers online</span>' +
-      '<span class="ro-val">' + OV_RESELLERS_ONLINE.online_count + ' / ' +
-      OV_RESELLERS_ONLINE.total + (names.length ? ' — ' + esc(names.join(', ')) : '') + '</span></div>';
-  }
-  if (OV_TVY) {
-    const d = (OV_TVY.today || 0) - (OV_TVY.yesterday || 0);
-    const arrow = d > 0 ? '▲ +' + d : (d < 0 ? '▼ ' + d : '— 0');
-    const summary = 'Today ' + (OV_TVY.today || 0) + ' • Yesterday ' +
-      (OV_TVY.yesterday || 0) + ' (' + arrow + ')';
-    const open = !tvyCollapsed();
-    html += '<div class="tvy-wrap"><button type="button" class="tvy-box' + (open ? ' tvy-open' : '') +
-      '" onclick="toggleTvyBox()" aria-expanded="' + open + '">' +
-      '<span class="tvy-main"><span class="tvy-title">Today & Yesterday</span>' +
-      '<span class="tvy-sub">' + summary + '</span></span>' +
-      '<span class="tvy-chev">' + (open ? '▲' : '▼') + '</span></button>';
-    if (open) {
-      html += '<div class="tvy-detail">' +
-        '<div class="tvy-detail-row"><span>Today</span><span>' + (OV_TVY.today || 0) + ' keys</span></div>' +
-        '<div class="tvy-detail-row"><span>Yesterday</span><span>' + (OV_TVY.yesterday || 0) + ' keys</span></div>' +
-        '<div class="tvy-detail-row"><span>Change</span><span>' + arrow + '</span></div>' +
-        '</div>';
-    }
-    html += '</div>';
-  }
-  el.innerHTML = html;
-}
-/* (m) TODAY'S INCOME — admin only, amber box like the sample.
-   Money = preset price x keys created today, NOT cash received
-   (the footnote says so, as sampled). Rows are per reseller in
-   dashboard order; owners with no sales today still show 0.
-   v6.2.26 (item 3): starts COLLAPSED — the bar shows the title +
-   the total Ks; a tap opens the same per-reseller rows as now.
-   Collapse state is per device + user (localStorage, default
-   collapsed), like the sold-key box. */
 function moneyCollapsed() {
   try {
     return localStorage.getItem('khp_tmoney_' + BODY_USER + '_collapsed') !== '0';
   } catch (e) { return true; } // default collapsed
 }
-function toggleMoneyBox() {
-  try {
-    localStorage.setItem('khp_tmoney_' + BODY_USER + '_collapsed',
-      moneyCollapsed() ? '0' : '1');
-  } catch (e) {}
-  renderTodayMoneyBox();
+function todayBarCollapsed() {
+  return tvyCollapsed() && moneyCollapsed();
 }
-function renderTodayMoneyBox() {
-  const el = document.getElementById('today-money-box');
+function toggleTodayBar() {
+  const collapsed = todayBarCollapsed();
+  try {
+    localStorage.setItem('khp_tvy_' + BODY_USER + '_collapsed', collapsed ? '0' : '1');
+    localStorage.setItem('khp_tmoney_' + BODY_USER + '_collapsed', collapsed ? '0' : '1');
+  } catch (e) {}
+  renderAdminDashRows();
+}
+function toggleTvyBox() { toggleTodayBar(); }
+function toggleMoneyBox() { toggleTodayBar(); }
+function renderAdminDashRows() {
+  const el = document.getElementById('dash-admin-rows');
   if (!el) return;
-  if (!IS_ADMIN || !OV_TODAY_MONEY) { el.innerHTML = ''; return; }
-  const m = OV_TODAY_MONEY;
+  if (!IS_ADMIN || (!OV_TVY && !OV_TODAY_MONEY)) { el.innerHTML = ''; return; }
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
-  const open = !moneyCollapsed();
-  let html = '<div class="money-box"><button type="button" class="money-head' + (open ? ' money-open' : '') +
-    '" onclick="toggleMoneyBox()" aria-expanded="' + open + '">' +
-    '<span class="money-title">TODAY\'S INCOME</span>' +
-    '<span class="money-head-right">' +
-    (open ? '' : '<span class="money-head-total">' + fmtKs(m.total_money) + '</span>') +
-    '<span class="money-chev">' + (open ? '▲' : '▼') + '</span></span></button>';
+  const today = (OV_TVY && OV_TVY.today) || (OV_TODAY_MONEY && OV_TODAY_MONEY.total_keys) || 0;
+  const yesterday = (OV_TVY && OV_TVY.yesterday) || 0;
+  const d = today - yesterday;
+  const arrow = d > 0 ? '▲ +' + d : (d < 0 ? '▼ ' + d : '— 0');
+  const open = !todayBarCollapsed();
+  let html = '<div class="today-bar"><button type="button" class="today-bar-head" id="today-bar-head"' +
+    ' onclick="toggleTodayBar()" aria-expanded="' + open + '">' +
+    '<span class="today-bar-main">' +
+    '<span class="today-bar-title">TODAY • ' + today + ' keys' +
+    (OV_TODAY_MONEY ? ' • ' + fmtKs(OV_TODAY_MONEY.total_money) : '') + '</span>' +
+    '<span class="today-bar-sub">Yesterday ' + yesterday + ' (' + arrow + ')</span></span>' +
+    '<span class="today-bar-chev">' + (open ? '▲' : '▼') + '</span></button>';
   if (open) {
-    html += '<div class="money-sub">Admin only - preset price x keys created today</div>';
-    (m.rows || []).forEach(r => {
-      html += '<div class="money-row"><span class="money-name">' + esc(r.short || r.owner) + '</span>' +
-        '<span class="money-mid">' + r.keys + ' key' + (r.keys === 1 ? '' : 's') +
-        ' • ' + r.months + ' mo</span>' +
-        '<span class="money-amt">' + fmtKs(r.money) + '</span></div>';
-    });
-    html += '<div class="money-row money-total"><span class="money-name">TOTAL</span>' +
-      '<span class="money-mid">' + m.total_keys + ' key' + (m.total_keys === 1 ? '' : 's') +
-      ' • ' + m.total_months + ' mo</span>' +
-      '<span class="money-amt">' + fmtKs(m.total_money) + '</span></div>' +
-      '<div class="money-foot">Money = preset price x keys created - not cash received. ' +
-      'A credit key still counts at its preset price.</div>';
+    html += '<div class="today-bar-detail">';
+    if (OV_TVY) {
+      html += '<div class="tvy-detail-row"><span>Today</span><span>' + (OV_TVY.today || 0) + ' keys</span></div>' +
+        '<div class="tvy-detail-row"><span>Yesterday</span><span>' + (OV_TVY.yesterday || 0) + ' keys</span></div>' +
+        '<div class="tvy-detail-row"><span>Change</span><span>' + arrow + '</span></div>';
+    }
+    if (OV_TODAY_MONEY) {
+      const m = OV_TODAY_MONEY;
+      (m.rows || []).forEach(r => {
+        html += '<div class="money-row"><span class="money-name">' + esc(r.short || r.owner) + '</span>' +
+          '<span class="money-mid">' + r.keys + ' key' + (r.keys === 1 ? '' : 's') +
+          ' • ' + r.months + ' mo</span>' +
+          '<span class="money-amt">' + fmtKs(r.money) + '</span></div>';
+      });
+      html += '<div class="money-row money-total"><span class="money-name">TOTAL</span>' +
+        '<span class="money-mid">' + m.total_keys + ' key' + (m.total_keys === 1 ? '' : 's') +
+        ' • ' + m.total_months + ' mo</span>' +
+        '<span class="money-amt">' + fmtKs(m.total_money) + '</span></div>';
+    }
+    html += '</div>';
   }
   html += '</div>';
   el.innerHTML = html;
+}
+/* (m) TODAY'S INCOME — v6.2.27 (item 9a): the income rows now live
+   inside the merged Violet TODAY bar (renderAdminDashRows above),
+   so this renderer only clears the old #today-money-box container.
+   The per-reseller rows, the TOTAL row and the money math are
+   unchanged — only the two captions are gone (item 3). Kept as a
+   function so the Main Back landing + applyOverview callers keep
+   working. */
+function renderTodayMoneyBox() {
+  const el = document.getElementById('today-money-box');
+  if (el) el.innerHTML = '';
 }
 /* (q) reseller dashboard Contact KHP shortcut — opens the
    in-panel Messages thread with the admin (panel contact, as in
@@ -3746,12 +3745,13 @@ function mainBackFromServer(ev) {
      SEC_COLLAPSED all true + the localStorage keys to '1'.
    - TODAY'S SOLD KEYS (own + per-channel + TOTAL): the
      khp_soldkey_ / khp_chsold_ / khp_tsold_ keys to '1'.
-   - Today & Yesterday + TODAY'S INCOME (W1 items 2/3): the
-     khp_tvy_ / khp_tmoney_ keys to '1' — their renderers read
+   - The merged Violet TODAY bar (v6.2.27 item 9a: Today &
+     Yesterday + TODAY'S INCOME in one bar): the khp_tvy_ /
+     khp_tmoney_ keys to '1' — the merged renderer reads
      localStorage at render time, so the re-render in
-     maybeCollapseAllDashboard closes them.
-   - "Keys over 90% used" strip: OV90_OPEN = false (the sample
-     shows the strip closed on landing).
+     maybeCollapseAllDashboard closes it.
+   - "Keys over 90% used" strip (now in Settings > STATS):
+     OV90_OPEN = false.
    Today's Sales boxes are NOT touched: the sales box is not in
    item 4's list, and its own return rule (v6.2.20 item f) owns
    that landing. */
@@ -5320,7 +5320,7 @@ function selectedTier(containerId) {
 }
 async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
-  bindClientListTap(); // v6.2.25 (item d1): triple-tap refresh
+  bindClientListTap(); // v6.2.25 (item d1), v6.2.27: double-tap refresh
   loadMyPresets();
   // v6.2.25 (W4, k/x): the caller's own server label replaces
   // the page header name in THEIR panel only (admin keeps the
@@ -5834,7 +5834,7 @@ async function handleVlessBtn(serverId, name, btn) {
   const card = btn.closest ? btn.closest('.card') : null;
   const row = card ? card.querySelector('.vless-row') : null;
   const n = esc(name).replace(/'/g, "\\'");
-  const noVless = 'This server has no Vless key — ဒီဆာဗာမှာ Vless ကီး မရှိဘူး';
+  const noVless = 'This server has no Vless key';
   btn.disabled = true;
   try {
     const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
@@ -6349,7 +6349,17 @@ async function submitAddKey() {
     // v6.2.26 (item 13): NO auto-copy on create — the create
     // button is just Create; the link stays on the result screen
     // with its own Copy button (templates/server.html #add-result).
-    toast('Key created');
+    // v6.2.27 (item 2): clear the form on SUCCESS only, so the next
+    // Add Key starts empty — a stale name/GB/date/time would leak
+    // into the next key. (Item 4: the old 'Key created' toast is
+    // gone; the result dialog itself is the confirmation.)
+    // Months tier selection is left as-is (a visible choice, not a
+    // hidden stale value). Failed creates never reach here, so the
+    // user keeps what they typed to fix and retry.
+    document.getElementById('add-name').value = '';
+    document.getElementById('add-gb').value = '';
+    document.getElementById('add-date').value = '';
+    document.getElementById('add-time').value = '';
     // v4: the new key appears at the top AT ONCE (Newest sort + NEW badge)
     // — no waiting for a full list re-fetch.
     // v6.1.5: new keys (either protocol) join the MERGED list.
@@ -6662,7 +6672,7 @@ armBackGuard(); // first guard entry, on top of the loaded page
 /* v6.2.10 (item 6): Settings opens on BUTTONS first — six menu
    buttons, one section at a time; the Back arrow on every section
    returns to the menu. */
-const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'auto-lock', 'update']; // v6.2.25 (W3 security; W4 r/x: notice + auto-lock; W5 p: update)
+const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'auto-lock', 'update', 'stats']; // v6.2.25 (W3 security; W4 r/x: notice + auto-lock; W5 p: update); v6.2.27 (item 9b): stats
 function showSettingsMenu() {
   SET_SECTIONS.forEach(n => {
     const s = document.getElementById('set-sec-' + n);
@@ -6681,7 +6691,52 @@ function openSettingsSection(name) {
   });
   // v6.2.25 (W3): the Security section loads its lists when opened.
   if (name === 'security' && typeof loadSecurity === 'function') loadSecurity();
+  // v6.2.27 (item 9b): the STATS section loads its rows when opened.
+  if (name === 'stats' && typeof renderStatsSection === 'function') renderStatsSection();
   window.scrollTo({top: 0});
+}
+/* v6.2.27 (item 9b): Settings > STATS — the Resellers online row
+   and the Keys over 90% used strip, moved off the dashboard. Both
+   rows read the SAME /api/key-overview payload the dashboard uses
+   (admin-only, read-only, no new endpoint); the fetch runs only
+   when the section is opened and the data is not already loaded.
+   The 90% strip keeps its tap behaviour: toggleOver90() opens the
+   same over-90% list as before, rendered into #stats-over90-wrap. */
+async function renderStatsSection() {
+  const ro = document.getElementById('stats-resellers-online');
+  const wrap = document.getElementById('stats-over90-wrap');
+  if (!ro && !wrap) return;
+  if (ro) ro.innerHTML = '<div class="spin">Loading…</div>';
+  if (wrap && !OV_OVER90) wrap.innerHTML = '<div class="spin">Loading…</div>';
+  if (!OV_OVER90 || !OV_RESELLERS_ONLINE) {
+    try {
+      const j = await api('/api/key-overview');
+      if (j.over90) OV_OVER90 = j.over90;
+      if (j.resellers_online) OV_RESELLERS_ONLINE = j.resellers_online;
+      if (j.today_vs_yesterday) OV_TVY = j.today_vs_yesterday;
+      if (j.today_money) OV_TODAY_MONEY = j.today_money;
+    } catch (e) { /* rows render whatever is already loaded */ }
+  }
+  renderStatsRows();
+}
+function renderStatsRows() {
+  const ro = document.getElementById('stats-resellers-online');
+  if (ro) {
+    if (OV_RESELLERS_ONLINE) {
+      const names = OV_RESELLERS_ONLINE.online || [];
+      ro.innerHTML = '<div class="resellers-online-box"><span class="ro-label">Resellers online</span>' +
+        '<span class="ro-val">' + OV_RESELLERS_ONLINE.online_count + ' / ' +
+        OV_RESELLERS_ONLINE.total + (names.length ? ' — ' + esc(names.join(', ')) : '') + '</span></div>';
+    } else {
+      ro.innerHTML = '<div class="muted small">Resellers online unavailable.</div>';
+    }
+  }
+  const wrap = document.getElementById('stats-over90-wrap');
+  if (wrap && OV_OVER90 && !(OV_OVER90.count || 0)) {
+    wrap.innerHTML = '<div class="muted small">Keys over 90% used: 0</div>';
+    return;
+  }
+  renderOver90Strip();
 }
 /* v6.2.10 (item 6): short owner labels for the SERVERS groups — the
    user's own words (KHP / STH / SBH / WWW / DOLLY / MT / X). A
