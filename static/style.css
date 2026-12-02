@@ -165,6 +165,30 @@ body.msg-open .stats { display: none; }
    view is open — the body class is set by openMessages() and
    cleared by closeMessages() / tab swaps. */
 body.msg-open nav.bottom { display: none; }
+/* v6.2.26 (W5, item 16): the SETTINGS page shows ONE blue "‹ Back"
+   button instead of the two pills — "Settings showing inside
+   Settings again is unnatural". The class is set by the template's
+   body_class block on a direct load and toggled by swapMain() /
+   initSettings() / initResellerSettings() on tab swaps (a swap
+   never re-renders <body>). Every OTHER page keeps the pills. */
+nav.bottom .nav-inner.nav-settings-back { display: none; }
+body.settings-page nav.bottom .nav-inner.nav-pills { display: none; }
+body.settings-page nav.bottom .nav-inner.nav-settings-back {
+  display: flex; justify-content: center; }
+.settings-back-btn { flex: 1 1 0; max-width: 220px; min-width: 0;
+  white-space: nowrap; background: #2563EB; color: #fff; border: 0;
+  border-radius: 999px; padding: 12px 18px; font-size: 16px;
+  font-weight: 800; cursor: pointer; }
+/* v6.2.26 (W5, item 18): the notice recipient picker — "All" on
+   its own row, then the contacts in two columns (same layout as
+   the approved samples). Green checkboxes. */
+.notice-picker { display: grid; grid-template-columns: 1fr 1fr;
+  gap: 10px 12px; margin: 6px 0 12px; }
+.notice-picker label { display: flex; align-items: center; gap: 8px;
+  font-size: 16px; font-weight: 800; cursor: pointer; }
+.notice-picker label.notice-pick-all { grid-column: 1 / -1; }
+.notice-picker input[type="checkbox"] { width: 22px; height: 22px;
+  flex: none; accent-color: #22c55e; cursor: pointer; }
 .stat {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -750,6 +774,16 @@ h2.sec-expired { color: #fff; background: var(--red); }
 /* v6.1.1: the arrow is a real 30px SVG (the old ← text glyph rendered
    small and thin) — same blue #38BDF8 as the text. */
 .back-link svg.back-arrow { width: 30px; height: 30px; flex: none; }
+/* v6.2.26 (item 4): the server page's MAIN Back button — a proper
+   solid BLUE button (#2563EB, the same blue as "‹ Back to servers"
+   below), white text. Replaces the old "‹ All servers" text link
+   (the .back-link a rule above is now unused on the server page).
+   Sample: khp-panel-main-back-sample.png. */
+.back-link .main-back-btn {
+  background: #2563EB; color: #fff; border: 0;
+  padding: 10px 18px; font-size: 16px; font-weight: 800;
+  border-radius: 10px;
+}
 /* Bulk Create button: blue outline, next to the green + Add Key */
 .btn.bulk-btn {
   background: transparent; color: #38bdf8;
@@ -1776,13 +1810,12 @@ button, .nav-pill, .sale-badge,
 .move-pick.current .move-hint { color: var(--muted); }
 .move-pick.armed { border-color: #22C55E; background: rgba(34, 197, 94, 0.12); }
 .move-pick.armed .move-hint { color: #22C55E; }
-/* v6.2.25 (item bb1) Key Doctor: full-width Diagnose button under
-   Change Server (row 5), hidden with the grid when the card is
-   collapsed. The result box: one bold verdict line, then one row
-   per check — green ✓ / red ✗ / amber ? (unknown, e.g. the
-   test-connect check, which the panel never performs itself). */
-.diag-btn { width: 100%; margin-top: 8px; }
-.card.client.collapsed .diag-btn { display: none; }
+/* v6.2.25 (item bb1) Key Doctor: the result box — one bold verdict
+   line, then one row per check — green ✓ / red ✗ / amber ?
+   (unknown, e.g. the test-connect check, which the panel never
+   performs itself). v6.2.26 item 7 removed the Diagnose BUTTON
+   (and the Diagnose-button rules); diagnoseKey() and the result-box
+   styles stay, dormant, so it can come back. */
 .diag-box { margin-top: 10px; border: 1px solid var(--border);
   border-radius: 10px; padding: 10px 12px; background: var(--surface2); }
 .card.client.collapsed .diag-box { display: none; }
@@ -1944,13 +1977,14 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .client .cc-grid .show-strip { margin: 0; }
 /* v6.2.25 (items c+d) — "‹ Back to servers" + "↻ Refresh" row under
    the Sort row on the server key page (per the samples): Back is a
-   solid BLUE button (#2563EB, same blue as the key-name box) that
-   grows to fill the row; Refresh is a cyan-outlined pill beside it.
+   solid ORANGE button (#F59E0B, dark text — v6.2.26 item 6, his
+   pick; stands out from all the blues in that area) that grows to
+   fill the row; Refresh is a cyan-outlined pill beside it.
    The <a> Back reuses navTab, so it goes through the SPA swap (and
    the return-memory landing) instead of a full reload. */
 .back-refresh-row { display: flex; gap: 8px; margin-bottom: 12px; }
 .back-refresh-row .back-btn { flex: 1 1 auto; min-width: 0;
-  background: #2563EB; color: #fff; border: 0; text-align: center;
+  background: #F59E0B; color: #0F172A; border: 0; text-align: center;
   text-decoration: none; padding: 10px 6px; font-size: 15px;
   font-weight: 800; border-radius: 10px; }
 .back-refresh-row .refresh-btn { flex: none; background: transparent;
@@ -2020,11 +2054,15 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 
 
 /* ---- v6.2.25 (W4) ---- */
-/* (r) KHP notice banner — solid blue box at the very top of the
-   dashboard (same bold solid-box look as the other boxes). */
-.khp-notice { background: #2563EB; color: #fff; border-radius: 12px;
+/* (r) KHP notice banner — v6.2.26 (W5, item 17): GOLD solid #F59E0B,
+   dark text (his pick B, "Gold Style") — one bar, one colour, both
+   sides (reseller dashboards AND the admin's own notice display).
+   The old blue matched the "Active keys" stat card below it. */
+.khp-notice { background: #F59E0B; color: #1c1005; border-radius: 12px;
   padding: 12px 14px; font-size: 15px; font-weight: 700;
   margin-bottom: 12px; line-height: 1.4; }
+/* v6.2.26 (W5, item 18): a second notice stacks right under the
+   first — same gold bar, same margins. */
 /* (q) the amber 90% warning strip — right under the Down Servers
    strip, same amber as the sample (#F59E0B, dark text). */
 .over90-strip { display: flex; align-items: center; gap: 8px;
@@ -2045,21 +2083,59 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   overflow: hidden; text-overflow: ellipsis; }
 .over90-srv { color: var(--muted); font-size: 13px; flex: none; }
 .over90-pct { color: #F59E0B; flex: none; }
-/* (q) admin extra rows — resellers online + today vs yesterday.
-   Plain two-column rows under the strips, same width as the page. */
-.dash-extra-row { display: flex; align-items: baseline; gap: 8px;
+/* v6.2.26 (item 1): Resellers online — solid GREEN box (#22C55E,
+   dark text #0F172A), same spot under the 90% strip, same width
+   as the page. */
+.resellers-online-box { display: flex; align-items: baseline; gap: 8px;
   flex-wrap: wrap;
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: 10px; padding: 10px 12px; margin-bottom: 8px;
-  font-size: 15px; font-weight: 700; }
-.dash-extra-label { color: var(--muted); flex: none; }
-.dash-extra-val { margin-left: auto; text-align: right;
+  background: #22C55E; color: #0F172A;
+  border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
+  font-size: 16px; font-weight: 800; }
+.ro-label { flex: none; }
+.ro-val { margin-left: auto; text-align: right;
   flex: 1 1 120px; min-width: 0; }
-/* (m) TODAY'S MONEY — solid amber box, exactly the sample's shape:
+/* v6.2.26 (item 3): Today & Yesterday — dark box, title + summary
+   sub-line on the bar, chevron at the right edge; tap toggles the
+   detail rows below (same numbers, broken out). Starts collapsed. */
+.tvy-wrap { margin-bottom: 8px; }
+.tvy-box { display: flex; align-items: center; gap: 8px; width: 100%;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px; font: inherit;
+  color: inherit; text-align: left; cursor: pointer; }
+.tvy-box.tvy-open { border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0; }
+.tvy-main { flex: 1 1 auto; min-width: 0; display: flex;
+  flex-direction: column; gap: 2px; }
+.tvy-title { font-size: 15px; font-weight: 800; }
+.tvy-sub { font-size: 14px; font-weight: 700; color: var(--muted); }
+.tvy-chev { flex: none; font-size: 16px; color: var(--muted); }
+.tvy-detail { background: var(--surface); border: 1px solid var(--border);
+  border-top: 0; border-radius: 0 0 10px 10px;
+  margin: 0; padding: 2px 12px 8px; }
+.tvy-detail-row { display: flex; justify-content: space-between; gap: 8px;
+  padding: 5px 0; font-size: 14px; font-weight: 700; }
+.tvy-detail-row span:first-child { color: var(--muted); }
+/* (m) TODAY'S INCOME — solid amber box, exactly the sample's shape:
    dark text on #F59E0B, rows name / keys • months / amount, TOTAL
    row with a top rule, footnote under the box. */
 .money-box { background: #F59E0B; color: #1c1005; border-radius: 16px;
   padding: 14px 16px 12px; margin-bottom: 12px; }
+/* v6.2.26 (item 3): the income header is the tap target — collapsed
+   it shows title + total Ks + ▼; open it shows title + ▲ and the
+   per-reseller rows follow below. The header title is 18px (1px
+   under the old static 19px title) so title + total + chevron fit
+   one line at 360px. Total + chevron ride in one right group
+   (margin-left auto) so a very large total wraps as a unit to line
+   2 instead of stranding the chevron alone. */
+.money-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  width: 100%;
+  background: none; border: 0; padding: 0; margin: 0; font: inherit;
+  color: inherit; text-align: left; cursor: pointer; }
+.money-head .money-title { flex: none; font-size: 18px; }
+.money-head-right { margin-left: auto; display: flex; align-items: baseline;
+  gap: 8px; flex: none; }
+.money-head-total { font-size: 15px; font-weight: 800; }
+.money-chev { flex: none; font-size: 15px; font-weight: 800; }
 .money-title { font-size: 19px; font-weight: 800; letter-spacing: .02em; }
 .money-sub { font-size: 13px; font-weight: 700; opacity: .75;
   margin-bottom: 8px; }
@@ -2074,8 +2150,6 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   margin-top: 8px; line-height: 1.4; }
 /* (q) reseller Contact KHP shortcut on the dashboard. */
 .reseller-contact-btn { margin-bottom: 12px; }
-/* (w) per-user note line on a dashboard server row. */
-.srv-note { font-style: italic; }
 /* (k) reseller server-names editor rows: canonical name left,
    the caller's label input right. */
 .rs-srv-row { display: flex; align-items: center; gap: 10px;
@@ -2084,3 +2158,64 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   font-size: 15px; font-weight: 700; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; }
 .rs-srv-input { flex: 1 1 60%; min-width: 0; }
+
+/* ---- v6.2.26 (W4, items 8/9/12/13/14) ---- */
+/* (8) Collapsed-card pills — SAME fixed width (84px, as the old
+   .badges rule) + centred text, inside the collapsed card's
+   .cc-grid cells only. box-sizing: border-box so the 84px is the
+   TOTAL rendered width whatever the pill's padding is (status
+   3px 9px, online 3px 10px, life 3px 9px would otherwise differ
+   by 2px). The expanded card's .badges rule (~772) is untouched.
+   The cells are flex containers, so the spans are blockified
+   flex items and the width applies. */
+.client .cc-status .status,
+.client .cc-online .pill-online,
+.client .cc-online .pill-offline,
+.client .cc-life .pill-life,
+.client .cc-life .pill-moved {
+  width: 84px; box-sizing: border-box; flex: none; text-align: center;
+}
+/* (9) Show / Hide — ONE solid colour: GOLD #F59E0B, dark text
+   #1c1005 (his pick), for both. This rule sits last so it wins
+   over the ghost .btn styling and the old white-text .show-strip
+   rule (~1688). The hover override keeps the gold on hover
+   (the generic .btn.ghost:hover would recolour the text). */
+.card.client .show-strip,
+.card.client .hide-btn {
+  background: #F59E0B; color: #1c1005; border: 0;
+}
+.card.client .show-strip:hover,
+.card.client .hide-btn:hover {
+  background: #F59E0B; color: #1c1005; border-color: #F59E0B;
+}
+/* (12/14) Open card — Hide lives in Show's exact spot: the
+   .cc-hide cell takes the grid's "show" area (bottom-right, on
+   the usage-bar row, under the 1Month badge). Same pill shape as
+   Show (7px 14px, 13px bold, full rounding). */
+.client .cc-hide { grid-area: show; display: flex; justify-content: flex-end; }
+.card.client .hide-btn { padding: 7px 14px; font-size: 13px;
+  font-weight: 700; border-radius: 999px; }
+/* (14) Open card — the exp line is the SAME size and font as the
+   GB line above it: 15px bold MUTED grey (var(--muted), #94A3B8
+   in dark mode), NEVER white, nothing bigger. The GB cell
+   (.cc-gb) already is 15px bold muted. Applies to the OPEN card
+   only; the collapsed card keeps its small exp line. */
+.client .cc-grid.open-grid .cc-exp.exp-big {
+  font-size: 15px; font-weight: 700; color: var(--muted);
+}
+/* (13) Delete — full-width SOLID red #EF4444, white text, under
+   Change Server. Hidden with the grid when the card is collapsed.
+   The armed ("Sure?") state keeps the same solid red: armOrRun
+   only swaps the label, never the class. */
+.delete-btn { display: block; width: 100%; margin-top: 8px;
+  padding: 10px 6px; font-size: 15px; font-weight: 800;
+  color: #fff; background: #EF4444; border: 0; border-radius: 10px;
+  cursor: pointer; }
+.delete-btn:hover { background: #EF4444; color: #fff; }
+.card.client.collapsed .delete-btn { display: none; }
+/* (13) Vless-W / Vless-X row — inline row under the actions grid,
+   two equal copy buttons. Hidden until handleVlessBtn fills it,
+   and hidden with the grid when the card is collapsed. */
+.vless-row { display: flex; gap: 8px; margin-top: 8px; }
+.vless-row .btn { flex: 1 1 0; min-width: 0; }
+.card.client.collapsed .vless-row { display: none; }
