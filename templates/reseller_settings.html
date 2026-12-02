@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% set nav='settings' %}
+{% block body_class %}settings-page{% endblock %}
 {% block title %}Settings — KHP Panel{% endblock %}
 {% block content %}
 {# v6.2.15 (item 12): the RESELLER Settings page — ONLY what a
@@ -40,6 +41,26 @@
   <div class="muted small" id="rs-server-names-msg" style="margin-top:8px"></div>
 </div>
 {# v6.2.25 (W4, k) — END W4 BLOCK #}
+
+{# v6.2.26 (W5, item 18): "My notice" — the reseller's own notice,
+   same editor as the admin's (textarea + Save / Clear, 500 chars).
+   The picker offers ONLY the reseller's can_message contacts (KHP
+   only for X / STH / MT; KHP + peers for SBH / WWW / MK). KHP is
+   NOT forced: untick KHP and the admin sees nothing. Filled by
+   loadMyNotice() (initResellerSettings). #}
+<div class="card" style="margin-bottom:14px">
+  <h3 style="margin-bottom:4px">My notice</h3>
+  <p class="muted small">Shown at the top of the dashboard of the people you pick below — and yours, as posted.</p>
+  <label>Send to:</label>
+  <div id="my-notice-picker"><div class="spin">Loading…</div></div>
+  <label>Notice</label>
+  <textarea id="my-notice-text" rows="3" maxlength="500" placeholder="e.g. Server update tonight at 10pm — keys keep working."></textarea>
+  <div style="height:12px"></div>
+  <button class="btn block" onclick="saveMyNotice()">Save notice</button>
+  <div style="height:8px"></div>
+  <button class="btn ghost block" onclick="clearMyNotice()">Clear notice</button>
+  <div class="muted small" id="my-notice-msg" style="margin-top:8px"></div>
+</div>
 
 <div class="card" style="margin-bottom:14px">
   <h3 style="margin-bottom:4px">My prices</h3>
@@ -107,12 +128,14 @@
     <button type="button" class="btn ghost" onclick="copyText(document.getElementById('tfa-codes').textContent, 'Recovery codes copied')">Copy recovery codes</button>
   </div>
   <div class="row" style="margin-top:10px">
+    <input id="tfa-pw" type="password" placeholder="Your password (to turn off / new codes)" autocomplete="current-password" style="flex:1">
+  </div>
+  <div class="row" style="margin-top:10px">
     <button class="btn ghost" onclick="setupTfa()">Set up two-factor</button>
     <button class="btn ghost" onclick="disableTfa()">Turn off</button>
   </div>
   <div class="row" style="margin-top:10px">
-    <input id="tfa-pw" type="password" placeholder="Your password (to turn off / new codes)" autocomplete="current-password" style="flex:1">
-    <button class="btn ghost" onclick="regenRecoveryCodes()">New recovery codes</button>
+    <button class="btn ghost block" onclick="regenRecoveryCodes()">New recovery codes</button>
   </div>
   <div class="muted small" id="tfa-msg" style="margin-top:8px"></div>
 </div>
