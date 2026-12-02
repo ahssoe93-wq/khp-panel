@@ -2,9 +2,10 @@
 {% set nav='servers' %}
 {% block title %}Servers — KHP Panel{% endblock %}
 {% block content %}
-{# v6.2.25 (W4, r): KHP notice — admin posts it, resellers (and the
-   admin, as posted) see it at the top of the dashboard. Filled by
-   app.js renderNotice() from /api/notice; empty when no notice. #}
+{# v6.2.25 (W4, r) + v6.2.26 (W5, item 18): notices — the admin
+   notice (when addressed to the caller) + reseller notices
+   addressed to the caller. Filled by app.js renderNotice() from
+   /api/notices; empty when no notice. Each bar is gold. #}
 <div id="khp-notice-box"></div>
 <div class="stats">
   <div class="stat stat-green"><b class="stat-green" id="stat-servers">–</b><span>Servers online</span></div>
@@ -27,10 +28,10 @@
    the Down Servers strip (renderOver90Strip, admin only). #}
 <div id="over90-strip-wrap"></div>
 <div id="down-banner"></div>
-{# v6.2.25 (W4, q/m): admin dashboard rows — the resellers-online
-   + today-vs-yesterday row (renderAdminDashRows), then the amber
-   TODAY'S MONEY box (renderTodayMoneyBox, admin only). Both are
-   filled by app.js from /api/key-overview. #}
+{# v6.2.25 (W4, q/m): admin dashboard rows — the green
+   resellers-online box + Today & Yesterday box (renderAdminDashRows),
+   then the amber TODAY'S INCOME box (renderTodayMoneyBox, admin only).
+   Both are filled by app.js from /api/key-overview. #}
 <div id="dash-admin-rows"></div>
 <div id="today-money-box"></div>
 <div class="muted small" id="last-checked" style="margin-bottom:4px"></div>
