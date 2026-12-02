@@ -3,7 +3,12 @@
 {% set nav='servers' %}
 {% block title %}{{ server.name }} — KHP Panel{% endblock %}
 {% block content %}
-<p class="back-link"><a href="{{ url_for('dashboard') }}" onclick="return navTab(this, event)"><svg class="back-arrow" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#38BDF8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5 L8 12 L15 19"/></svg><span>All servers</span></a></p>
+{# v6.2.26 (item 4): the MAIN Back button — a proper solid BLUE
+   "‹ Back" button only (no more text link at the top). Tapping
+   it lands on the ORIGINAL dashboard top with ALL sections forced
+   closed (mainBackFromServer); the bottom "‹ Back to servers"
+   button below keeps its own destination (the country group). #}
+<p class="back-link"><button type="button" class="btn main-back-btn" onclick="mainBackFromServer()">‹ Back</button></p>
 <div class="card">
   <div class="row">
     <div class="flag">{{ flag(server.country) }}</div>
@@ -13,17 +18,6 @@
     </div>
     <span class="dot" id="srv-dot"></span>
   </div>
-</div>
-
-{# v6.2.25 (W4, w): per-user server note — only YOU see your note
-   (a reseller's note never shows on the Admin's panel and vice
-   versa). Saved to /api/me/server-notes by saveServerNote(). #}
-<div class="card" id="srv-note-card" style="margin-bottom:16px">
-  <label style="margin-top:0">Server note (only you see this)</label>
-  <input id="srv-note-input" type="text" maxlength="500" placeholder="e.g. Mytel slow at night" autocomplete="off">
-  <div style="height:10px"></div>
-  <button class="btn block" onclick="saveServerNote()">Save note</button>
-  <div class="muted small" id="srv-note-msg" style="margin-top:8px"></div>
 </div>
 
 <div class="row" style="margin-bottom:16px">
@@ -58,9 +52,11 @@
 {# v6.2.25 (items c+d): "‹ Back to servers" (C -> B only, never
    straight to A — the return-memory landing in app.js does the
    work) beside "↻ Refresh" (same real re-fetch as triple-tap).
-   The top "‹ All servers" link above still goes to A, as before. #}
+   v6.2.26 (item 10): backToServersFromServer clears the expanded
+   key cards first, then the same SPA trip to the dashboard; the
+   top Main Back button above goes to A instead (all closed). #}
 <div class="back-refresh-row">
-  <a class="btn back-btn" href="/dashboard" onclick="return navTab(this, event)">‹ Back to servers</a>
+  <a class="btn back-btn" href="/dashboard" onclick="return backToServersFromServer(event)">‹ Back to servers</a>
   <button type="button" class="btn ghost refresh-btn" id="refresh-keys-btn" onclick="refreshServerKeys(this)">↻ Refresh</button>
 </div>
 <div id="client-list"><div class="spin">Loading keys…</div></div>
