@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% set nav='settings' %}
+{% block body_class %}settings-page{% endblock %}
 {% block title %}Settings — KHP Panel
 {# v6.2.25 (item p): in-panel update — backup first, then the
    installer runs detached and the panel restarts. Admin only
@@ -24,7 +25,7 @@
   <div class="set-menu">
     <button type="button" class="set-menu-btn set-m-servers" onclick="openSettingsSection('servers')">SERVERS <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-add" onclick="openSettingsSection('add-server')">ADD A SERVER <span>›</span></button>
-    <button type="button" class="set-menu-btn set-m-users" onclick="openSettingsSection('users')">USERS <span>›</span></button>
+    <button type="button" class="set-menu-btn set-m-users" onclick="openSettingsSection('users')">RESELLERS <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-adduser" onclick="openSettingsSection('add-reseller')">ADD A RESELLER <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-backup" onclick="openSettingsSection('backup')">BACKUP AND CLEAN UP <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-import" onclick="openSettingsSection('import')">IMPORT SERVER IN BULK <span>›</span></button>
@@ -91,7 +92,7 @@
    their own username + password and sees only their own servers. #}
 <div id="set-sec-users" class="set-sec" style="display:none">
   <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
-  <h2 class="sec sec-find">Users</h2>
+  <h2 class="sec sec-find">Resellers</h2>
   <div id="users-list"><div class="spin">Loading…</div></div>
 </div>
 
@@ -143,7 +144,12 @@
   <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
   <h2 class="sec">KHP notice</h2>
   <div class="card">
-    <p class="muted small">Shown at the top of every reseller's dashboard (and yours, as posted). Leave it empty and save to clear it.</p>
+    <p class="muted small">Shown at the top of every reseller's dashboard you pick below (and yours, as posted). Leave it empty and save to clear it.</p>
+    {# v6.2.26 (W5, item 18): recipient picker — All (everyone) or
+       individual resellers. Filled by loadNoticeAdmin() from
+       /api/messages/peers; "All" ticks every reseller. #}
+    <label>Send to:</label>
+    <div id="notice-picker"><div class="spin">Loading…</div></div>
     <label>Notice</label>
     <textarea id="notice-text" rows="3" maxlength="500" placeholder="e.g. Panel update tonight at 10pm — keys keep working."></textarea>
     <div style="height:12px"></div>
@@ -225,12 +231,14 @@
       <button type="button" class="btn ghost" onclick="copyText(document.getElementById('tfa-codes').textContent, 'Recovery codes copied')">Copy recovery codes</button>
     </div>
     <div class="row" style="margin-top:10px">
+      <input id="tfa-pw" type="password" placeholder="Your password (to turn off / new codes)" autocomplete="current-password" style="flex:1">
+    </div>
+    <div class="row" style="margin-top:10px">
       <button class="btn ghost" onclick="setupTfa()">Set up two-factor</button>
       <button class="btn ghost" onclick="disableTfa()">Turn off</button>
     </div>
     <div class="row" style="margin-top:10px">
-      <input id="tfa-pw" type="password" placeholder="Your password (to turn off / new codes)" autocomplete="current-password" style="flex:1">
-      <button class="btn ghost" onclick="regenRecoveryCodes()">New recovery codes</button>
+      <button class="btn ghost block" onclick="regenRecoveryCodes()">New recovery codes</button>
     </div>
     <div class="muted small" id="tfa-msg" style="margin-top:8px"></div>
   </div>
