@@ -59,7 +59,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.25"
+APP_VERSION = "6.2.26"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1921,31 +1921,119 @@ def set_idle_timeout_minutes(username, minutes):
     meta_set("idle_timeout_%s" % username, str(int(minutes)))
 
 
-# KHP notice (r): ONE notice, stored in meta as JSON
-# {"text": str, "updated_at": epoch, "posted_by": username}.
-# Empty text = no notice. meta keeps it in the backed-up DB.
-def notice_get():
+# KHP notice (r) + v6.2.26 (W5, item 18): per-user notices with a
+# recipient picker. The admin notice lives in meta "khp_notice";
+# each reseller's own notice lives in "reseller_notice_<username>".
+# JSON: {"text": str, "updated_at": epoch, "posted_by": username,
+# "recipients": [usernames] | None}. recipients None = legacy / all
+# (everyone the writer can message); a list is resolved at SAVE
+# time — "all" expands to the writer's current can_message
+# contacts. Visibility is enforced server-side: a caller sees a
+# notice only when they wrote it, or their username is in
+# recipients, or recipients is None (all).
+def _notice_meta_key(username):
+    return "khp_notice" if username == "admin" else \
+        "reseller_notice_%s" % username
+
+
+def _notice_short_label(username):
+    """Short poster label for a notice bar / picker: KHP for the
+    admin, else the username with trailing digits stripped (sbh04
+    -> SBH, www93 -> WWW, mk10 -> MK, mt95 -> MT, xxx09 -> X)."""
+    if username == "admin":
+        return "KHP"
+    if username == "xxx09":
+        return "X"
+    return re.sub(r"\d+$", "", username).upper() or username.upper()
+
+
+def notice_get_for(username):
     try:
-        raw = meta_get("khp_notice")
+        raw = meta_get(_notice_meta_key(username))
         d = json.loads(raw) if raw else {}
     except (TypeError, ValueError):
         d = {}
     text = (d.get("text") or "").strip()
     if not text:
         return {"text": "", "updated_at": 0, "posted_by": ""}
+    recips = d.get("recipients")
+    if recips is not None and not isinstance(recips, list):
+        recips = None
     return {"text": text, "updated_at": d.get("updated_at") or 0,
-            "posted_by": d.get("posted_by") or ""}
+            "posted_by": d.get("posted_by") or username,
+            "recipients": recips}
 
 
-def notice_set(text, posted_by):
+def notice_get():
+    return notice_get_for("admin")
+
+
+def _resolve_notice_recipients(writer, recipients):
+    """Validate + resolve the recipients the writer picked.
+    recipients: "all" (or None) -> the writer's current can_message
+    contacts; a list -> kept only where the writer may message that
+    user (server-side, never trusting the request). Returns the
+    concrete list to store."""
+    contacts = [u["username"] for u in list_users()
+                if u["username"] != writer
+                and can_message(writer, u["username"])]
+    if recipients is None or recipients == "all":
+        return list(contacts)
+    if not isinstance(recipients, list):
+        return list(contacts)
+    allowed = set(contacts)
+    return [r for r in recipients
+            if isinstance(r, str) and r in allowed]
+
+
+def notice_set_for(username, text, posted_by, recipients=None):
     text = (text or "").strip()
+    key = _notice_meta_key(username)
     if not text:
-        meta_set("khp_notice", json.dumps({"text": ""}))
+        meta_set(key, json.dumps({"text": ""}))
         return {"text": "", "updated_at": 0, "posted_by": ""}
     d = {"text": text, "updated_at": int(time.time()),
-         "posted_by": posted_by}
-    meta_set("khp_notice", json.dumps(d))
+         "posted_by": posted_by,
+         "recipients": _resolve_notice_recipients(posted_by, recipients)}
+    meta_set(key, json.dumps(d))
     return d
+
+
+def notice_set(text, posted_by, recipients=None):
+    return notice_set_for("admin", text, posted_by, recipients)
+
+
+def _notice_visible_to(notice, writer, viewer):
+    if viewer == writer:
+        return True
+    recips = notice.get("recipients")
+    if recips is None:
+        return True  # legacy notice: everyone
+    return viewer in recips
+
+
+def visible_notices_for(viewer):
+    """Every notice the caller may see, admin's first, then newest
+    first. The writer's own notices carry their recipients (so the
+    editor can restore the picker); anyone else's never do — the
+    recipient list is the writer's business, not the reader's."""
+    writers = ["admin"] + [u["username"] for u in list_users()
+                           if u["username"] != "admin"]
+    out, rest = [], []
+    for w in writers:
+        n = notice_get_for(w)
+        if not n.get("text"):
+            continue
+        if not _notice_visible_to(n, w, viewer):
+            continue
+        item = {"text": n["text"], "updated_at": n["updated_at"],
+                "posted_by": n["posted_by"],
+                "posted_by_label": _notice_short_label(n["posted_by"])}
+        if viewer == w:
+            item["recipients"] = n.get("recipients")
+        (out if w == "admin" else rest).append(item)
+    rest.sort(key=lambda x: x["updated_at"], reverse=True)
+    return out + rest
 
 
 # Today's-money price (m): the Outline preset price for a duration
@@ -6630,26 +6718,78 @@ def api_my_auto_lock():
 @app.route("/api/notice")
 @login_required
 def api_notice():
-    """KHP notice (r): the current notice for every logged-in user
-    (admin and resellers alike — the admin sees it as posted)."""
-    return jsonify({"ok": True, "notice": notice_get()})
+    """KHP notice (r): the admin notice AS POSTED — but only to a
+    caller entitled to see it (the writer, a listed recipient, or
+    everyone when recipients is all/legacy). A reseller the admin
+    did not pick gets an empty notice, never the text."""
+    me = current_user()
+    n = notice_get()
+    if n.get("text") and not _notice_visible_to(n, "admin",
+                                               me["username"]):
+        n = {"text": "", "updated_at": 0, "posted_by": ""}
+    return jsonify({"ok": True, "notice": n})
 
 
 @app.route("/api/notice", methods=["PUT"])
 @login_required
 @require_admin
 def api_notice_put():
-    """Admin posts / edits / clears the notice. {text} — empty text
-    clears it. Max 500 characters."""
+    """Admin posts / edits / clears the notice. {text, recipients} —
+    empty text clears it. Max 500 characters. recipients is "all"
+    (default — every reseller) or a list of reseller usernames;
+    anything else is rejected. The existing notice keeps working
+    as recipients=all by default."""
     data = request.get_json(force=True, silent=True) or {}
     text = data.get("text")
     if not isinstance(text, str):
         return jsonify({"ok": False, "error": "text must be text"}), 400
     if len(text.strip()) > 500:
         return jsonify({"ok": False, "error": "notice too long"}), 400
+    recipients = data.get("recipients", "all")
+    if (recipients is not None and recipients != "all"
+            and not isinstance(recipients, list)):
+        return jsonify({"ok": False,
+                        "error": "recipients must be 'all' or a list"}), 400
     return jsonify({"ok": True,
                     "notice": notice_set(
-                        text, current_user()["username"])})
+                        text, current_user()["username"], recipients)})
+
+
+@app.route("/api/notices")
+@login_required
+def api_notices():
+    """v6.2.26 (W5, item 18): every notice the CALLER may see — the
+    admin notice (when addressed to them) plus reseller notices
+    addressed to them. Server-enforced from the session: a caller
+    only ever receives notices they wrote, or that list them."""
+    me = current_user()
+    return jsonify({"ok": True,
+                    "notices": visible_notices_for(me["username"])})
+
+
+@app.route("/api/me/notice", methods=["PUT"])
+@login_required
+def api_my_notice_put():
+    """v6.2.26 (W5, item 18): the caller saves their OWN notice.
+    {text, recipients: "all" | [usernames]} — empty text clears it.
+    Max 500 characters. Recipients are validated server-side
+    against the caller's can_message contacts; nobody else's notice
+    can be touched (the username always comes from the session)."""
+    me = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    text = data.get("text")
+    if not isinstance(text, str):
+        return jsonify({"ok": False, "error": "text must be text"}), 400
+    if len(text.strip()) > 500:
+        return jsonify({"ok": False, "error": "notice too long"}), 400
+    recipients = data.get("recipients", "all")
+    if (recipients is not None and recipients != "all"
+            and not isinstance(recipients, list)):
+        return jsonify({"ok": False,
+                        "error": "recipients must be 'all' or a list"}), 400
+    return jsonify({"ok": True,
+                    "notice": notice_set_for(
+                        me["username"], text, me["username"], recipients)})
 
 
 @app.route("/api/messages/unread")
