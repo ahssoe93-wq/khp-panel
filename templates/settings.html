@@ -36,6 +36,9 @@
     <button type="button" class="set-menu-btn set-m-notice" onclick="openSettingsSection('notice')">KHP NOTICE <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-autolock" onclick="openSettingsSection('auto-lock')">AUTO-LOCK <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-update" onclick="openSettingsSection('update')">PANEL UPDATE <span>›</span></button>
+    {# v6.2.27 (item 9b): STATS — Resellers online + Keys over 90%
+       used, moved off the dashboard. #}
+    <button type="button" class="set-menu-btn set-m-stats" onclick="openSettingsSection('stats')">STATS <span>›</span></button>
     {# v6.2.25 (W4, r/x) — END W4 BLOCK #}
   </div>
 </div>
@@ -176,6 +179,18 @@
   </div>
 </div>
 {# v6.2.25 (W4, r/x) — END W4 BLOCK #}
+
+{# v6.2.27 (item 9b): STATS — Resellers online + Keys over 90%
+   used, moved off the dashboard. Rows are filled by
+   renderStatsSection()/renderStatsRows() in app.js from the same
+   /api/key-overview payload the dashboard uses; the 90% strip
+   keeps its tap (toggleOver90) and opens the same list. #}
+<div id="set-sec-stats" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec">Stats</h2>
+  <div id="stats-resellers-online" style="margin-bottom:12px"><div class="spin">Loading…</div></div>
+  <div id="stats-over90-wrap"></div>
+</div>
 
 {# v6: bulk server import — paste a JSON array of servers. #}
 <div id="set-sec-import" class="set-sec" style="display:none">
