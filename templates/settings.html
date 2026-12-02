@@ -167,8 +167,9 @@
   <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
   <h2 class="sec">Auto-lock</h2>
   <div class="card">
-    <p class="muted small">Log out automatically after this long with no tap or key press. The server enforces it too, so closing the tab early is not needed.</p>
+    <p class="muted small">Log out automatically after this long with no tap or key press. The server enforces it too, so closing the tab early is not needed. Choose Off to never log out automatically.</p>
     <div class="chips" id="autolock-pills">
+      <button type="button" class="chip-btn auto-lock-pill" data-minutes="0" onclick="setAutoLockPill(0)">Off</button>
       <button type="button" class="chip-btn auto-lock-pill" data-minutes="15" onclick="setAutoLockPill(15)">15 minutes</button>
       <button type="button" class="chip-btn auto-lock-pill" data-minutes="30" onclick="setAutoLockPill(30)">30 minutes</button>
       <button type="button" class="chip-btn auto-lock-pill" data-minutes="60" onclick="setAutoLockPill(60)">60 minutes</button>
