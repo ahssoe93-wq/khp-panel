@@ -556,7 +556,18 @@ nav.bottom a.on { color: var(--emerald); font-weight: 700; }
    360px (12px font under 560px); labels never wrap or overflow.
    v6.1.12: Vless-XHTTP renamed Vless-X (truncated in narrow cards). */
 .actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
-.actions .btn { min-width: 0; padding: 7px 6px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* v6.2.27 (item 6): the six grid buttons (Outline | Vless |
+   Sub-info / Renew | Edit | Disable) get a thin BLUE frame
+   (#2563EB, the panel blue — same as Change Server / Active pill).
+   Dark fill + white text UNCHANGED (ghost buttons). While the
+   finger is down (:active) the frame turns GREEN (#22C55E), then
+   back to blue on release. Change Server (solid blue) and Delete
+   (solid red) are NOT touched. Applies to BOTH 3X-UI and Marzban
+   cards — they share this .actions grid and there is no
+   per-protocol override. No light-theme override exists for
+   .actions .btn; #2563EB reads on white cards too. */
+.actions .btn { min-width: 0; padding: 7px 6px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-color: #2563EB; }
+.actions .btn:active { border-color: #22C55E; }
 @media (max-width: 560px) { .actions .btn { font-size: 12px; } }
 .btn.sm { padding: 7px 14px; font-size: 14px; border-radius: 18px; }
 .btn.sm.red { color: var(--red); border-color: rgba(239,68,68,.5); }
@@ -1245,6 +1256,8 @@ nav.bottom a.nav-circle { flex: none; width: 64px; height: 64px;
 .set-m-backup { background: #3B82F6; color: #fff; }
 .set-m-import { background: #F97316; color: #431407; }
 .set-m-update { background: #EC4899; color: #fff; }
+/* v6.2.27 (item 9b): STATS menu button — teal, unused by the others. */
+.set-m-stats { background: #14B8A6; color: #042F2E; }
 .set-back { margin-bottom: 4px; }
 /* ITEM 6 — owner groups inside SERVERS, per-reseller rows inside
    USERS. KHP (admin) starts open, the rest collapsed; a chevron
@@ -2054,15 +2067,31 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 
 
 /* ---- v6.2.25 (W4) ---- */
-/* (r) KHP notice banner — v6.2.26 (W5, item 17): GOLD solid #F59E0B,
-   dark text (his pick B, "Gold Style") — one bar, one colour, both
-   sides (reseller dashboards AND the admin's own notice display).
-   The old blue matched the "Active keys" stat card below it. */
-.khp-notice { background: #F59E0B; color: #1c1005; border-radius: 12px;
-  padding: 12px 14px; font-size: 15px; font-weight: 700;
+/* (r) KHP notice banner — v6.2.27 (item 10): WHITE card (his pick,
+   approved from the sample), dark navy text, thick VIOLET #8B5CF6
+   stripe down the left edge + violet "!" badge, violet "KHP
+   notice:" label, message dark bold, second line muted grey, thin
+   violet border so the white does not bleed into the page. Taller
+   bar, bigger text than the old gold bar. One card, one look, both
+   sides (reseller dashboards AND the admin's own notice display —
+   same .khp-notice component). White + dark text reads on the
+   light theme too, no light override needed. Replaces the v6.2.26
+   gold bar. */
+.khp-notice { display: flex; align-items: flex-start; gap: 12px;
+  background: #FFFFFF; color: #0F172A; border: 1px solid #8B5CF6;
+  border-left: 6px solid #8B5CF6; border-radius: 12px;
+  padding: 16px 14px; font-size: 17px; font-weight: 700;
   margin-bottom: 12px; line-height: 1.4; }
+.khp-notice-badge { flex: none; width: 28px; height: 28px;
+  border-radius: 50%; background: #8B5CF6; color: #FFFFFF;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 18px; font-weight: 800; line-height: 1; }
+.khp-notice-body { flex: 1 1 auto; min-width: 0; }
+.khp-notice-label { color: #8B5CF6; font-weight: 800; }
+.khp-notice-line2 { display: block; color: #64748B;
+  font-size: 14px; font-weight: 600; margin-top: 4px; }
 /* v6.2.26 (W5, item 18): a second notice stacks right under the
-   first — same gold bar, same margins. */
+   first — same white card, same margins. */
 /* (q) the amber 90% warning strip — right under the Down Servers
    strip, same amber as the sample (#F59E0B, dark text). */
 .over90-strip { display: flex; align-items: center; gap: 8px;
@@ -2094,51 +2123,32 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .ro-label { flex: none; }
 .ro-val { margin-left: auto; text-align: right;
   flex: 1 1 120px; min-width: 0; }
-/* v6.2.26 (item 3): Today & Yesterday — dark box, title + summary
-   sub-line on the bar, chevron at the right edge; tap toggles the
-   detail rows below (same numbers, broken out). Starts collapsed. */
-.tvy-wrap { margin-bottom: 8px; }
-.tvy-box { display: flex; align-items: center; gap: 8px; width: 100%;
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: 10px; padding: 10px 12px; font: inherit;
-  color: inherit; text-align: left; cursor: pointer; }
-.tvy-box.tvy-open { border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0; }
-.tvy-main { flex: 1 1 auto; min-width: 0; display: flex;
+/* v6.2.27 (item 9a): the merged TODAY bar — ONE Violet #8B5CF6 bar
+   (white text) holding Today & Yesterday + TODAY'S INCOME. Header
+   line 1 "TODAY • N keys • M Ks", line 2 "Yesterday N (▼ -76)";
+   tap toggles the detail rows below (same numbers, broken out,
+   then the per-reseller income rows + TOTAL). Starts collapsed.
+   The old dark tvy box and amber money box are gone; the
+   .tvy-detail-row / .money-row classes are reused inside it. */
+.today-bar { background: #8B5CF6; color: #fff; border-radius: 16px;
+  padding: 14px 16px 12px; margin-bottom: 12px; }
+.today-bar-head { display: flex; align-items: center; gap: 8px;
+  width: 100%; background: none; border: 0; padding: 0; margin: 0;
+  font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.today-bar-main { flex: 1 1 auto; min-width: 0; display: flex;
   flex-direction: column; gap: 2px; }
-.tvy-title { font-size: 15px; font-weight: 800; }
-.tvy-sub { font-size: 14px; font-weight: 700; color: var(--muted); }
-.tvy-chev { flex: none; font-size: 16px; color: var(--muted); }
-.tvy-detail { background: var(--surface); border: 1px solid var(--border);
-  border-top: 0; border-radius: 0 0 10px 10px;
-  margin: 0; padding: 2px 12px 8px; }
+.today-bar-title { font-size: 18px; font-weight: 800; letter-spacing: .02em; }
+.today-bar-sub { font-size: 14px; font-weight: 700; opacity: .9; }
+.today-bar-chev { flex: none; font-size: 16px; font-weight: 800; }
+.today-bar-detail { margin-top: 10px; border-top: 2px solid rgba(255,255,255,.35);
+  padding-top: 8px; }
+.today-bar .tvy-detail-row span:first-child { color: rgba(255,255,255,.85); }
+.today-bar .money-total { border-top-color: #fff; }
 .tvy-detail-row { display: flex; justify-content: space-between; gap: 8px;
   padding: 5px 0; font-size: 14px; font-weight: 700; }
-.tvy-detail-row span:first-child { color: var(--muted); }
-/* (m) TODAY'S INCOME — solid amber box, exactly the sample's shape:
-   dark text on #F59E0B, rows name / keys • months / amount, TOTAL
-   row with a top rule, footnote under the box. */
-.money-box { background: #F59E0B; color: #1c1005; border-radius: 16px;
-  padding: 14px 16px 12px; margin-bottom: 12px; }
-/* v6.2.26 (item 3): the income header is the tap target — collapsed
-   it shows title + total Ks + ▼; open it shows title + ▲ and the
-   per-reseller rows follow below. The header title is 18px (1px
-   under the old static 19px title) so title + total + chevron fit
-   one line at 360px. Total + chevron ride in one right group
-   (margin-left auto) so a very large total wraps as a unit to line
-   2 instead of stranding the chevron alone. */
-.money-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
-  width: 100%;
-  background: none; border: 0; padding: 0; margin: 0; font: inherit;
-  color: inherit; text-align: left; cursor: pointer; }
-.money-head .money-title { flex: none; font-size: 18px; }
-.money-head-right { margin-left: auto; display: flex; align-items: baseline;
-  gap: 8px; flex: none; }
-.money-head-total { font-size: 15px; font-weight: 800; }
-.money-chev { flex: none; font-size: 15px; font-weight: 800; }
-.money-title { font-size: 19px; font-weight: 800; letter-spacing: .02em; }
-.money-sub { font-size: 13px; font-weight: 700; opacity: .75;
-  margin-bottom: 8px; }
+/* (m) TODAY'S INCOME rows, now inside the merged Violet TODAY bar:
+   rows name / keys • months / amount, TOTAL row with a top rule.
+   The two captions are gone (item 3). */
 .money-row { display: flex; align-items: baseline; gap: 8px;
   padding: 5px 0; font-size: 14px; font-weight: 700; }
 .money-name { flex: none; width: 48px; font-weight: 800; }
@@ -2146,8 +2156,6 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .money-amt { flex: none; font-weight: 800; text-align: right; }
 .money-total { border-top: 2px solid #1c1005; margin-top: 6px;
   padding-top: 10px; font-weight: 800; }
-.money-foot { font-size: 13px; font-weight: 700; opacity: .75;
-  margin-top: 8px; line-height: 1.4; }
 /* (q) reseller Contact KHP shortcut on the dashboard. */
 .reseller-contact-btn { margin-bottom: 12px; }
 /* (k) reseller server-names editor rows: canonical name left,
