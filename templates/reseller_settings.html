@@ -90,8 +90,9 @@
 
 <div class="card">
   <h3 style="margin-bottom:4px">Auto-lock</h3>
-  <p class="muted small">Log out automatically after this long with no tap or key press.</p>
+  <p class="muted small">Log out automatically after this long with no tap or key press. Choose Off to never log out automatically.</p>
   <div class="chips" id="autolock-pills">
+    <button type="button" class="chip-btn auto-lock-pill" data-minutes="0" onclick="setAutoLockPill(0)">Off</button>
     <button type="button" class="chip-btn auto-lock-pill" data-minutes="15" onclick="setAutoLockPill(15)">15 minutes</button>
     <button type="button" class="chip-btn auto-lock-pill" data-minutes="30" onclick="setAutoLockPill(30)">30 minutes</button>
     <button type="button" class="chip-btn auto-lock-pill" data-minutes="60" onclick="setAutoLockPill(60)">60 minutes</button>
