@@ -12,9 +12,36 @@ function debounce(fn, ms) {
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  // v6.2.28 (W1, item 1): AUTO-LOCK activity signal. A real tap /
+  // key / touch since the last stamped fetch rides as
+  // X-KHP-Active: 1 — the server stamps last_activity for it (see
+  // login_required in app.py). Timer-driven GETs (60s dashboard
+  // refresh, message polls) carry NO signal, so a walked-away tab
+  // still locks on time. The flag clears only once the server has
+  // SEEN the signal (a response arrived); a network failure leaves
+  // it set for the next fetch. The generation guard keeps a tap made
+  // while a fetch is in flight from being lost when that fetch
+  // resolves. (try/catch guards: api() is defined before the signal
+  // state below, and old extraction harnesses may call it without
+  // those bindings — a missing binding must never break a fetch.)
+  let activeGen = 0;
+  try { activeGen = USER_ACTIVE_PENDING ? ACTIVITY_GEN : 0; } catch (e) { activeGen = 0; }
+  let r;
+  try {
+    const o = opts ? Object.assign({}, opts) : {};
+    if (activeGen) {
+      o.headers = Object.assign({}, o.headers || {}, {'X-KHP-Active': '1'});
+    }
+    r = await fetch(path, o);
+  } catch (e) { throw e; }
+  try {
+    if (activeGen && ACTIVITY_GEN === activeGen) USER_ACTIVE_PENDING = false;
+  } catch (e) {}
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  if (!r.ok) {
+    if (r.status === 401) { try { onSessionExpired(); } catch (e) {} }
+    throw new Error(j.error || ('HTTP ' + r.status));
+  }
   return j;
 }
 /* v6.2.25 (item n) Quick Sell: copyText returns whether the copy
@@ -253,6 +280,17 @@ let OV_TODAY_MONEY = null;
 let NOTICES = [];
 // v6.2.25 (W4, x): auto-lock — minutes from /api/me (default 30).
 let IDLE_MINUTES = 30, IDLE_TIMER = null, IDLE_BOUND = false;
+// v6.2.28 (W1, item 1): AUTO-LOCK activity signal — see
+// noteUserActivity() by armIdleTimer. USER_ACTIVE_PENDING is set by
+// a real tap/key/touch and consumed by the next fetch (api() sends
+// X-KHP-Active: 1 with it); ACTIVITY_GEN keeps a tap made while a
+// fetch is in flight from being lost. ACTIVITY_PING_TIMER is the
+// one-shot fallback ping for pages with no periodic fetch (server
+// page). SESSION_EXPIRED is set once on the first 401 — the
+// dashboard keeps its last-known data and shows the re-login bar.
+let USER_ACTIVE_PENDING = false, ACTIVITY_GEN = 0, ACTIVITY_PING_TIMER = null;
+let ACTIVITY_PING_MS = 30000; // one ping per tap-burst at most
+let SESSION_EXPIRED = false;
 // v6.2.25 (W4, k): the canonical channel name as the server
 // rendered it, so clearing a per-user channel label restores it.
 let CANONICAL_DISPLAY = '';
@@ -299,6 +337,24 @@ let CHECKED_AT = 0;
 let DASH_TIMER = null; // 60s quiet auto-refresh timer (cleared on tab switch)
 let NAV_CACHE = {}; // prefetched tab HTML, for instant tab switching
 let lastServersHtml = null;
+// v6.2.28 (W1, item 1): these MUST live above the snapshot-restore
+// block below. They used to be declared ~3,500 lines further down
+// (with the SOLD box code), so the restore block's `SOLD = _s.sold`
+// threw ReferenceError (temporal dead zone) on EVERY page load — the
+// try/catch swallowed it, SOLD / SOLD_LOADED / SOLD_BY_OWNER /
+// EXPANDED never restored, and the first renderServers() after the
+// restore re-rendered the SOLD box badge-less. That is how the SOLD
+// badges vanished at 8:35 PM on 2026-12-02 even though the snapshot
+// held them: health (fast) landed, the slow overview had not yet,
+// and the badges were wiped by the restore itself.
+let SOLD = null;
+let SOLD_LOADED = false;
+let SOLD_HIST = null; // v6.2.10 (item 2): {days: [...], total30}
+let SOLD_DATE = null; // v6.2.10 (item 2): ISO date being viewed; null = today
+// v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY (admin only) —
+// owner -> sold_payload for today, from /api/key-overview.
+let SOLD_BY_OWNER = null;
+let SOLD_BY_OWNER_LOADED = false;
 // v6.1.1: the tab cache key is bumped (v2 -> v3) because the dashboard
 // template changed shape again (sections moved inside owner groups) —
 // and, crucially, the snapshot is now KEYED BY USER: restoring an
@@ -319,6 +375,15 @@ try {
     SOLD_LOADED = !!_s.sold;
     SOLD_BY_OWNER = _s.soldByOwner || null; // v6.2.19 (item 4)
     SOLD_BY_OWNER_LOADED = !!_s.soldByOwner;
+    SOLD_HIST = _s.soldHist || null; // v6.2.28 (W1): the 30-day list,
+    SOLD_DATE = _s.soldDate || null; // else the re-render after a
+    // restore drops it until the slow overview lands again.
+    // v6.2.28 (W1): the TODAY bar's data — these were never persisted,
+    // so after ANY reload the bar was gone until the slow overview
+    // scan landed (the 8:35 PM 2026-12-02 report: bar gone, health
+    // fresh at 8:34 PM, bar back only once the scan landed).
+    OV_TVY = _s.ovTvy || null;
+    OV_TODAY_MONEY = _s.ovTodayMoney || null;
     EXPANDED = new Set(_s.expanded || []);
     EXP_COUNTS = {};
     Object.values(OV_BY_OWNER).forEach(o => {
@@ -334,6 +399,8 @@ function persistTabCache() {
       checkedAt: CHECKED_AT, byOwner: OV_BY_OWNER, ovTotal: OV_TOTAL,
       ovStats: OV_STATS, ovLoaded: OVERVIEW_LOADED, sold: SOLD,
       soldByOwner: SOLD_BY_OWNER, // v6.2.19 (item 4)
+      soldHist: SOLD_HIST, soldDate: SOLD_DATE, // v6.2.28 (W1)
+      ovTvy: OV_TVY, ovTodayMoney: OV_TODAY_MONEY, // v6.2.28 (W1)
       expanded: [...EXPANDED]}));
   } catch (e) { /* ignore */ }
 }
@@ -387,14 +454,33 @@ function fmtTime(ts) {
   if (!ts) return 'never';
   return new Date(ts * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
 }
+/* v6.2.28 (W1, item 1): the overview is the slowest feed (full
+   62-server scan, worst case ~80s). A failed fetch retries ONCE
+   ~3s later — the retry often lands on a warm server cache — and
+   after that the last-known bar + badges simply stay in place
+   until the next 60s tick. A failure here must never blank
+   anything: both callers treat a null result as "keep what we
+   have" (applyOverview is only called with a real payload). */
+async function fetchOverviewWithRetry(delayMs) {
+  const wait = (typeof delayMs === 'number') ? delayMs : 3000;
+  try {
+    return await api('/api/key-overview');
+  } catch (e) { /* one retry below */ }
+  await new Promise(r => setTimeout(r, wait));
+  return api('/api/key-overview').catch(() => null);
+}
 /* v4: load the three dashboard feeds IN PARALLEL (was sequential), and
    never show a spinner after the first load — the auto-refresh updates
    in place, silently. Each feed is applied as soon as it arrives: the
    server list must not wait for the (slow) expiring scan. */
 async function loadDashboard(force) {
   try {
+    // v6.2.28 (W1, item 1): a fresh load (no snapshot) renders the
+    // TODAY bar from nothing until the slow overview lands — show
+    // the loading shell at once (or the last-known bar on a reload).
+    renderAdminDashRows();
     const healthP = api('/api/health' + (force ? '?force=1' : '')).catch(() => null);
-    const ovP = api('/api/key-overview').catch(() => null);
+    const ovP = fetchOverviewWithRetry();
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k)
@@ -479,7 +565,7 @@ async function refreshDashboardQuiet() {
   ensureAutoLock().catch(() => {});
   try {
     const healthP = api('/api/health').catch(() => null);
-    const ovP = api('/api/key-overview').catch(() => null);
+    const ovP = fetchOverviewWithRetry();
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
@@ -691,29 +777,33 @@ function bindClientListTap() {
 }
 /* v6.1.1: one overview payload feeds the blue/yellow/red stat cards
    (global TRUE totals) and the per-owner key sections. The server-card
-   "N expiring" notes come from the combined per-owner 3-day lists. */
+   "N expiring" notes come from the combined per-owner 3-day lists.
+   v6.2.28 (W1, item 1) RULE: the dashboard NEVER blanks data it once
+   had — every field below is overwritten ONLY when the new payload
+   actually carries it. A partial / missing field (or a payload that
+   arrives while an older scan is still the truth) leaves the
+   last-known bar + badges in place; the renderers below do the same. */
 function applyOverview(j) {
+  if (!j) return; // a null payload must never clear anything
   OVERVIEW_LOADED = true;
-  OV_STATS = j.stats || null;
-  OV_BY_OWNER = j.by_owner || {};
-  OV_TOTAL = j.total || null;
+  if (j.stats) OV_STATS = j.stats;
+  if (j.by_owner) OV_BY_OWNER = j.by_owner;
+  if (j.total) OV_TOTAL = j.total;
   // v6.2.9: TODAY'S SOLD KEY rides this payload (caller's own
   // servers only — the server scopes it, the client just renders).
   // v6.2.10 (item 2): the 30-day history rides along too.
-  SOLD = j.sold || null;
-  SOLD_LOADED = !!j.sold;
-  SOLD_HIST = j.sold_history || null;
+  if (j.sold) { SOLD = j.sold; SOLD_LOADED = true; }
+  if (j.sold_history) SOLD_HIST = j.sold_history;
   // v6.2.19 (item 4): per-reseller sold (admin only; null for a
   // reseller — their own box is already their `sold`).
-  SOLD_BY_OWNER = j.sold_by_owner || null;
-  SOLD_BY_OWNER_LOADED = !!j.sold_by_owner;
+  if (j.sold_by_owner) { SOLD_BY_OWNER = j.sold_by_owner; SOLD_BY_OWNER_LOADED = true; }
   // v6.1.4: per-server online counts (same scan as the strip).
-  OV_PER_SERVER_ONLINE = j.per_server_online || null;
+  if (j.per_server_online) OV_PER_SERVER_ONLINE = j.per_server_online;
   // v6.2.25 (W4, q/m): admin-dashboard additions ride this payload.
-  OV_OVER90 = j.over90 || null;
-  OV_RESELLERS_ONLINE = j.resellers_online || null;
-  OV_TVY = j.today_vs_yesterday || null;
-  OV_TODAY_MONEY = j.today_money || null;
+  if (j.over90) OV_OVER90 = j.over90;
+  if (j.resellers_online) OV_RESELLERS_ONLINE = j.resellers_online;
+  if (j.today_vs_yesterday) OV_TVY = j.today_vs_yesterday;
+  if (j.today_money) OV_TODAY_MONEY = j.today_money;
   renderOver90Strip();
   renderAdminDashRows();
   renderTodayMoneyBox();
@@ -726,12 +816,16 @@ function applyOverview(j) {
     const el = document.getElementById(id);
     if (el) el.textContent = v;
   };
-  setStat('stat-keys', (j.stats.active || 0).toLocaleString('en-US'));
-  setStat('stat-expiring3', j.stats.expiring_3d || 0);
-  setStat('stat-expired', j.stats.expired || 0);
-  // v6.1.3: keys connected right now (admin: all 54 servers;
-  // reseller: own servers only — the payload is already scoped).
-  setStat('stat-online', (j.stats.online || 0).toLocaleString('en-US'));
+  if (j.stats) { // v6.2.28 (W1): a payload without stats must not
+    // throw here and skip the renders below — the cards keep their
+    // last-known numbers instead.
+    setStat('stat-keys', (j.stats.active || 0).toLocaleString('en-US'));
+    setStat('stat-expiring3', j.stats.expiring_3d || 0);
+    setStat('stat-expired', j.stats.expired || 0);
+    // v6.1.3: keys connected right now (admin: all 54 servers;
+    // reseller: own servers only — the payload is already scoped).
+    setStat('stat-online', (j.stats.online || 0).toLocaleString('en-US'));
+  }
   renderServers(); // sections live inside the server list now
   renderSoldKeyBox(); // v6.2.9: the box above the server list
   reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
@@ -871,7 +965,22 @@ function toggleMoneyBox() { toggleTodayBar(); }
 function renderAdminDashRows() {
   const el = document.getElementById('dash-admin-rows');
   if (!el) return;
-  if (!IS_ADMIN || (!OV_TVY && !OV_TODAY_MONEY)) { el.innerHTML = ''; return; }
+  if (!IS_ADMIN) { el.innerHTML = ''; return; }
+  if (!OV_TVY && !OV_TODAY_MONEY) {
+    // v6.2.28 (W1, item 1): the bar must NEVER look missing.
+    // Genuinely never had data (fresh load, slow overview still
+    // scanning) -> a Violet loading shell in the same spot, same
+    // shape as the real bar. Data loaded before but absent from
+    // this render -> leave the last-known bar exactly as it is.
+    if (!OVERVIEW_LOADED) {
+      el.innerHTML = '<div class="today-bar"><div class="today-bar-head">' +
+        '<span class="today-bar-main">' +
+        '<span class="today-bar-title">TODAY • …</span>' +
+        '<span class="today-bar-sub">Loading…</span></span>' +
+        '</div></div>';
+    }
+    return;
+  }
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   const today = (OV_TVY && OV_TVY.today) || (OV_TODAY_MONEY && OV_TODAY_MONEY.total_keys) || 0;
   const yesterday = (OV_TVY && OV_TVY.yesterday) || 0;
@@ -944,7 +1053,11 @@ function contactKHPShortcut() {
    timer is never the only guard. */
 function armIdleTimer() {
   if (IDLE_TIMER) { clearTimeout(IDLE_TIMER); IDLE_TIMER = null; }
-  const mins = IDLE_MINUTES || 30;
+  // v6.2.28 (W1, item 4): 0 = Off — never lock, so no timer at all.
+  // (The tap listeners below still bind when the timer is armed
+  // again later, e.g. after the user re-enables auto-lock.)
+  if (!IDLE_MINUTES) return;
+  const mins = IDLE_MINUTES;
   IDLE_TIMER = setTimeout(function () {
     try { location.href = '/logout'; } catch (e) { /* already gone */ }
   }, mins * 60 * 1000);
@@ -954,13 +1067,64 @@ function armIdleTimer() {
       document.addEventListener(ev, function () {
         if (IDLE_TIMER) { clearTimeout(IDLE_TIMER); IDLE_TIMER = null; }
         armIdleTimer();
+        noteUserActivity(); // v6.2.28 (W1): the tap also arms the server stamp
       }, {passive: true}));
   }
+}
+/* v6.2.28 (W1, item 1): AUTO-LOCK activity signal. A tap / key /
+   touch means the user is USING the panel — the next fetch carries
+   X-KHP-Active: 1 so the server stamps last_activity (the old rule
+   stamped only page loads + POSTs, so active GET-only use locked
+   the user out after the timeout — the 2026-12-02 8:32→8:35
+   TODAY-bar / SOLD vanishing and the 8:42 Messages "login
+   required"). The flag is consumed by the next fetch (see api());
+   pages with no periodic fetch (server page) get one lightweight
+   /api/me ping 30s after the tap if no fetch consumed the flag
+   first. One ping per tap-burst at most — a walked-away tab never
+   pings, its timer GETs carry no signal, and it still locks. */
+function noteUserActivity() {
+  if (SESSION_EXPIRED) return;
+  USER_ACTIVE_PENDING = true;
+  ACTIVITY_GEN++;
+  scheduleActivityPing();
+}
+function scheduleActivityPing() {
+  if (ACTIVITY_PING_TIMER) return;
+  ACTIVITY_PING_TIMER = setTimeout(function () {
+    ACTIVITY_PING_TIMER = null;
+    if (!USER_ACTIVE_PENDING || SESSION_EXPIRED) return;
+    api('/api/me').catch(() => {}); // stamps the server; consumes the flag
+  }, ACTIVITY_PING_MS);
+}
+/* v6.2.28 (W1): the session died server-side (401) — never blank
+   the dashboard over it. Stop the timers hammering a dead session
+   and show a sticky re-login bar; the last-known bar + badges stay
+   exactly as they were until the user logs in again. */
+function onSessionExpired() {
+  if (SESSION_EXPIRED) return;
+  SESSION_EXPIRED = true;
+  try { if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; } } catch (e) {}
+  try { if (MSG_TIMER) { clearInterval(MSG_TIMER); MSG_TIMER = null; } } catch (e) {}
+  try { if (MSG_THREAD_TIMER) { clearInterval(MSG_THREAD_TIMER); MSG_THREAD_TIMER = null; } } catch (e) {}
+  try {
+    if (document && document.body && !document.getElementById('session-expired-bar')) {
+      const d = document.createElement('div');
+      d.id = 'session-expired-bar';
+      d.innerHTML = '<span>Session expired — logged out for inactivity.</span>' +
+        '<button type="button" class="btn" onclick="location.href=\'/login\'">Log in again</button>';
+      d.style.cssText = 'position:sticky;top:0;z-index:9999;background:#dc2626;color:#fff;' +
+        'padding:10px 12px;font-weight:700;display:flex;gap:10px;align-items:center;' +
+        'justify-content:space-between;';
+      document.body.insertBefore(d, document.body.firstChild);
+    }
+  } catch (e) {}
 }
 async function ensureAutoLock() {
   try {
     const j = await api('/api/me');
-    if (j.idle_timeout_minutes) IDLE_MINUTES = j.idle_timeout_minutes;
+    // v6.2.28 (W1, item 4): 0 = Off is a real value — a plain
+    // truthiness check would drop it and leave the 30 default.
+    if (typeof j.idle_timeout_minutes === 'number') IDLE_MINUTES = j.idle_timeout_minutes;
   } catch (e) { /* keep the 30-minute default */ }
   armIdleTimer();
   const pills = document.querySelectorAll('.auto-lock-pill');
@@ -978,9 +1142,12 @@ async function saveAutoLock() {
     const j = await api('/api/me/auto-lock', {
       method: 'PUT', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({minutes: IDLE_MINUTES})});
-    IDLE_MINUTES = j.idle_timeout_minutes || IDLE_MINUTES;
+    // v6.2.28 (W1, item 4): 0 = Off is a real value — `||` would drop it.
+    if (typeof j.idle_timeout_minutes === 'number') IDLE_MINUTES = j.idle_timeout_minutes;
     armIdleTimer();
-    if (msg) msg.textContent = 'Auto-lock saved: ' + IDLE_MINUTES + ' minutes.';
+    if (msg) msg.textContent = IDLE_MINUTES === 0
+      ? 'Auto-lock saved: Off — never logs out automatically.'
+      : 'Auto-lock saved: ' + IDLE_MINUTES + ' minutes.';
     toast('Auto-lock saved');
   } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
 }
@@ -1782,7 +1949,15 @@ async function renderMsgThreads() {
     // The sig is cleared with the error, so the next successful
     // refresh always re-renders — even when the data is unchanged.
     MSG_THREADS_SIG = '';
-    list.innerHTML = '<div class="msg-empty">Could not load messages: ' + esc(lastErr.message) + '</div>';
+    // v6.2.28 (W1, item 1): a 401 here is the auto-lock ("login
+    // required" / "session expired") — the user never logged out,
+    // so offer re-login instead of a dead error. Any other failure
+    // keeps the old message (and the last good list stays visible
+    // until this point — innerHTML is only touched now).
+    const authErr = /login required|session expired|session revoked/i.test(lastErr.message || '');
+    list.innerHTML = authErr
+      ? '<div class="msg-empty">Session expired — logged out for inactivity.<br><button type="button" class="btn block" onclick="location.href=\'/login\'">Log in again</button></div>'
+      : '<div class="msg-empty">Could not load messages: ' + esc(lastErr.message) + '</div>';
     return;
   }
   const threads = j.threads || [];
@@ -3882,15 +4057,11 @@ function totalSalesBoxHtml() {
    + server country, newest sale first), then the summary
    (per-duration counts, only durations actually sold), then the
    Total Keys row. Counts only — no prices anywhere in this box.
-   Collapse state is per device + user, like the sales box. */
-let SOLD = null;
-let SOLD_LOADED = false;
-let SOLD_HIST = null; // v6.2.10 (item 2): {days: [...], total30}
-let SOLD_DATE = null; // v6.2.10 (item 2): ISO date being viewed; null = today
-// v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY (admin only) —
-// owner -> sold_payload for today, from /api/key-overview.
-let SOLD_BY_OWNER = null;
-let SOLD_BY_OWNER_LOADED = false;
+   Collapse state is per device + user, like the sales box.
+   (The SOLD state lets live above the snapshot-restore block —
+   v6.2.28 W1: declaring them here put them in the temporal dead
+   zone at restore time, which wiped the restored SOLD on every
+   page load. Do NOT move them back down.) */
 function soldKeyCollapsed() {
   try {
     return localStorage.getItem('khp_soldkey_' + BODY_USER + '_collapsed') !== '0';
@@ -5091,8 +5262,20 @@ function renderSearchResults() {
     }).join('');
   fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
 }
+/* v6.2.28 (W2, item 2): one-shot skip for the debounced echo of an
+   auto-paste — see autoPasteFindKey below. */
+let AUTO_SEARCH_SKIP = null;
 async function globalSearch() {
   const q = document.getElementById('q').value.trim();
+  // v6.2.28 (W2, item 2): the auto-paste already searched this exact
+  // query immediately — the debounced input event it dispatched must
+  // not run the same search a second time (spinner flash + a wasted
+  // full scan). Any other query clears the skip, so manual typing is
+  // never affected.
+  if (AUTO_SEARCH_SKIP !== null) {
+    if (q === AUTO_SEARCH_SKIP) { AUTO_SEARCH_SKIP = null; return; }
+    AUTO_SEARCH_SKIP = null;
+  }
   const el = document.getElementById('search-results');
   if (q.length < 2) { LAST_SEARCH = []; el.innerHTML = ''; return; }
   el.innerHTML = '<div class="spin">Searching all servers…</div>';
@@ -6419,6 +6602,16 @@ function snapshotTab(url) {
   if (url === '/dashboard') {
     const s = document.getElementById('stat-servers');
     if (s && s.textContent.trim() === '–' && NAV_CACHE['/dashboard'] && NAV_CACHE['/dashboard'].populated) return;
+    // v6.2.28 (W1, item 1): same idea for the TODAY bar — re-render
+    // it (and the SOLD box) from last-known state BEFORE capturing
+    // the HTML, so the snapshot can never freeze a missing bar /
+    // missing badges; and never overwrite a populated snapshot with
+    // one whose bar is missing while the data is in memory.
+    try { renderAdminDashRows(); } catch (e) {}
+    try { renderSoldKeyBox(); } catch (e) {}
+    const bar = document.getElementById('dash-admin-rows');
+    if (OVERVIEW_LOADED && bar && !bar.innerHTML.trim() &&
+        NAV_CACHE['/dashboard'] && NAV_CACHE['/dashboard'].populated) return;
   }
   const q = document.getElementById('q');
   NAV_CACHE[url] = {title: document.title, html: main.innerHTML, populated: true,
@@ -6441,6 +6634,57 @@ function openFindBox(which, doFocus) {
     const inp = box.querySelector('input');
     if (inp) inp.focus();
   }
+  // v6.2.28 (W2, item 2): dashboard FIND A KEY only — the tap is a
+  // user gesture, so the clipboard read is allowed here. Restores
+  // (doFocus === false) never reach this branch.
+  if (which === 'key' && doFocus !== false) autoPasteFindKey();
+}
+/* v6.2.28 (W2, item 2): FIND A KEY auto-paste — copy a key, tap the
+   box, the key pastes and the search runs at once. Anything that is
+   not a key, an empty clipboard, a denied permission, or no
+   Clipboard API at all falls back SILENTLY to the normal empty box:
+   no error, no toast. First use on the phone may ask once for
+   clipboard permission — that is expected browser behaviour.
+   Only the dashboard box, only into an EMPTY field — a query the
+   user already typed is never overwritten. */
+function keyTextFromClipboard(text) {
+  const raw = (text || '').trim();
+  if (!raw) return null;
+  const low = raw.toLowerCase();
+  // A whole key link: paste the link itself (first token, so a
+  // trailing caption/newline copied with it is dropped) — the
+  // server-side /api/search matches it by name/password/UUID.
+  if (low.indexOf('ss://') === 0 || low.indexOf('vless://') === 0)
+    return raw.split(/\s+/)[0];
+  // A link pasted with leading text: search its key name.
+  const name = nameFromPastedKey(raw);
+  if (name) return name;
+  // A bare key name: one token, no spaces, no URL/email markers.
+  // (A sentence or a random multi-word note is not a key name.)
+  if (raw.length >= 2 && raw.indexOf(' ') === -1 && raw.indexOf('\t') === -1
+      && raw.indexOf('\n') === -1 && raw.indexOf('://') === -1
+      && raw.indexOf('@') === -1) return raw;
+  return null;
+}
+async function autoPasteFindKey() {
+  let text = null;
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.readText) return;
+    text = await navigator.clipboard.readText();
+  } catch (e) { return; } // denied / unavailable — silent fallback
+  const value = keyTextFromClipboard(text);
+  if (!value) return;
+  const inp = document.getElementById('q');
+  if (!inp) return;
+  // Re-check emptiness AFTER the await — the user may have typed
+  // while the clipboard read was in flight.
+  if ((inp.value || '').trim()) return;
+  inp.value = value;
+  inp.dispatchEvent(new Event('input', {bubbles: true}));
+  globalSearch(); // immediate — bypass the 350ms debounce
+  // Arm the one-shot skip BEFORE the debounced echo fires, so the
+  // input event above does not run the same search a second time.
+  AUTO_SEARCH_SKIP = value;
 }
 function closeFindBox(which) {
   const box = document.getElementById('find-' + which + '-box');
@@ -6478,6 +6722,13 @@ function bindDashboardInputs() {
 function initDashboardQuiet() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
   DASH_TIMER = setInterval(refreshDashboardQuiet, 60000);
+  // v6.2.28 (W1, item 1): a snapshot saved before the overview
+  // landed has no bar HTML in it — re-render the bar from the
+  // restored state at once (last-known values, or the loading shell
+  // when there genuinely are none yet). renderServers() below does
+  // the same for the SOLD box; the bar has no such caller on this
+  // path, which is how it stayed missing until the slow scan landed.
+  renderAdminDashRows();
   bindDashboardInputs();
   bindDashPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
