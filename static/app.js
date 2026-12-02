@@ -182,6 +182,10 @@ function onSystemBack() {
   if (down && !down.hidden) { closeDownView(); armBackGuard(); return; }
   const path = location.pathname;
   if (path.indexOf('/server/') === 0) {
+    // v6.2.26 (item 10): the phone system back is a back step too —
+    // the expanded key cards reset, like both on-screen back
+    // buttons. The landing stays C -> B (return-memory untouched).
+    if (typeof clearExpandedCards === 'function') clearExpandedCards();
     goTab('/dashboard'); // swapMain re-arms the guard on arrival
     return;
   }
@@ -227,21 +231,26 @@ let OV_BY_OWNER = {};
 let OV_TOTAL = null;
 let OV_STATS = null, OVERVIEW_LOADED = false;
 let EXP_COUNTS = {};
-// v6.2.25 (W4, k/w): the caller's own per-user labels + server
-// notes, loaded once per dashboard load. MY_LABELS = {channel,
-// servers: {id: label}}; MY_NOTES = {server_id: note}. Admin
-// dashboards never apply these (canonical names stay); a
-// reseller's own dashboard applies their own labels/notes only.
+// v6.2.25 (W4, k): the caller's own per-user labels, loaded once
+// per dashboard load. MY_LABELS = {channel, servers: {id: label}}.
+// Admin dashboards never apply these (canonical names stay); a
+// reseller's own dashboard applies their own labels only.
+// (v6.2.26 item 5: the per-user server notes (w) are gone — the
+// note card was removed from the server page and the note UI with
+// it; the /api/me/server-notes endpoint stays in app.py, dormant.)
 let MY_LABELS = {channel: null, servers: {}};
-let MY_NOTES = {};
 // v6.2.25 (W4, q/m): the admin-dashboard payload from
 // /api/key-overview — over-90% keys, resellers online,
 // today-vs-yesterday, Today's Money. Null until the first
 // overview lands (and null for resellers on the admin-only ones).
 let OV_OVER90 = null, OV_RESELLERS_ONLINE = null, OV_TVY = null;
 let OV_TODAY_MONEY = null;
-// v6.2.25 (W4, r): the current KHP notice (null = none / not loaded).
-let KHP_NOTICE = null;
+// v6.2.25 (W4, r) + v6.2.26 (W5, items 17+18): the notices visible
+// to the caller ([] = none / not loaded). Each: {text, updated_at,
+// posted_by, posted_by_label}; the writer's own also carry
+// recipients. The admin notice is first when visible; reseller
+// notices follow, newest first.
+let NOTICES = [];
 // v6.2.25 (W4, x): auto-lock — minutes from /api/me (default 30).
 let IDLE_MINUTES = 30, IDLE_TIMER = null, IDLE_BOUND = false;
 // v6.2.25 (W4, k): the canonical channel name as the server
@@ -388,7 +397,7 @@ async function loadDashboard(force) {
     const ovP = api('/api/key-overview').catch(() => null);
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
-    const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k/w)
+    const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const lockP = ensureAutoLock().catch(() => null); // v6.2.25 (W4, x)
     const sj = await api('/api/servers');
@@ -427,10 +436,10 @@ async function loadDashboard(force) {
     await salesP;
     applySalesToServers();
     renderServers();
-    // v6.2.25 (W4, k/w/r/x): labels + notes landed in parallel — the
-    // server rows re-render with the caller's own names/notes now
-    // that MY_LABELS / MY_NOTES are filled (the early render above
-    // used canonical names).
+    // v6.2.25 (W4, k/r/x): labels landed in parallel — the server
+    // rows re-render with the caller's own names now that MY_LABELS
+    // is filled (the early render above used canonical names).
+    // (v6.2.26 item 5: the per-user notes (w) are gone.)
     await labelsP;
     await noticeP;
     await lockP;
@@ -441,10 +450,18 @@ async function loadDashboard(force) {
     // counts on the first load, not only on the next refresh.
     const mj = await movesP;
     if (mj) { applyMoves(mj); renderServers(); }
+    // v6.2.26 (item 4): a Main Back landing collapses every dashboard
+    // section (consumes the one-shot flag; also finalizes the
+    // collapse now that SERVERS is fresh — see
+    // maybeCollapseAllDashboard).
+    if (typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard();
     snapshotTab('/dashboard');
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
     if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
+    // v6.2.26 (W5, item 16): a return from the Settings ‹ Back
+    // button lands at the dashboard BOTTOM (Settings pill spot).
+    maybeScrollSettingsBack();
   } catch (e) {
     document.getElementById('server-list').innerHTML =
       '<div class="error">Could not load servers: ' + esc(e.message) + '</div>';
@@ -750,30 +767,25 @@ async function loadMyLabelsAndNotes() {
     const j = await api('/api/me/labels');
     if (j.labels) MY_LABELS = j.labels;
   } catch (e) { /* labels stay empty — canonical names render */ }
-  try {
-    const j = await api('/api/me/server-notes');
-    if (j.notes) MY_NOTES = j.notes;
-  } catch (e) { /* notes stay empty */ }
   applyMyChannelLabel();
 }
-/* (w) the note line under a server row, when the caller has one. */
-function serverNoteHtml(s) {
-  const n = MY_NOTES ? MY_NOTES[s.id] : null;
-  return n ? '<div class="muted small srv-note">Note: ' + esc(n) + '</div>' : '';
-}
-/* (r) KHP notice banner at the top of the dashboard (admin +
-   resellers alike — the admin sees it as posted). */
+/* (r) notice bars at the top of the dashboard — every notice the
+   caller may see (admin + reseller notices, server-enforced via
+   /api/notices). Each bar is gold (v6.2.26 item 17) and labelled
+   with who posted it ("WWW notice: ..."); the writer sees their
+   own too. */
 function renderNotice() {
   const el = document.getElementById('khp-notice-box');
   if (!el) return;
-  const t = KHP_NOTICE && KHP_NOTICE.text ? KHP_NOTICE.text : '';
-  el.innerHTML = t ? '<div class="khp-notice"><b>KHP notice:</b> ' + esc(t) + '</div>' : '';
+  el.innerHTML = (NOTICES || []).filter(n => n && n.text).map(n =>
+    '<div class="khp-notice"><b>' + esc(n.posted_by_label || 'KHP') +
+    ' notice:</b> ' + esc(n.text) + '</div>').join('');
 }
 async function loadNotice() {
   try {
-    const j = await api('/api/notice');
-    KHP_NOTICE = j.notice || null;
-  } catch (e) { /* notice stays as-is on a failed fetch */ }
+    const j = await api('/api/notices');
+    NOTICES = j.notices || [];
+  } catch (e) { /* notices stay as-is on a failed fetch */ }
   renderNotice();
 }
 /* (q) the amber 90% strip, RIGHT UNDER the Down Servers strip on
@@ -806,8 +818,26 @@ function toggleOver90() {
   OV90_OPEN = !OV90_OPEN;
   renderOver90Strip();
 }
-/* (q) admin row: who of the resellers is online now + today vs
-   yesterday (grand total across all owners for the admin). */
+/* v6.2.26 (item 1): the resellers-online row is a solid GREEN box
+   (#22C55E, dark text #0F172A) in the same spot under the 90% strip.
+   (item 3) Today & Yesterday starts COLLAPSED on fresh load — the
+   bar shows the key numbers (Today N • Yesterday N + diff) and a
+   tap opens the same numbers broken out as detail rows. Collapse
+   state is per device + user, like the sold-key box (localStorage,
+   default collapsed); the Main Back landing (item 4, W4) forces
+   these keys to '1'. */
+function tvyCollapsed() {
+  try {
+    return localStorage.getItem('khp_tvy_' + BODY_USER + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleTvyBox() {
+  try {
+    localStorage.setItem('khp_tvy_' + BODY_USER + '_collapsed',
+      tvyCollapsed() ? '0' : '1');
+  } catch (e) {}
+  renderAdminDashRows();
+}
 function renderAdminDashRows() {
   const el = document.getElementById('dash-admin-rows');
   if (!el) return;
@@ -815,43 +845,81 @@ function renderAdminDashRows() {
   let html = '';
   if (OV_RESELLERS_ONLINE) {
     const names = OV_RESELLERS_ONLINE.online || [];
-    html += '<div class="dash-extra-row"><span class="dash-extra-label">Resellers online</span>' +
-      '<span class="dash-extra-val">' + OV_RESELLERS_ONLINE.online_count + ' / ' +
+    html += '<div class="resellers-online-box"><span class="ro-label">Resellers online</span>' +
+      '<span class="ro-val">' + OV_RESELLERS_ONLINE.online_count + ' / ' +
       OV_RESELLERS_ONLINE.total + (names.length ? ' — ' + esc(names.join(', ')) : '') + '</span></div>';
   }
   if (OV_TVY) {
     const d = (OV_TVY.today || 0) - (OV_TVY.yesterday || 0);
     const arrow = d > 0 ? '▲ +' + d : (d < 0 ? '▼ ' + d : '— 0');
-    html += '<div class="dash-extra-row"><span class="dash-extra-label">Today vs yesterday</span>' +
-      '<span class="dash-extra-val">Today ' + (OV_TVY.today || 0) + ' keys • Yesterday ' +
-      (OV_TVY.yesterday || 0) + ' keys (' + arrow + ')</span></div>';
+    const summary = 'Today ' + (OV_TVY.today || 0) + ' • Yesterday ' +
+      (OV_TVY.yesterday || 0) + ' (' + arrow + ')';
+    const open = !tvyCollapsed();
+    html += '<div class="tvy-wrap"><button type="button" class="tvy-box' + (open ? ' tvy-open' : '') +
+      '" onclick="toggleTvyBox()" aria-expanded="' + open + '">' +
+      '<span class="tvy-main"><span class="tvy-title">Today & Yesterday</span>' +
+      '<span class="tvy-sub">' + summary + '</span></span>' +
+      '<span class="tvy-chev">' + (open ? '▲' : '▼') + '</span></button>';
+    if (open) {
+      html += '<div class="tvy-detail">' +
+        '<div class="tvy-detail-row"><span>Today</span><span>' + (OV_TVY.today || 0) + ' keys</span></div>' +
+        '<div class="tvy-detail-row"><span>Yesterday</span><span>' + (OV_TVY.yesterday || 0) + ' keys</span></div>' +
+        '<div class="tvy-detail-row"><span>Change</span><span>' + arrow + '</span></div>' +
+        '</div>';
+    }
+    html += '</div>';
   }
   el.innerHTML = html;
 }
-/* (m) TODAY'S MONEY — admin only, amber box like the sample.
+/* (m) TODAY'S INCOME — admin only, amber box like the sample.
    Money = preset price x keys created today, NOT cash received
    (the footnote says so, as sampled). Rows are per reseller in
-   dashboard order; owners with no sales today still show 0. */
+   dashboard order; owners with no sales today still show 0.
+   v6.2.26 (item 3): starts COLLAPSED — the bar shows the title +
+   the total Ks; a tap opens the same per-reseller rows as now.
+   Collapse state is per device + user (localStorage, default
+   collapsed), like the sold-key box. */
+function moneyCollapsed() {
+  try {
+    return localStorage.getItem('khp_tmoney_' + BODY_USER + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleMoneyBox() {
+  try {
+    localStorage.setItem('khp_tmoney_' + BODY_USER + '_collapsed',
+      moneyCollapsed() ? '0' : '1');
+  } catch (e) {}
+  renderTodayMoneyBox();
+}
 function renderTodayMoneyBox() {
   const el = document.getElementById('today-money-box');
   if (!el) return;
   if (!IS_ADMIN || !OV_TODAY_MONEY) { el.innerHTML = ''; return; }
   const m = OV_TODAY_MONEY;
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
-  let html = '<div class="money-box"><div class="money-title">TODAY\'S MONEY</div>' +
-    '<div class="money-sub">Admin only - preset price x keys created today</div>';
-  (m.rows || []).forEach(r => {
-    html += '<div class="money-row"><span class="money-name">' + esc(r.short || r.owner) + '</span>' +
-      '<span class="money-mid">' + r.keys + ' key' + (r.keys === 1 ? '' : 's') +
-      ' • ' + r.months + ' mo</span>' +
-      '<span class="money-amt">' + fmtKs(r.money) + '</span></div>';
-  });
-  html += '<div class="money-row money-total"><span class="money-name">TOTAL</span>' +
-    '<span class="money-mid">' + m.total_keys + ' key' + (m.total_keys === 1 ? '' : 's') +
-    ' • ' + m.total_months + ' mo</span>' +
-    '<span class="money-amt">' + fmtKs(m.total_money) + '</span></div>' +
-    '<div class="money-foot">Money = preset price x keys created - not cash received. ' +
-    'A credit key still counts at its preset price.</div></div>';
+  const open = !moneyCollapsed();
+  let html = '<div class="money-box"><button type="button" class="money-head' + (open ? ' money-open' : '') +
+    '" onclick="toggleMoneyBox()" aria-expanded="' + open + '">' +
+    '<span class="money-title">TODAY\'S INCOME</span>' +
+    '<span class="money-head-right">' +
+    (open ? '' : '<span class="money-head-total">' + fmtKs(m.total_money) + '</span>') +
+    '<span class="money-chev">' + (open ? '▲' : '▼') + '</span></span></button>';
+  if (open) {
+    html += '<div class="money-sub">Admin only - preset price x keys created today</div>';
+    (m.rows || []).forEach(r => {
+      html += '<div class="money-row"><span class="money-name">' + esc(r.short || r.owner) + '</span>' +
+        '<span class="money-mid">' + r.keys + ' key' + (r.keys === 1 ? '' : 's') +
+        ' • ' + r.months + ' mo</span>' +
+        '<span class="money-amt">' + fmtKs(r.money) + '</span></div>';
+    });
+    html += '<div class="money-row money-total"><span class="money-name">TOTAL</span>' +
+      '<span class="money-mid">' + m.total_keys + ' key' + (m.total_keys === 1 ? '' : 's') +
+      ' • ' + m.total_months + ' mo</span>' +
+      '<span class="money-amt">' + fmtKs(m.total_money) + '</span></div>' +
+      '<div class="money-foot">Money = preset price x keys created - not cash received. ' +
+      'A credit key still counts at its preset price.</div>';
+  }
+  html += '</div>';
   el.innerHTML = html;
 }
 /* (q) reseller dashboard Contact KHP shortcut — opens the
@@ -917,6 +985,58 @@ async function saveAutoLock() {
     toast('Auto-lock saved');
   } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
 }
+/* v6.2.26 (W5, item 18): the notice recipient picker — the
+   writer's can_message contacts (from /api/messages/peers) + an
+   All row. All ticks every contact; unticking one unticks All.
+   Saving with every contact ticked sends "all". Short labels match
+   the server's _notice_short_label (sbh04 -> SBH, www93 -> WWW,
+   mk10 -> MK); the full channel name rides in the title. */
+function noticeShortLabel(username) {
+  if (username === 'admin') return 'KHP';
+  if (username === 'xxx09') return 'X';
+  return (username || '').replace(/\d+$/, '').toUpperCase() || username;
+}
+function renderNoticePicker(boxId, peers, selected, allLabel) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  const list = peers || [];
+  // selected: null = all (legacy notice / fresh editor); else the
+  // checked usernames.
+  const allOn = !selected || list.every(p => selected.indexOf(p.username) !== -1);
+  let h = '<div class="notice-picker">' +
+    '<label class="notice-pick-all"><input type="checkbox" data-pick="all"' +
+    (allOn ? ' checked' : '') + ' onchange="onNoticePickAll(this)"> ' +
+    esc(allLabel || 'All') + '</label>';
+  h += list.map(p => {
+    const on = allOn || (selected && selected.indexOf(p.username) !== -1);
+    return '<label title="' + esc(p.display_name || p.username) + '">' +
+      '<input type="checkbox" data-pick="' + esc(p.username) + '"' +
+      (on ? ' checked' : '') + ' onchange="onNoticePickOne(this)"> ' +
+      esc(noticeShortLabel(p.username)) + '</label>';
+  }).join('');
+  box.innerHTML = h + '</div>';
+}
+function onNoticePickAll(cb) {
+  const box = cb.closest('.notice-picker');
+  if (!box) return;
+  box.querySelectorAll('input[data-pick]').forEach(i => { i.checked = cb.checked; });
+}
+function onNoticePickOne(cb) {
+  const box = cb.closest('.notice-picker');
+  if (!box) return;
+  const all = box.querySelector('input[data-pick="all"]');
+  if (!all) return;
+  const ones = [...box.querySelectorAll('input[data-pick]:not([data-pick="all"])')];
+  all.checked = ones.length > 0 && ones.every(i => i.checked);
+}
+function noticePickerRecipients(boxId) {
+  // "all" when every contact is ticked, else the ticked usernames.
+  const box = document.getElementById(boxId);
+  if (!box) return 'all';
+  const ones = [...box.querySelectorAll('input[data-pick]:not([data-pick="all"])')];
+  const picked = ones.filter(i => i.checked).map(i => i.getAttribute('data-pick'));
+  return (ones.length > 0 && picked.length === ones.length) ? 'all' : picked;
+}
 /* (r) admin notice editor (Settings → KHP NOTICE). */
 async function loadNoticeAdmin() {
   const ta = document.getElementById('notice-text');
@@ -924,19 +1044,34 @@ async function loadNoticeAdmin() {
   try {
     const j = await api('/api/notice');
     ta.value = (j.notice && j.notice.text) || '';
+    // v6.2.26 (W5, item 18): recipient picker — the admin's
+    // contacts (every reseller), pre-checked to the saved notice.
+    try {
+      const p = await api('/api/messages/peers');
+      renderNoticePicker('notice-picker', p.peers || [],
+        j.notice ? j.notice.recipients : null, 'All (everyone)');
+    } catch (e) { /* picker stays on "Loading…" on a failed load */ }
   } catch (e) { /* textarea stays blank on a failed load */ }
 }
 async function saveNotice() {
   const ta = document.getElementById('notice-text');
   const msg = document.getElementById('notice-msg');
   if (!ta) return;
+  const picked = noticePickerRecipients('notice-picker');
+  if (ta.value.trim() && Array.isArray(picked) && !picked.length) {
+    if (msg) msg.textContent = 'Pick at least one recipient — or All.';
+    return;
+  }
   try {
-    await api('/api/notice', {
+    const j = await api('/api/notice', {
       method: 'PUT', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({text: ta.value.trim()})});
-    KHP_NOTICE = {text: ta.value.trim()};
-    renderNotice();
-    if (msg) msg.textContent = ta.value.trim() ? 'Notice saved — resellers see it at the top of their dashboard.' : 'Notice cleared.';
+      body: JSON.stringify({text: ta.value.trim(), recipients: picked})});
+    loadNotice().catch(() => {}); // refresh the dashboard bars
+    if (msg) msg.textContent = ta.value.trim()
+      ? (picked === 'all'
+        ? 'Notice saved — every reseller sees it at the top of their dashboard.'
+        : 'Notice saved — only the resellers you picked see it.')
+      : 'Notice cleared.';
     toast('Notice saved');
   } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
 }
@@ -945,29 +1080,48 @@ async function clearNotice() {
   if (ta) ta.value = '';
   await saveNotice();
 }
-/* (w) server-page note save (server.html note card). */
-async function saveServerNote() {
-  const inp = document.getElementById('srv-note-input');
-  const msg = document.getElementById('srv-note-msg');
-  if (!inp || typeof SERVER_ID === 'undefined') return;
+/* v6.2.26 (W5, item 18): the reseller's own notice (Settings → My
+   notice) — same editor as the admin's, but the picker offers only
+   their can_message contacts (KHP only for X / STH / MT; KHP +
+   peers for SBH / WWW / MK). KHP is never forced: untick KHP and
+   the admin sees nothing. */
+async function loadMyNotice() {
+  const ta = document.getElementById('my-notice-text');
+  if (!ta) return;
   try {
-    const j = await api('/api/me/server-notes', {
+    const p = await api('/api/messages/peers');
+    let mine = null;
+    try {
+      const j = await api('/api/notices');
+      const me = document.body ? document.body.getAttribute('data-user') : '';
+      mine = (j.notices || []).find(n => n.posted_by === me) || null;
+    } catch (e) { /* own notice stays blank on a failed load */ }
+    renderNoticePicker('my-notice-picker', p.peers || [],
+      mine ? mine.recipients : null, 'All');
+    if (mine) ta.value = mine.text || '';
+  } catch (e) { /* picker stays on "Loading…" on a failed load */ }
+}
+async function saveMyNotice() {
+  const ta = document.getElementById('my-notice-text');
+  const msg = document.getElementById('my-notice-msg');
+  if (!ta) return;
+  const picked = noticePickerRecipients('my-notice-picker');
+  if (ta.value.trim() && Array.isArray(picked) && !picked.length) {
+    if (msg) msg.textContent = 'Pick at least one recipient — or All.';
+    return;
+  }
+  try {
+    await api('/api/me/notice', {
       method: 'PUT', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({server_id: SERVER_ID, note: inp.value.trim()})});
-    MY_NOTES[SERVER_ID] = j.note || '';
-    if (!j.note) delete MY_NOTES[SERVER_ID];
-    if (msg) msg.textContent = j.note ? 'Note saved — only you see it.' : 'Note cleared.';
-    toast('Note saved');
+      body: JSON.stringify({text: ta.value.trim(), recipients: picked})});
+    if (msg) msg.textContent = ta.value.trim() ? 'Notice saved — only the people you picked see it.' : 'Notice cleared.';
+    toast('Notice saved');
   } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
 }
-async function loadServerNote() {
-  const inp = document.getElementById('srv-note-input');
-  if (!inp || typeof SERVER_ID === 'undefined') return;
-  try {
-    const j = await api('/api/me/server-notes');
-    if (j.notes) MY_NOTES = j.notes;
-    inp.value = MY_NOTES[SERVER_ID] || '';
-  } catch (e) { /* input stays blank on a failed load */ }
+async function clearMyNotice() {
+  const ta = document.getElementById('my-notice-text');
+  if (ta) ta.value = '';
+  await saveMyNotice();
 }
 /* (k) reseller server-names editor (Settings → My server names). */
 async function loadMyServerNames() {
@@ -1015,6 +1169,10 @@ function initDashboard() {
 }
 function initSettings() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
+  // v6.2.26 (W5, item 16): direct load — the template already sets
+  // body.settings-page, but re-assert it (a snapshot restore can
+  // rebuild <main> without the class).
+  if (document.body && document.body.classList) document.body.classList.add('settings-page');
   loadSettings();
   loadBackupStatus();  // v6.2.0
   setTimeout(() => prefetchTab('/dashboard'), 800);
@@ -1070,7 +1228,6 @@ function downRowHtml(s) {
     '<div class="flag">' + flagFor(s.country) + '</div>' +
     '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) + '</b>' +
     '<div class="muted small">' + type + ' • ' + esc(countryName(s.country)) + owner + '</div>' +
-    serverNoteHtml(s) +
     '<div class="muted small down-seen">' + seen + '</div></div>' +
     '<span class="chev chev-l3">›</span></div>';
 }
@@ -1219,14 +1376,23 @@ let EXPANDED_CARDS = new Set();
 function cardCollapseKey(serverId, proto, name) {
   return serverId + '|' + proto + '|' + name;
 }
+/* v6.2.26 (item 11): ONE card open at a time (accordion) — when a
+   card is expanded, every other expanded card collapses first, so
+   EXPANDED_CARDS never holds more than one key. Tapping Show on a
+   second card auto-hides the first. Create / Edit auto-expand goes
+   through markCardExpanded below, which clears the same way (the
+   new card opens, the others close — as wanted). The exit-reset
+   (item 10, another worker) still clears the whole Set on
+   back-navigation; this Set stays the single source of truth. */
 function markCardExpanded(serverId, proto, name) {
+  EXPANDED_CARDS.clear();
   EXPANDED_CARDS.add(cardCollapseKey(serverId, proto, name));
 }
 function toggleCardCollapse(btn, serverId, name, proto) {
   if (btn && btn.blur) btn.blur();
   const k = cardCollapseKey(serverId, proto, name);
   if (EXPANDED_CARDS.has(k)) EXPANDED_CARDS.delete(k);
-  else EXPANDED_CARDS.add(k);
+  else { EXPANDED_CARDS.clear(); EXPANDED_CARDS.add(k); }
   renderClients();
 }
 /* v6.2.18 (item 7): message clocks — 12-hour times like the
@@ -1506,6 +1672,19 @@ function closeMessages() {
   if (_hadThread && typeof persistMsgThread === 'function') persistMsgThread();
   // v6.2.19 (item 3): preserve the entry's state (see openMessages).
   history.replaceState((typeof history.state !== 'undefined' && history.state) || null, '', '/dashboard');
+  // v6.2.26 (item 15): back returns to where you came from — the
+  // Messages pill in the bottom nav — so land on the dashboard
+  // BOTTOM, not the top. openMessages() scrolled to 0 on entry and
+  // this function used to scroll nowhere, leaving the dashboard at
+  // the top. The thread-level back (msgBack with a thread open ->
+  // backToMsgList) is unchanged — this is only the list -> dashboard
+  // step.
+  try {
+    var _bh = Math.max(
+      (document.body && document.body.scrollHeight) || 0,
+      (document.documentElement && document.documentElement.scrollHeight) || 0);
+    window.scrollTo(0, _bh);
+  } catch (e) {}
 }
 function msgBack() {
   if (MSG_STATE.key) backToMsgList();
@@ -2850,6 +3029,11 @@ function startMsgTimer() {
    the body can point them at anyone else); there is deliberately no
    password field here — the admin keeps password control. */
 async function initResellerSettings() {
+  // v6.2.26 (W5, item 16): same body class as the admin Settings
+  // page — pills hidden, single ‹ Back button (see initSettings).
+  if (document.body && document.body.classList) document.body.classList.add('settings-page');
+  // v6.2.26 (W5, item 18): the reseller's own notice editor.
+  loadMyNotice();
   try {
     const me = await api('/api/me');
     // v6.2.25 (W4, k): the channel input shows the caller's OWN
@@ -2969,7 +3153,7 @@ function serverRowHtml(s) {
       '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) +
       (s.sale_today ? '<span class="sale-badge">SALE</span>' : '') +
       '<span class="badge-down">DOWN</span></b>' +
-      '<div class="muted small">' + '<span style="white-space:nowrap">' + (s.type === 'xui' ? '3X-UI' : 'Marzban') + '</span>' + ' • ' + h.clients + ' clients</div>' + serverNoteHtml(s) + '</div>' +
+      '<div class="muted small">' + '<span style="white-space:nowrap">' + (s.type === 'xui' ? '3X-UI' : 'Marzban') + '</span>' + ' • ' + h.clients + ' clients</div></div>' +
       // v6.1.13: Edit pill is ADMIN-ONLY — resellers never see it on
       // any server row (they have no server-edit permission; the
       // button was dead weight for them). Admin keeps it everywhere.
@@ -3000,7 +3184,7 @@ function serverRowHtml(s) {
   return '<div class="server" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
     '<div class="flag">' + flagFor(s.country) + '</div>' +
     '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) + badges + '</b>' +
-    '<div class="muted small">' + sub + '</div>' + serverNoteHtml(s) + '</div>' +
+    '<div class="muted small">' + sub + '</div></div>' +
     // v6.1.13: Edit pill is ADMIN-ONLY (see the DOWN branch above).
     (IS_ADMIN ? '<button class="btn ghost sm srv-edit" onclick="event.stopPropagation();editServerFromDashboard(' + s.id + ')">Edit</button>' : '') +
     '<div class="used"><span class="dot ' + dot + '"></span>' +
@@ -3510,6 +3694,134 @@ function maybeReturnToServerGroup() {
     return;
   }
   if (typeof maybeReturnToGroup === 'function') maybeReturnToGroup();
+}
+/* v6.2.26 (items 4 + 10): leaving a server page.
+   EXPANDED_CARDS is the in-memory set of expanded key cards — SPA
+   navigation never reloads the page, so it survives leaving and
+   re-entering, and an expanded card stays expanded. Both back
+   buttons + the phone system back clear it on the way out (item
+   10), so re-entry renders all cards collapsed. Server-page LOAD
+   never clears it: a just-created / just-edited key still
+   auto-expands on the same page (markCardExpanded in submitAddKey
+   / submitEdit). */
+function clearExpandedCards() {
+  try { EXPANDED_CARDS.clear(); } catch (e) { /* no set (harness) */ }
+}
+/* v6.2.26 (item 10): the bottom "‹ Back to servers" button (C -> B).
+   Clears the expanded cards, then the normal SPA trip to the
+   dashboard — the return-memory flags (khp_return_group /
+   khp_return_sales) are LEFT alone, so the landing is the
+   remembered country group, exactly as in v6.2.25. */
+function backToServersFromServer(ev) {
+  if (ev && ev.preventDefault) ev.preventDefault();
+  clearExpandedCards();
+  goTab('/dashboard');
+  return false;
+}
+/* v6.2.26 (item 4): the top MAIN "‹ Back" button (C -> A).
+   Clears the expanded cards, DROPS the return-memory flags (this
+   landing is the dashboard TOP, never the remembered group or
+   sales card), arms the one-shot collapse-all landing, then the
+   SPA trip to the dashboard. */
+let MAIN_BACK_PENDING = false;
+function mainBackFromServer(ev) {
+  if (ev && ev.preventDefault) ev.preventDefault();
+  clearExpandedCards();
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem('khp_return_group');
+      sessionStorage.removeItem('khp_return_sales');
+      sessionStorage.setItem('khp_main_back_landing', '1');
+    }
+  } catch (e) { /* no storage: the in-memory flag still lands it */ }
+  MAIN_BACK_PENDING = true;
+  goTab('/dashboard');
+  return false;
+}
+/* v6.2.26 (item 4): force EVERY dashboard collapsible section
+   closed — the Main Back landing state (sample
+   khp-panel-main-back-sample.png: all ▼, dashboard top).
+   - Country groups + MINE / OTHERS / channels: EXPANDED.clear().
+   - Per-owner key sections (Expiring / Low GB / Expired):
+     SEC_COLLAPSED all true + the localStorage keys to '1'.
+   - TODAY'S SOLD KEYS (own + per-channel + TOTAL): the
+     khp_soldkey_ / khp_chsold_ / khp_tsold_ keys to '1'.
+   - Today & Yesterday + TODAY'S INCOME (W1 items 2/3): the
+     khp_tvy_ / khp_tmoney_ keys to '1' — their renderers read
+     localStorage at render time, so the re-render in
+     maybeCollapseAllDashboard closes them.
+   - "Keys over 90% used" strip: OV90_OPEN = false (the sample
+     shows the strip closed on landing).
+   Today's Sales boxes are NOT touched: the sales box is not in
+   item 4's list, and its own return rule (v6.2.20 item f) owns
+   that landing. */
+function collapseAllDashboardSections() {
+  try { EXPANDED.clear(); } catch (e) {}
+  try { OV90_OPEN = false; } catch (e) {}
+  try {
+    if (typeof SEC_WHICH !== 'undefined') {
+      const owners = ['total', 'admin'];
+      try {
+        (SERVERS || []).forEach(s => {
+          if (s.owner && owners.indexOf(s.owner) < 0) owners.push(s.owner);
+        });
+      } catch (e) {}
+      if (typeof BODY_USER !== 'undefined' && BODY_USER &&
+          owners.indexOf(BODY_USER) < 0) owners.push(BODY_USER);
+      owners.forEach(o => SEC_WHICH.forEach(w => {
+        try { SEC_COLLAPSED[o + '|' + w] = true; } catch (e) {}
+        try {
+          localStorage.setItem('khp_sec_' + BODY_USER + '_' + o + '_' + w + '_collapsed', '1');
+        } catch (e) {}
+      }));
+      try { Object.keys(SEC_COLLAPSED).forEach(k => { SEC_COLLAPSED[k] = true; }); } catch (e) {}
+    }
+  } catch (e) {}
+  try {
+    localStorage.setItem('khp_tvy_' + BODY_USER + '_collapsed', '1');
+    localStorage.setItem('khp_tmoney_' + BODY_USER + '_collapsed', '1');
+  } catch (e) {}
+  try {
+    localStorage.setItem('khp_soldkey_' + BODY_USER + '_collapsed', '1');
+    localStorage.setItem('khp_tsold_' + BODY_USER + '_collapsed', '1');
+    (SERVERS || []).forEach(s => {
+      if (s.owner) {
+        try {
+          localStorage.setItem('khp_chsold_' + BODY_USER + '_' + s.owner + '_collapsed', '1');
+        } catch (e) {}
+      }
+    });
+  } catch (e) {}
+}
+/* v6.2.26 (item 4): consume the one-shot Main Back landing flag
+   (sessionStorage survives a full-reload fallback; the in-memory
+   flag covers the SPA trip) and apply the forced-closed landing:
+   collapse every section, re-render the dashboard boxes, scroll
+   to the very top. Returns true only when it landed; a normal
+   dashboard arrival finds no flag and this is a no-op — the
+   return-memory landing (maybeReturnToServerGroup) is untouched. */
+function maybeCollapseAllDashboard() {
+  let pending = false;
+  try { pending = MAIN_BACK_PENDING === true; } catch (e) {}
+  try {
+    if (typeof sessionStorage !== 'undefined' &&
+        sessionStorage.getItem('khp_main_back_landing')) pending = true;
+  } catch (e) {}
+  if (!pending) return false;
+  MAIN_BACK_PENDING = false;
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('khp_main_back_landing');
+  } catch (e) {}
+  collapseAllDashboardSections();
+  try {
+    if (typeof renderServers === 'function' && document.getElementById('server-list')) renderServers();
+  } catch (e) {}
+  try { if (typeof renderAdminDashRows === 'function') renderAdminDashRows(); } catch (e) {}
+  try { if (typeof renderTodayMoneyBox === 'function') renderTodayMoneyBox(); } catch (e) {}
+  try { if (typeof renderSoldKeyBox === 'function') renderSoldKeyBox(); } catch (e) {}
+  try { if (typeof renderOver90Strip === 'function') renderOver90Strip(); } catch (e) {}
+  try { window.scrollTo(0, 0); } catch (e) {}
+  return true;
 }
 function salesBoxInner(title, rowsHtml, open, key, canManage, emptyText) {
   // Shared bar + list for the owner box and the TOTAL box.
@@ -5010,10 +5322,11 @@ async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   bindClientListTap(); // v6.2.25 (item d1): triple-tap refresh
   loadMyPresets();
-  // v6.2.25 (W4, k/w/x): the caller's own server label replaces
+  // v6.2.25 (W4, k/x): the caller's own server label replaces
   // the page header name in THEIR panel only (admin keeps the
-  // canonical name); the per-user note fills the note card; the
-  // auto-lock timer arms on this page too.
+  // canonical name); the auto-lock timer arms on this page too.
+  // (v6.2.26 item 5: the per-user note card is gone — no
+  // loadServerNote() any more; the endpoint stays, dormant.)
   loadMyLabelsAndNotes().then(() => {
     const h = document.getElementById('srv-name');
     if (h && !IS_ADMIN && MY_LABELS.servers && MY_LABELS.servers[SERVER_ID]) {
@@ -5021,7 +5334,6 @@ async function loadServerPage() {
       if (first) first.textContent = MY_LABELS.servers[SERVER_ID];
     }
   }).catch(() => {});
-  loadServerNote();
   ensureAutoLock().catch(() => {});
   // v6.2.22 (W3, K1): NO /api/health scan on the server page any
   // more — it scanned ALL servers (up to ~8s cold) on every visit
@@ -5384,30 +5696,23 @@ function renderClients() {
       // v6.1.12: Vless-XHTTP renamed Vless-X (user: the long label
       // truncated to "Vless-XH…" in narrow cards) — same button,
       // same XHTTP link, only the label is shorter.
-      // v6.2.21 (item 7): the card is redesigned to the picked A3
-      // sample — name in a BLUE solid box (white text, level with
-      // Active; see style.css), Online BELOW Active, the LIFECYCLE
-      // badge (lifecycleBadgeHtml) in the old New-badge spot, a BIG
-      // GB number + exp date + usage bar, NO "days left" chip and
-      // NO usage percent anywhere. The 3-column .actions grid is
-      // KEPT (the A3 mock draws the 5 actions in one row, but that
-      // leaves no row-3 empty cell for item 7c's Hide button — the
-      // 7c spec + C1 sample, 3 rows of 3, win): row 1 links,
-      // row 2 Renew/Sub-info/Disable, row 3 Edit/Delete/Hide.
-      // Hide collapses the card (item 7c): the .actions grid hides
-      // and a small "▼ Show" pill appears at the right under the
-      // bar (v6.2.24 item 3); the card ends there until Show
-      // restores it.
+      // v6.2.26 (items 12/13/14): the OPEN card's header is the SAME
+      // compact 2-column .cc-grid as the collapsed card v2 — row 1
+      // name | Active, row 2 GB | Online, row 3 exp | 1Month, row 4
+      // bar | Hide (gold, in Show's exact spot) — then the actions
+      // grid follows at once, nothing empty. The exp line is the
+      // same 15px bold muted grey as the GB line (never white).
+      // The actions grid is FIXED 2 rows x 3, same for every
+      // protocol: row 1 Outline | Vless | Sub-info, row 2
+      // Renew | Edit | Disable. Delete is OUT of the grid:
+      // full-width solid red under Change Server (two-tap
+      // armOrRun confirm kept). The Vless button is ALWAYS
+      // present — handleVlessBtn() reads the WS + XHTTP links
+      // from the panel and shows Vless-W / Vless-X copy buttons
+      // when there are two, copies directly when there is one,
+      // toasts when there are none. No Diagnose button (item 7).
       const collapsed =
         !EXPANDED_CARDS.has(cardCollapseKey(c.server_id, proto, c.name));
-      const copyBtns =
-        (proto !== 'vless'
-          ? '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this)">Outline</button>'
-          : '') +
-        (proto !== 'outline'
-          ? '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'ws\', this)">Vless-WS</button>' +
-            '<button class="btn ghost sm" onclick="copyVlessLink(' + c.server_id + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>'
-          : '');
       const cardOpen = '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">';
       // v6.2.25 (item a) — collapsed card v2 (smallest box, per the
       // sample): a 2-column grid, 4 rows. Left: name / GB / exp /
@@ -5429,35 +5734,47 @@ function renderClients() {
         '<div class="cc-show"><button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
         '</div></div>';
       }
+      // v6.2.26 (item 14): OPEN card header — the same compact
+      // .cc-grid as the collapsed card (name | Active / GB | Online
+      // / exp | 1Month / bar | Hide). The exp line carries .exp-big:
+      // 15px bold muted grey, exactly the GB line's size and colour.
       return cardOpen +
-      '<div class="row"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
-      '<div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span>' +
-      '</div></div>' +
-      '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-      onlinePillHtml(c) + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div></div>' +
-      '<div class="usage-big"><span class="used-big">' + esc(c.used_h) + '</span> <span class="muted">/ ' + esc(c.limit_h) + '</span></div>' +
-      '<div class="muted small">exp ' + esc(c.expiry_h) + '</div>' +
-      '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
-      '<div class="actions">' + copyBtns +
-      '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
-      '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
-      '<button class="btn ghost sm" onclick="toggleKey(' + c.server_id + ', \'' + n + '\', ' + (!c.enable) + ', this, \'' + proto + '\')">' + toggleLabel + '</button>' +
-      '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', null, \'\', \'' + proto + '\')">Edit</button>' +
-      '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
-      '<button class="btn ghost sm" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button>' +
+      '<div class="cc-grid open-grid">' +
+      '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
+      '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
+      '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
+      '<div class="cc-gb"><span class="used-big">' + esc(c.used_h) + '</span> <span class="muted">/ ' + esc(c.limit_h) + '</span></div>' +
+      '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
+      '<div class="cc-exp exp-big">exp ' + esc(c.expiry_h) + '</div>' +
+      '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
+      '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
+      '<div class="cc-hide"><button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
       '</div>' +
+      // v6.2.26 (item 13): FIXED 2-row grid — same order for every
+      // protocol. Row 1: Outline | Vless | Sub-info. Row 2:
+      // Renew | Edit | Disable. The Vless row (Vless-W / Vless-X
+      // copy buttons) drops in under the grid when handleVlessBtn
+      // finds two links; it starts empty and hidden.
+      '<div class="actions">' +
+      '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button>' +
+      '<button class="btn ghost sm" onclick="event.stopPropagation();handleVlessBtn(' + c.server_id + ', \'' + n + '\', this)">Vless</button>' +
+      '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
+      '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
+      '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', null, \'\', \'' + proto + '\')">Edit</button>' +
+      '<button class="btn ghost sm" onclick="toggleKey(' + c.server_id + ', \'' + n + '\', ' + (!c.enable) + ', this, \'' + proto + '\')">' + toggleLabel + '</button>' +
+      '</div>' +
+      '<div class="vless-row" style="display:none"></div>' +
       // v6.2.22 (W2, item 2): Change Server — full-width blue button,
-      // ROW 4 under the .actions grid; the picker drops in below it.
+      // under the .actions grid; the picker drops in below it.
       // Hidden with the grid when the card is collapsed (CSS).
       '<button class="btn move-btn" onclick="event.stopPropagation();toggleMovePicker(this, ' + c.server_id + ', \'' + n + '\')">Change Server</button>' +
-      '<div class="move-picker"></div>' +
-      // v6.2.25 (item bb1) Key Doctor: one tap diagnoses the key
-      // (server up? enabled? GB left? expiry?). Full-width, under
-      // Change Server; hidden with the grid when the card is
-      // collapsed (style.css). The result box is filled by
-      // diagnoseKey() below.
-      '<button class="btn ghost sm diag-btn" onclick="event.stopPropagation();diagnoseKey(' + c.server_id + ', \'' + n + '\', this)">Diagnose</button>' +
-      '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>';
+      // v6.2.26 (item 13): Delete — full-width SOLID red (#EF4444,
+      // white text) directly under Change Server, so its spot never
+      // moves when the picker opens. The two-tap confirm lives in
+      // deleteKey() via armOrRun (first tap arms: "Sure?", 4s
+      // window; second tap deletes) — unchanged, no window.confirm().
+      '<button class="btn delete-btn" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
+      '<div class="move-picker"></div></div>';
     }).join('');
   }
   // v6.2.5 (item 2): the searched key flashes once and scrolls into
@@ -5501,6 +5818,60 @@ async function copyVlessLink(serverId, name, which, btn) {
     if (!link) throw new Error('no ' + which.toUpperCase() + ' link on this server');
     await copyText(link, which.toUpperCase() + ' link copied');
   } catch (e) { toast('Failed: ' + e.message); }
+  btn.disabled = false;
+}
+/* v6.2.26 (item 13): the ALWAYS-present Vless button. The WS and
+   XHTTP links are read separately from the panel's own
+   /vless-link response (j.links.ws / j.links.xhttp) — never
+   inferred from a host. 2 links -> the Vless-W / Vless-X copy
+   buttons appear in the .vless-row under the grid (each copies
+   its own link via copyVlessLink). 1 link -> copied directly
+   (covers a future Marzban plain-TCP VLESS single link, which
+   lands under its own network key in j.links). 0 links, or the
+   panel saying the server has no VLESS at all -> the toast.
+   The row is transient DOM: the next renderClients() wipes it. */
+async function handleVlessBtn(serverId, name, btn) {
+  const card = btn.closest ? btn.closest('.card') : null;
+  const row = card ? card.querySelector('.vless-row') : null;
+  const n = esc(name).replace(/'/g, "\\'");
+  const noVless = 'This server has no Vless key — ဒီဆာဗာမှာ Vless ကီး မရှိဘူး';
+  btn.disabled = true;
+  try {
+    const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
+    const links = j.links || {};
+    const ws = links.ws || null;
+    const xh = links.xhttp || null;
+    const all = [];
+    [ws, xh].forEach(l => { if (l && all.indexOf(l) < 0) all.push(l); });
+    Object.keys(links).forEach(k => {
+      if (k !== 'ws' && k !== 'xhttp' && k !== 'primary' &&
+          links[k] && all.indexOf(links[k]) < 0) all.push(links[k]);
+    });
+    if (ws && xh) {
+      if (row) {
+        row.innerHTML =
+          '<button class="btn ghost sm" onclick="copyVlessLink(' + serverId + ', \'' + n + '\', \'ws\', this)">Vless-W</button>' +
+          '<button class="btn ghost sm" onclick="copyVlessLink(' + serverId + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>';
+        row.style.display = '';
+      }
+    } else if (all.length === 1) {
+      await copyText(all[0], 'Vless link copied');
+    } else if (all.length > 1) {
+      if (row) {
+        row.innerHTML = all.map(l =>
+          '<button class="btn ghost sm" onclick="copyText(\'' +
+          esc(l) + '\', \'Vless link copied\')">Vless</button>').join('');
+        row.style.display = '';
+      }
+    } else {
+      toast(noVless);
+    }
+  } catch (e) {
+    // "no VLESS on this server" (Marzban / no inbound / unknown
+    // client) is the same 0-link case, not a failure to report.
+    if (/client not found|no VLESS inbound|VLESS is 3X-UI only/i.test(e.message || '')) toast(noVless);
+    else toast('Failed: ' + e.message);
+  }
   btn.disabled = false;
 }
 /* v6.2.25 (item bb1) Key Doctor: one tap diagnoses a key — server
@@ -5975,14 +6346,10 @@ async function submitAddKey() {
     }
     document.getElementById('add-form').style.display = 'none';
     document.getElementById('add-result').style.display = '';
-    // v6.2.25 (item n) Quick Sell: one tap creates the key AND
-    // copies its link — the link comes straight from the create
-    // response above, never built by hand (VLESS copies the WS
-    // link, the primary, matching the card's Outline button). When
-    // the phone refuses both copy paths, the link stays on screen
-    // with its own Copy button and the toast says so.
-    const copied = await copyText(link, 'Key created — link copied');
-    if (!copied) toast('Key created — tap Copy link below');
+    // v6.2.26 (item 13): NO auto-copy on create — the create
+    // button is just Create; the link stays on the result screen
+    // with its own Copy button (templates/server.html #add-result).
+    toast('Key created');
     // v4: the new key appears at the top AT ONCE (Newest sort + NEW badge)
     // — no waiting for a full list re-fetch.
     // v6.1.5: new keys (either protocol) join the MERGED list.
@@ -6106,6 +6473,9 @@ function initDashboardQuiet() {
   startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
   refreshDashboardQuiet();
   setTimeout(() => prefetchTab('/settings'), 800);
+  // v6.2.26 (W5, item 16): snapshot-restore arrival from the
+  // Settings ‹ Back button lands at the dashboard BOTTOM.
+  maybeScrollSettingsBack();
 }
 /* v4.3: on a fresh dashboard load, restore the last populated snapshot
    instantly (no "–" stats, no spinner) and refresh quietly behind it. */
@@ -6155,6 +6525,13 @@ function swapMain(url, data, push) {
   // if the new view IS Messages, via the #messages hash).
   if (document.body && document.body.classList) {
     document.body.classList.remove('msg-open');
+    // v6.2.26 (W5, item 16): the Settings page hides the bottom
+    // pills and shows its single ‹ Back button instead (CSS:
+    // body.settings-page). A tab swap never re-renders <body>, so
+    // the class is toggled here; direct loads get it from the
+    // template's body_class block, initSettings /
+    // initResellerSettings re-assert it.
+    document.body.classList.toggle('settings-page', url === '/settings');
   }
   // v4: the renderers skip DOM writes when the HTML is unchanged — but a
   // tab swap replaces the DOM with the template's spinner HTML, so the
@@ -6196,6 +6573,10 @@ function swapMain(url, data, push) {
   // v6.2.20 (item f): a return from a SALE server lands on the
   // Todays Sales card, not the dashboard top.
   if (url === '/dashboard' && typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
+  // v6.2.26 (item 4): a Main Back landing collapses every dashboard
+  // section (consumes the one-shot flag set by mainBackFromServer);
+  // a normal arrival finds no flag and this is a no-op.
+  if (url === '/dashboard' && typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard();
   return true;
 }
 async function goTab(url, push) {
@@ -6209,6 +6590,25 @@ async function goTab(url, push) {
     NAV_CACHE[url] = {title: doc.title, html: main.innerHTML};
     swapMain(url, NAV_CACHE[url], push !== false);
   } catch (e) { location.href = url; }
+}
+/* v6.2.26 (W5, item 16): the Settings page's single ‹ Back button
+   (the pills are hidden there) — back to the dashboard BOTTOM, the
+   Settings pill spot (CBA, like item 15). The flag rides in
+   sessionStorage so a full reload on the way still lands at the
+   bottom; maybeScrollSettingsBack() spends it on arrival (deferred
+   50ms so swapMain's scrollTo(0, 0) does not undo it). */
+function settingsBackToDashboard() {
+  try { sessionStorage.setItem('khp_back_bottom', '1'); } catch (e) {}
+  goTab('/dashboard');
+}
+function maybeScrollSettingsBack() {
+  let want = false;
+  try {
+    want = sessionStorage.getItem('khp_back_bottom') === '1';
+    if (want) sessionStorage.removeItem('khp_back_bottom');
+  } catch (e) {}
+  if (!want) return;
+  setTimeout(() => window.scrollTo(0, document.body.scrollHeight), 50);
 }
 function navTab(link, ev) {
   ev.preventDefault();
@@ -7361,7 +7761,7 @@ async function disableTfa() {
   const msg = document.getElementById('tfa-msg');
   const pwEl = document.getElementById('tfa-pw');
   const pw = pwEl ? pwEl.value : '';
-  if (!pw) { if (msg) msg.textContent = 'Enter your password first (in the field below).'; return; }
+  if (!pw) { if (msg) msg.textContent = 'Enter your password first (in the field above).'; return; }
   try {
     await api('/api/me/tfa/disable', {method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -7376,7 +7776,7 @@ async function regenRecoveryCodes() {
   const msg = document.getElementById('tfa-msg');
   const pwEl = document.getElementById('tfa-pw');
   const pw = pwEl ? pwEl.value : '';
-  if (!pw) { if (msg) msg.textContent = 'Enter your password first (in the field below).'; return; }
+  if (!pw) { if (msg) msg.textContent = 'Enter your password first (in the field above).'; return; }
   try {
     const j = await api('/api/me/tfa/recovery-codes', {method: 'POST',
       headers: {'Content-Type': 'application/json'},
