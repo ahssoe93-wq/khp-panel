@@ -2129,30 +2129,33 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .ro-label { flex: none; }
 .ro-val { margin-left: auto; text-align: right;
   flex: 1 1 120px; min-width: 0; }
-/* v6.2.27 (item 9a): the merged TODAY bar — ONE Violet #8B5CF6 bar
-   (white text) holding Today & Yesterday + TODAY'S INCOME. Header
-   line 1 "TODAY • N keys • M Ks", line 2 "Yesterday N (▼ -76)";
-   tap toggles the detail rows below (same numbers, broken out,
-   then the per-reseller income rows + TOTAL). Starts collapsed.
+/* v6.2.27 (item 9a) / v6.2.30 (items 1/2/6): the merged TODAY'S SUMMARY
+   bar — v6.2.30 is LIME, not violet: a lime #BFFF00 header strip
+   (dark #111827 text) over a dark #111827 body. Header line 1
+   "TODAY'S SUMMARY", line 2 "TODAY • N keys • M Ks" (no Yesterday
+   sub-line — the Today/Yesterday/Change rows below already carry
+   it). Tap toggles the detail rows below (same numbers, broken out,
+   then the per-owner rows + TOTAL). Starts collapsed.
    The old dark tvy box and amber money box are gone; the
    .tvy-detail-row / .money-row classes are reused inside it. */
-.today-bar { background: #8B5CF6; color: #fff; border-radius: 16px;
-  padding: 14px 16px 12px; margin-bottom: 12px; }
+.today-bar { background: #111827; color: #fff; border-radius: 16px;
+  padding: 0; margin-bottom: 12px; overflow: hidden; }
 .today-bar-head { display: flex; align-items: center; gap: 8px;
-  width: 100%; background: none; border: 0; padding: 0; margin: 0;
-  font: inherit; color: inherit; text-align: left; cursor: pointer; }
+  width: 100%; background: #BFFF00; color: #111827; border: 0; padding: 14px 16px 12px; margin: 0;
+  font: inherit; text-align: left; cursor: pointer; }
 .today-bar-main { flex: 1 1 auto; min-width: 0; display: flex;
   flex-direction: column; gap: 2px; }
-.today-bar-title { font-size: 18px; font-weight: 800; letter-spacing: .02em; }
-.today-bar-sub { font-size: 14px; font-weight: 700; opacity: .9; }
-.today-bar-chev { flex: none; font-size: 16px; font-weight: 800; }
-.today-bar-detail { margin-top: 10px; border-top: 2px solid rgba(255,255,255,.35);
-  padding-top: 8px; }
-.today-bar .tvy-detail-row span:first-child { color: rgba(255,255,255,.85); }
+.today-bar-title { font-size: 18px; font-weight: 800; letter-spacing: .02em;
+  color: #111827; white-space: nowrap; }
+.today-bar-sub { font-size: 14px; font-weight: 800; color: #111827;
+  white-space: nowrap; }
+.today-bar-chev { flex: none; font-size: 16px; font-weight: 800; color: #111827; }
+.today-bar-detail { padding: 10px 16px 12px; }
+.today-bar .tvy-detail-row span:first-child { color: #fff; }
 .today-bar .money-total { border-top-color: #fff; }
 .tvy-detail-row { display: flex; justify-content: space-between; gap: 8px;
   padding: 5px 0; font-size: 14px; font-weight: 700; }
-/* (m) TODAY'S INCOME rows, now inside the merged Violet TODAY bar:
+/* (m) TODAY'S INCOME rows, now inside the merged Lime TODAY bar:
    rows name / keys • months / amount, TOTAL row with a top rule.
    The two captions are gone (item 3). */
 .money-row { display: flex; align-items: baseline; gap: 8px;
@@ -2240,38 +2243,54 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    mode, where white would vanish on the light header — v6.2.12). */
 .hdr-title .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hdr-ver-sep { color: var(--muted); }
-/* Item 8 — merged TODAY'S SUMMARY bar (Design A): header money in
-   GOLD #FDE047; main rows white; the TOTAL block is a separate
-   GREEN block (dark green #166534 fill, bright green #4ADE80 text,
-   same style as the old SOLD box TOTAL). Collapsed shows the title
-   only — no numbers outside. */
-.today-bar-money { color: #FDE047; }
-.today-bar-detail { padding-bottom: 2px; }
+/* Item 8 — merged TODAY'S SUMMARY bar (Design A, v6.2.30 lime):
+   lime #BFFF00 header with dark #111827 text, dark #111827 body;
+   header money is dark on lime (not gold — gold is the owner-row
+   money below). Collapsed shows the title only — no numbers outside.
+   Item 7 — Today/Yesterday values ONE colour, cyan #22D3EE; Change
+   up green #4ADE80, down red #EF4444, zero neutral white; labels
+   stay white. Item 1 — money never wraps: .today-bar-money and the
+   header line-2 span are nowrap. */
+.today-bar-money { color: #111827; white-space: nowrap; }
+/* v6.2.30 (item 7): tvy value colours. Labels (first span) stay
+   white — see .today-bar .tvy-detail-row span:first-child above. */
+.tvy-val { color: #22D3EE; white-space: nowrap; }
+.tvy-change-up { color: #4ADE80; white-space: nowrap; }
+.tvy-change-down { color: #EF4444; white-space: nowrap; }
+.tvy-change-zero { color: #fff; white-space: nowrap; }
 /* One line per owner, name → keys → mo → money, JUSTIFIED with
    equal gaps (grid columns, not left-grouped + money at the far
    edge). Clear vertical spacing between rows — rows never stick
-   together. Tappable: opens that owner's drill-in. */
-.summary-rows { margin-top: 6px; }
-.summary-row { display: grid; grid-template-columns: 54px 1fr 1fr 1fr;
-  align-items: baseline; gap: 8px; padding: 10px 0; cursor: pointer;
+   together. Tappable: opens that owner's drill-in. v6.2.30
+   (items 1/2): each row is a dark card #1E293B; the money column
+   is auto width + nowrap so the full "294,000 Ks" fits, and the
+   keys/mo spans never wrap either. Money is GOLD #FDE047 (sample). */
+.summary-rows { margin-top: 6px; display: flex; flex-direction: column; gap: 8px; }
+.summary-row { display: grid; grid-template-columns: 48px minmax(0, 1fr) auto auto;
+  align-items: baseline; gap: 8px; padding: 10px 12px; cursor: pointer;
+  background: #1E293B; border-radius: 10px;
   color: #fff; font-size: 15px; font-weight: 700; }
-.summary-name { font-weight: 800; }
-.summary-keys { text-align: left; }
-.summary-mo { text-align: left; }
-.summary-money { text-align: right; font-weight: 800; }
-/* TOTAL green block: title + combined breakdown on the left,
-   keys + months on the right (same style as the SOLD box TOTAL). */
-.summary-total { display: flex; justify-content: space-between; gap: 10px;
-  background: #166534; color: #4ADE80; border-radius: 12px;
+.summary-name { font-weight: 800; white-space: nowrap; }
+.summary-keys { text-align: left; white-space: nowrap; }
+.summary-mo { text-align: left; white-space: nowrap; }
+.summary-money { text-align: right; font-weight: 800; color: #FDE047;
+  white-space: nowrap; }
+/* TOTAL green block (v6.2.30 item 3): headline row TOTAL (left,
+   bright green) + "N keys • N mo" (right, white), then the
+   breakdown as separate chips — one lighter-green #15803D pill
+   per duration, evenly spaced, white text. Zero chips when the
+   breakdown is empty (the chips row is not rendered at all). */
+.summary-total { background: #166534; color: #4ADE80; border-radius: 12px;
   padding: 12px 14px; margin: 10px 0 4px; }
-.summary-total-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.summary-total-head { display: flex; justify-content: space-between; gap: 10px;
+  align-items: baseline; }
 .summary-total-title { font-size: 17px; font-weight: 800; letter-spacing: .02em; }
-.summary-total-split { font-size: 13px; font-weight: 700; color: #4ADE80;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.summary-total-right { display: flex; flex-direction: column; gap: 2px;
-  text-align: right; flex: none; font-weight: 800; }
-.summary-total-keys { font-size: 17px; }
-.summary-total-mo { font-size: 14px; }
+.summary-total-keys { font-size: 17px; font-weight: 800; color: #fff;
+  white-space: nowrap; }
+.summary-total-chips { display: flex; gap: 8px; margin-top: 10px; }
+.summary-total-chip { flex: 1 1 0; min-width: 0; background: #15803D; color: #fff;
+  border-radius: 8px; padding: 8px 4px; text-align: center;
+  font-size: 14px; font-weight: 800; white-space: nowrap; }
 /* Day navigation ‹ Dec 3 › — inside the bar, main view and drill-in. */
 .summary-daynav { display: flex; align-items: center; justify-content: center;
   gap: 20px; padding: 10px 0 2px; color: #fff; }
@@ -2309,15 +2328,18 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   padding: 6px 0; font-size: 14px; font-weight: 700; color: #fff;
   cursor: pointer; }
 .summary-day.is-viewing { font-weight: 800; text-decoration: underline; }
-/* The merged bar's detail rows keep the violet readable: the
-   lavender secondary lines from Design A. */
-.today-bar .tvy-detail-row span:first-child { color: #EDE9FE; }
+/* v6.2.30 (item 7): the merged bar's detail-row labels stay white
+   (the rule above, .today-bar .tvy-detail-row span:first-child). */
 @media (max-width: 560px) {
   /* 360px phone: the owner row's four parts must stay on ONE line.
-     The name column shrinks so "236,000 Ks" never wraps. */
-  .summary-row { grid-template-columns: 44px 1fr 1fr 1fr; gap: 6px;
-    font-size: 14px; }
-  .summary-total-split { white-space: normal; }
+     The name column shrinks and the money column stays auto width
+     so "294,000 Ks" never wraps. */
+  .summary-row { grid-template-columns: 40px minmax(0, 1fr) auto auto; gap: 6px;
+    font-size: 14px; padding: 10px; }
+  .today-bar-title { font-size: 17px; }
+  .today-bar-sub { font-size: 13px; }
+  .summary-total-keys { font-size: 16px; }
+  .summary-total-chip { font-size: 13px; padding: 8px 2px; }
   .summary-buyer { gap: 8px; padding: 10px; font-size: 14px; }
 }
 
@@ -2360,3 +2382,35 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 }
 .card.client.search-highlight .bar { background: rgba(255, 255, 255, .35); }
 .card.client.search-highlight .bar > i { background: #fff; }
+/* ---- v6.2.30 (W3, items 4/9: drill-in lime style + reseller taps) ---- */
+/* (item 4) Drill-in lime header strip: LIME #BFFF00 fill, DARK
+   #111827 text — back arrow + title on one lime strip, same look
+   as the lime TODAY'S SUMMARY bar header. These rules sit last so
+   they win over the v6.2.29 drill-in rules (white text on violet). */
+.summary-drill-head { background: #BFFF00; color: #111827;
+  border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
+.summary-drill-head .summary-back { color: #111827; }
+.summary-drill-head .summary-drill-title { color: #111827; }
+/* (item 4) Drill-in TOTAL block at the TOP: same green block as
+   the main bar TOTAL (dark green #166534 fill, bright green
+   #4ADE80 title, white keys/mo), breakdown as separate chips —
+   each its own lighter-green pill (#15803D) with white text,
+   evenly spaced. No chips row at all when the breakdown is empty. */
+.summary-drill-total { background: #166534; color: #4ADE80;
+  border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
+.summary-drill-total-head { display: flex; justify-content: space-between;
+  align-items: baseline; gap: 10px; }
+.summary-drill-total-title { font-size: 17px; font-weight: 800;
+  letter-spacing: .02em; }
+.summary-drill-total-nums { font-size: 17px; font-weight: 800;
+  color: #fff; white-space: nowrap; }
+.summary-drill-chips { display: flex; gap: 8px; margin-top: 10px; }
+.summary-drill-chip { flex: 1 1 0; min-width: 0; text-align: center;
+  background: #15803D; color: #fff; border-radius: 8px;
+  padding: 6px 4px; font-size: 14px; font-weight: 800;
+  white-space: nowrap; }
+/* (item 9) Reseller tap targets on the main bar — the Today row
+   and the TOTAL block are tappable ONLY for a reseller (the
+   onclick is only rendered when !IS_ADMIN); admin keeps no tap
+   on Today. Pointer cursor shows they open the buyers list. */
+.summary-tappable { cursor: pointer; }
