@@ -35,14 +35,17 @@
     {# v6: the header shows the logged-in user's display name — the
        Super Admin sees "KHP PANEL", resellers see their channel name.
        Logged out (the shared login page) it says "KHP FAMILY PANEL".
-       v6.2.12: the version is NO LONGER beside the name (v6.2.10 put
-       it there, v6.2.11 kept it there flex:none) — it sits SMALL
-       right under "Own VPN Panel", white, so the channel name has
-       the whole row and is never cut. Long names shrink to fit
-       (fitHeaderTitle, floor 15px). #}
+       v6.2.29 (item 12): the version sits on the SAME line as
+       "Own VPN Panel" ("Own VPN Panel • V 6.2.29"), white, so the
+       channel name has the whole row and is never cut. Long names
+       shrink to fit (fitHeaderTitle, floor 15px). #}
     <h1>{{ session.get('display_name') or 'KHP FAMILY PANEL' }}</h1>
-    <div class="sub">Own VPN Panel</div>
-    <div class="hdr-ver-sub">V {{ app_version }}</div>
+    {# v6.2.29 (W2, item 12): ONE line — "Own VPN Panel • V 6.2.29"
+       — "Own VPN Panel" muted grey, "V …" white (dark mode; dark
+       ink on light mode, where white would vanish — see style.css).
+       The version still comes from APP_VERSION via the context
+       processor, so it reads 6.2.29 once the backend bumps it. #}
+    <div class="sub">Own VPN Panel <span class="hdr-ver-sep">•</span> <span class="hdr-ver-sub">V {{ app_version }}</span></div>
   </div>
   </div>
   <div class="spacer"></div>
@@ -59,7 +62,7 @@
     <span class="theme-ic theme-moon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg></span>
     <span id="theme-label">Dark</span>
   </button>
-  <a class="chip" href="{{ url_for('logout') }}">Logout</a>
+  <a class="chip" href="{{ url_for('logout') }}" onclick="resetDashboardCollapseState()">Logout</a>
   </div>
   {% endif %}
 </header>
