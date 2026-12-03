@@ -2,6 +2,10 @@
 {% set nav='servers' %}
 {% block title %}Servers — KHP Panel{% endblock %}
 {% block content %}
+{# v6.2.29 (W2, item 12): "Last checked" sits at the TOP, right
+   under the header — "Last checked - 5:58 PM" (dash, no
+   auto-refresh tail). Filled by app.js from /api/health. #}
+<div class="muted small" id="last-checked" style="margin-bottom:4px"></div>
 {# v6.2.25 (W4, r) + v6.2.26 (W5, item 18): notices — the admin
    notice (when addressed to the caller) + reseller notices
    addressed to the caller. Filled by app.js renderNotice() from
@@ -29,12 +33,11 @@
    (renderOver90Strip renders into #stats-over90-wrap now); the
    Resellers online row moved there too. #}
 <div id="down-banner"></div>
-{# v6.2.27 (item 9a): the merged Violet TODAY bar — Today &
-   Yesterday + TODAY'S INCOME in one bar (renderAdminDashRows),
-   filled by app.js from /api/key-overview. #}
+{# v6.2.29 (W2, items 8 + 11): the merged Violet TODAY'S SUMMARY
+   bar — Today & Yesterday + per-owner rows + TOTAL + day navigation
+   in one bar (renderAdminDashRows), for the admin AND every
+   reseller (their own sales only). The lime SOLD box is gone. #}
 <div id="dash-admin-rows"></div>
-<div id="today-money-box"></div>
-<div class="muted small" id="last-checked" style="margin-bottom:4px"></div>
 
 <div class="findbox find-key" id="find-key-box">
   <button type="button" class="findbox-head" id="find-key-head" onclick="openFindBox('key')" aria-label="Find a key">
@@ -48,14 +51,9 @@
 </div>
 <div id="search-results"></div>
 
-{# v6.2.9: FIND A SERVER is gone (user order 2026-11-29 23:37) — the
-   TODAY'S SOLD KEY box lives in its place, rendered by app.js
-   renderSoldKeyBox() from the /api/key-overview "sold" payload. #}
-<div id="sold-key-box"></div>
-{# v6.2.25 (W4, q): reseller dashboard Contact KHP shortcut —
-   filled by app.js renderResellerContactKHP() for resellers only
-   (opens the in-panel Messages thread with the admin). #}
-<div id="reseller-contact-khp"></div>
+{# v6.2.29 (W2, items 8 + 10): the lime TODAY'S SOLD KEY box is
+   gone (merged into the TODAY'S SUMMARY bar above) and the green
+   reseller-dashboard shortcut button is gone too. #}
 <div id="server-list"><div class="spin">Loading servers…</div></div>
 </div>
 {# v6.2.1: down-only view — opened by tapping the red Down Servers
