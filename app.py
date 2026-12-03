@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.29"
+APP_VERSION = "6.2.30"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4295,7 +4295,12 @@ OVERVIEW_LIST_CAP = 100
 #     {ok, date, sold, sold_by_owner, partial}. sold_by_owner is
 #     null for a reseller. Day must be within [today-29, today].
 #     The numbers are the same ones the old full payload carried
-#     for that day (same scan, same sold_payload).
+#     for that day (same scan, same sold_payload). v6.2.30 (item 5):
+#     also carries today_vs_yesterday {today, yesterday} relative
+#     to the REQUESTED day — both read off the same history-day
+#     totals as the day view, so a past day's Yesterday is the
+#     previous day's total (never 0 while history exists). The
+#     main payload's today_vs_yesterday is untouched.
 #   GET /api/key-overview?check=1 -> staleness probe, NO scan:
 #     {ok, stale, checked_at, version, etag}. Lets the frontend
 #     show its snapshot on entry and fetch the full payload only
@@ -4364,6 +4369,34 @@ def _owner_day_payload(owner_day, day, today):
     return sold_payload([], day)
 
 
+def _day_totals(payload, day, today):
+    """v6.2.30 (item 5): the total for one date exactly as the day
+    view shows it — the caller's own day payload plus, for the
+    admin, every reseller's day payload, all read off the same
+    history-day totals the ?day= response carries (frozen ledger
+    rows winning for their dates, same as _day_payload_from_full /
+    _owner_day_payload). A reseller sees only their own day
+    payload (their sold_by_owner is None)."""
+    total = _day_payload_from_full(payload, day, today)["total"]
+    sbo = payload.get("sold_by_owner")
+    if sbo:
+        for d in sbo.values():
+            total += _owner_day_payload(d, day, today)["total"]
+    return total
+
+
+def _day_tvy(payload, day, today):
+    """v6.2.30 (item 5): today_vs_yesterday for a ?day= view — the
+    viewed day's total and the previous day's total, both read off
+    the same history-day totals the day view itself renders, so
+    the two numbers can never disagree. A day with no
+    previous-day history reports 0, never blank (a date before
+    the 30-day window simply has no history day)."""
+    prev = day - timedelta(days=1)
+    return {"today": _day_totals(payload, day, today),
+            "yesterday": _day_totals(payload, prev, today)}
+
+
 @app.route("/api/key-overview")
 @login_required
 def api_key_overview():
@@ -4404,7 +4437,12 @@ def api_key_overview():
             if main and now - main[0] < 60:
                 resp = {"ok": True, "date": day_arg,
                         "sold": main[1]["sold"],
-                        "sold_by_owner": None, "partial": False}
+                        "sold_by_owner": None, "partial": False,
+                        # v6.2.30 (item 5): today rides the main
+                        # payload, so its tvy rides along too — the
+                        # main bar's Today/Yesterday, unchanged.
+                        "today_vs_yesterday":
+                            main[1].get("today_vs_yesterday")}
                 if main[1].get("sold_by_owner"):
                     resp["sold_by_owner"] = {
                         o: {"date": d["date"], "buyers": d["buyers"],
@@ -4415,7 +4453,11 @@ def api_key_overview():
         payload, any_failed = _compute_overview_payload()
         resp = {"ok": True, "date": day_arg,
                 "sold": _day_payload_from_full(payload, day, today),
-                "sold_by_owner": None, "partial": bool(any_failed)}
+                "sold_by_owner": None, "partial": bool(any_failed),
+                # v6.2.30 (item 5): the viewed day's Yesterday is
+                # the previous day's total off the same history-day
+                # totals as the day view itself (see _day_tvy).
+                "today_vs_yesterday": _day_tvy(payload, day, today)}
         if payload.get("sold_by_owner"):
             resp["sold_by_owner"] = {
                 o: _owner_day_payload(d, day, today)
