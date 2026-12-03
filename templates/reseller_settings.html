@@ -103,11 +103,15 @@
 </div>
 {# v6.2.25 (W4, l/x) — END W4 BLOCK #}
 
-{# v6.2.25 (W3, items t/v): reseller two-factor auth + own login
-   history + own active sessions. Same element IDs as the admin
-   Security section (only one Settings page loads at a time), so the
-   shared JS works on both. No audit log and no password change here
-   — those stay admin-only. #}
+{# v6.2.35 (item 1): the reseller "Login history" card is GONE —
+   resellers must not see it at all. (Admin Settings keeps its own
+   card, unchanged.) loadLoginHistory() no-ops when
+   #login-history-list is absent, so no JS change is needed. #}
+{# v6.2.25 (W3, items t/v): reseller two-factor auth + own active
+   sessions. Same element IDs as the admin Security section (only
+   one Settings page loads at a time), so the shared JS works on
+   both. No audit log and no password change here — those stay
+   admin-only. #}
 {# --- W3-SECURITY-START --- #}
 <div class="card" style="margin-bottom:14px">
   <h3 style="margin-bottom:4px">Two-factor auth</h3>
@@ -139,12 +143,6 @@
     <button class="btn ghost block" onclick="regenRecoveryCodes()">New recovery codes</button>
   </div>
   <div class="muted small" id="tfa-msg" style="margin-top:8px"></div>
-</div>
-
-<div class="card" style="margin-bottom:14px">
-  <h3 style="margin-bottom:4px">Login history</h3>
-  <p class="muted small">Your logins — when, and from where.</p>
-  <div id="login-history-list" style="margin-top:10px"><div class="spin">Loading…</div></div>
 </div>
 
 <div class="card">
