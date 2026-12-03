@@ -258,6 +258,21 @@ let OV_BY_OWNER = {};
 let OV_TOTAL = null;
 let OV_STATS = null, OVERVIEW_LOADED = false;
 let EXP_COUNTS = {};
+// v6.2.34 (fix): the server's per-server expiring-count map from
+// /api/key-overview — the TRUE counts from the full lists, counted
+// before the 5-row slimming. Null when the payload predates the map
+// (or a snapshot written before it); the row-count fallback below
+// still applies then, exactly as v6.2.33 counted.
+let OV_EXP_BY_SERVER = null;
+function expCountsFromRows() {
+  // the old row count: exact only while the lists are whole, and
+  // the fallback when no map arrived (old payload / old snapshot).
+  const m = {};
+  Object.values(OV_BY_OWNER).forEach(o => {
+    (o.expiring || []).forEach(c => { m[c.server_id] = (m[c.server_id] || 0) + 1; });
+  });
+  return m;
+}
 // v6.2.25 (W4, k): the caller's own per-user labels, loaded once
 // per dashboard load. MY_LABELS = {channel, servers: {id: label}}.
 // Admin dashboards never apply these (canonical names stay); a
@@ -367,9 +382,20 @@ let SOLD_BY_OWNER_LOADED = false;
 // and, crucially, the snapshot is now KEYED BY USER: restoring an
 // admin's snapshot into a reseller's session (same tab, new login)
 // leaked the admin's view. A snapshot restores only for its own user.
+// v6.2.34 (W2, item 1): the last snapshot JSON actually written by
+// persistTabCache — an unchanged re-serialization skips setItem
+// entirely. Declared HERE, above the restore block, so the block
+// below can seed it from the stored bytes (a `let` below the block
+// would be a temporal-dead-zone throw inside this try, and the
+// catch would swallow the whole restore).
+let _lastTabCacheJson = null;
 try {
-  const _s = JSON.parse(sessionStorage.getItem('khp_nav_cache_v3') || 'null');
+  const _raw = sessionStorage.getItem('khp_nav_cache_v3');
+  const _s = JSON.parse(_raw || 'null');
   if (_s && _s.user === BODY_USER) {
+    // the stored bytes ARE the last write: the first persist after a
+    // restore serializes to the same string and writes nothing.
+    _lastTabCacheJson = _raw;
     NAV_CACHE = _s.nav || {};
     SERVERS = _s.servers || [];
     HEALTH = _s.health || {};
@@ -396,15 +422,46 @@ try {
     SUMMARY_DATE = _s.summaryDate || null;
     SUMMARY_OWNER = _s.summaryOwner || null;
     EXPANDED = new Set(_s.expanded || []);
-    EXP_COUNTS = {};
-    Object.values(OV_BY_OWNER).forEach(o => {
-      (o.expiring || []).forEach(c => { EXP_COUNTS[c.server_id] = (EXP_COUNTS[c.server_id] || 0) + 1; });
-    });
+    // v6.2.34 (fix): the snapshot carries the map (persistTabCache
+    // stores expCounts) — a restored slimmed preview must not be
+    // re-counted from its 5 rows. An old snapshot without it falls
+    // back to the row count, as before.
+    OV_EXP_BY_SERVER = _s.expCounts || null;
+    EXP_COUNTS = OV_EXP_BY_SERVER ? Object.assign({}, OV_EXP_BY_SERVER)
+      : expCountsFromRows();
   }
 } catch (e) { /* private mode / quota: in-memory cache still works */ }
+/* v6.2.34 (W2, item 1): the snapshot write is DEFERRED ~250 ms
+   trailing — a tap answers at once and the snapshot lands a moment
+   later; a burst of taps / ticks coalesces into ONE write. The HTML
+   capture in snapshotTab still happens at call time; only the big
+   JSON.stringify + setItem moves. flushTabCache() writes at once
+   (pagehide / hidden tab), so a server-page visit or tab switch
+   still captures the latest state. */
+let _snapshotTimer = null;
+function scheduleTabCacheWrite() {
+  if (_snapshotTimer) clearTimeout(_snapshotTimer);
+  _snapshotTimer = setTimeout(() => { _snapshotTimer = null; persistTabCache(); }, 250);
+}
+function flushTabCache() {
+  if (_snapshotTimer) { clearTimeout(_snapshotTimer); _snapshotTimer = null; }
+  persistTabCache();
+}
+function armTabCacheFlush() {
+  try {
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) flushTabCache();
+      });
+      if (typeof window !== 'undefined' && window.addEventListener)
+        window.addEventListener('pagehide', flushTabCache);
+    }
+  } catch (e) { /* best-effort: the deferred write still lands */ }
+}
+armTabCacheFlush();
 function persistTabCache() {
   try {
-    sessionStorage.setItem('khp_nav_cache_v3', JSON.stringify({
+    const json = JSON.stringify({
       user: BODY_USER,
       nav: NAV_CACHE, servers: SERVERS, health: HEALTH,
       checkedAt: CHECKED_AT, byOwner: OV_BY_OWNER, ovTotal: OV_TOTAL,
@@ -413,7 +470,16 @@ function persistTabCache() {
       soldHist: SOLD_HIST, soldDate: SOLD_DATE, // v6.2.28 (W1)
       ovTvy: OV_TVY, ovTodayMoney: OV_TODAY_MONEY, // v6.2.28 (W1)
       summaryDate: SUMMARY_DATE, summaryOwner: SUMMARY_OWNER, // v6.2.29 (W2)
-      expanded: [...EXPANDED]}));
+      expanded: [...EXPANDED],
+      // v6.2.34 (fix): the per-server expiring-count map — a
+      // restored snapshot must not re-count the slimmed preview.
+      expCounts: EXP_COUNTS});
+    // v6.2.34 (W2, item 1): unchanged state serializes identically
+    // — an unchanged 60s tick writes NOTHING (was: a ~340 KB
+    // synchronous write on every tap + every tick).
+    if (json === _lastTabCacheJson) return;
+    _lastTabCacheJson = json;
+    sessionStorage.setItem('khp_nav_cache_v3', json);
   } catch (e) { /* ignore */ }
 }
 const COUNTRY_ORDER = ['Singapore', 'Japan', 'Thailand'];
@@ -507,7 +573,9 @@ async function loadDashboard(force) {
       EXPANDED.add('owner:admin');
       localStorage.setItem('khp_owner_seeded_v61', '1');
     }
-    renderServers();
+    // v6.2.34 (W2, item 2): ONE render per load, at the end — the
+    // intermediate renders after servers / health / sales / labels
+    // are gone (each rebuilt the whole dashboard HTML string).
     const h = await healthP;
     if (h) {
       HEALTH = {};
@@ -524,16 +592,14 @@ async function loadDashboard(force) {
       // not the health total (active = enabled + not expired + under GB).
       document.getElementById('last-checked').textContent =
         'Last checked - ' + fmtTime(CHECKED_AT);
-      renderServers();
     }
     const oj = await ovP;
-    if (oj) applyOverview(oj);
+    if (oj) applyOverview(oj, {deferRender: true});
     // v6.2.2: the sale set landed in parallel — stamp the badges +
     // the box now that SERVERS is the fresh list (loadSales applied
     // them to the stale list while the fetch was in flight).
     await salesP;
     applySalesToServers();
-    renderServers();
     // v6.2.25 (W4, k/r/x): labels landed in parallel — the server
     // rows re-render with the caller's own names now that MY_LABELS
     // is filled (the early render above used canonical names).
@@ -541,18 +607,18 @@ async function loadDashboard(force) {
     await labelsP;
     await noticeP;
     await lockP;
-    renderServers();
     renderNotice();
     // v6.2.22 (W2): the moved-keys set landed in parallel too —
     // apply it and re-render so the MOVED KEYS bars get their
     // counts on the first load, not only on the next refresh.
     const mj = await movesP;
-    if (mj) { applyMoves(mj); renderServers(); }
+    if (mj) applyMoves(mj);
     // v6.2.26 (item 4): a Main Back landing collapses every dashboard
     // section (consumes the one-shot flag; also finalizes the
     // collapse now that SERVERS is fresh — see
     // maybeCollapseAllDashboard).
     if (typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard();
+    renderServers(); // v6.2.34 (W2, item 2): THE one render of the load.
     snapshotTab('/dashboard');
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
@@ -571,9 +637,11 @@ async function loadDashboard(force) {
 async function refreshDashboardQuiet() {
   if (!document.getElementById('server-list')) return; // not on dashboard
   // v6.2.25 (W4, k/x): the snapshot-restore path never runs
-  // loadDashboard, so labels + the auto-lock timer arm here too
-  // (labels re-render the rows once they land).
-  loadMyLabelsAndNotes().then(() => renderServers()).catch(() => {});
+  // loadDashboard, so labels + the auto-lock timer arm here too.
+  // v6.2.34 (W2, item 2): labels are AWAITED below and land before
+  // the single end-of-tick render (was: a second renderServers in
+  // a .then when the labels landed).
+  const labelsP = loadMyLabelsAndNotes().catch(() => null);
   ensureAutoLock().catch(() => {});
   try {
     const healthP = api('/api/health').catch(() => null);
@@ -595,18 +663,18 @@ async function refreshDashboardQuiet() {
       statEl.parentElement.classList.toggle('down', online < h.health.length);
       document.getElementById('last-checked').textContent =
         'Last checked - ' + fmtTime(CHECKED_AT);
-      renderServers();
     }
     const oj = await ovP;
-    if (oj) applyOverview(oj);
+    if (oj) applyOverview(oj, {deferRender: true});
     // v6.2.2: a pick made on another device shows up within 60s —
     // the sale set is re-fetched on every quiet tick.
     await salesP;
     applySalesToServers();
-    renderServers();
     const mj2 = await movesP; // v6.2.22 (W2): same, for moved keys
-    if (mj2) { applyMoves(mj2); renderServers(); }
+    if (mj2) applyMoves(mj2);
     await noticeP; // v6.2.25 (W4, r): a new/edited notice shows up within 60s
+    await labelsP; // v6.2.34 (W2, item 2): rows carry the caller's own names
+    renderServers(); // v6.2.34 (W2, item 2): THE one render of the tick.
     snapshotTab('/dashboard');
     reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
   } catch (e) { /* quiet: a failed background tick just tries again next minute */ }
@@ -945,12 +1013,17 @@ function bindClientListTap() {
    actually carries it. A partial / missing field (or a payload that
    arrives while an older scan is still the truth) leaves the
    last-known bar + badges in place; the renderers below do the same. */
-function applyOverview(j) {
+function applyOverview(j, opts) {
   if (!j) return; // a null payload must never clear anything
   OVERVIEW_LOADED = true;
   if (j.stats) OV_STATS = j.stats;
   if (j.by_owner) OV_BY_OWNER = j.by_owner;
   if (j.total) OV_TOTAL = j.total;
+  // v6.2.34 (W2, item 3): a fresh overview replaces the buckets with
+  // slimmed previews — drop any fetched full lists, so the next
+  // "See all" / bulk action fetches fresh rows (a stale full list
+  // would show keys another device already renewed / deleted).
+  if (j.by_owner || j.total) SEC_FULL = {};
   // v6.2.9: TODAY'S SOLD KEY rides this payload (caller's own
   // servers only — the server scopes it, the client just renders).
   // v6.2.10 (item 2): the 30-day history rides along too.
@@ -969,10 +1042,14 @@ function applyOverview(j) {
   renderOver90Strip();
   renderAdminDashRows();
   renderTodayMoneyBox();
-  EXP_COUNTS = {};
-  Object.values(OV_BY_OWNER).forEach(o => {
-    (o.expiring || []).forEach(c => { EXP_COUNTS[c.server_id] = (EXP_COUNTS[c.server_id] || 0) + 1; });
-  });
+  // v6.2.34 (fix): the per-server "N expiring" note reads the
+  // server's map — TRUE counts from the full lists, never the
+  // 5-row preview length (a slimmed preview showed 3 where the
+  // true count is 44). A payload without the map falls back to
+  // the old row count.
+  OV_EXP_BY_SERVER = j.expiring_by_server || null;
+  EXP_COUNTS = OV_EXP_BY_SERVER ? Object.assign({}, OV_EXP_BY_SERVER)
+    : expCountsFromRows();
   const setStat = (id, v) => {
     const el = document.getElementById(id);
     if (el) el.textContent = v;
@@ -987,7 +1064,10 @@ function applyOverview(j) {
     // reseller: own servers only — the payload is already scoped).
     setStat('stat-online', (j.stats.online || 0).toLocaleString('en-US'));
   }
-  renderServers(); // sections live inside the server list now
+  // v6.2.34 (W2, item 2): the 60s tick / load callers render once at
+  // the end themselves — opts.deferRender skips this internal render
+  // so the tick renders exactly once.
+  if (!opts || !opts.deferRender) renderServers(); // sections live inside the server list now
   renderSoldKeyBox(); // v6.2.9: the box above the server list
   reassertMsgView(); // v6.2.18 (item 2): stats stay hidden in Messages
 }
@@ -4374,10 +4454,85 @@ function toggleOwnerSection(owner, which) {
   localStorage.setItem('khp_sec_' + BODY_USER + '_' + owner + '_' + which + '_collapsed', v ? '1' : '0');
   renderServers();
 }
-function toggleOwnerSectionAll(owner, which, showAll) {
+async function toggleOwnerSectionAll(owner, which, showAll) {
   const k = secKey(owner, which);
-  if (showAll) SEC_ALL.add(k); else SEC_ALL.delete(k);
+  if (showAll) {
+    // v6.2.34 (W2, item 3): "See all" fetches the full list FIRST —
+    // the preview's 5 rows are not the whole section. A failed fetch
+    // leaves the preview in place (no expansion, no error toast).
+    if (!(k in SEC_FULL) && secTotal(owner, which) > secRows(owner, which).length) {
+      const ok = await ensureFullSecList(owner, which);
+      if (!ok) return;
+    }
+    SEC_ALL.add(k);
+  } else SEC_ALL.delete(k);
   renderServers();
+}
+/* v6.2.34 (W2, item 3): the overview payload now carries only a
+   5-row PREVIEW per section (W1 slimmed the lists); the full
+   capped-100 list loads ON DEMAND from /api/key-overview/lists.
+   SEC_FULL caches a fetched full list per section (owner|which);
+   the cache is dropped whenever a fresh overview replaces the
+   buckets (see applyOverview), so a re-expand always fetches
+   fresh rows. */
+let SEC_FULL = {}; // secKey -> full rows (fetched on demand)
+let SEC_FULL_LOADING = {}; // secKey -> true while a fetch is in flight
+async function fetchFullKeyList(listKey, owner) {
+  // ONE place that builds the on-demand lists URL (v6.2.34 W1
+  // contract): /api/key-overview/lists?which=<expiring|low_gb|expired>
+  // &owner=<owner id, empty for the TOTAL sections>. Returns the
+  // rows array (the capped-100 list, same sort as the overview).
+  const o = (owner === 'total') ? '' : owner;
+  const j = await api('/api/key-overview/lists?which=' + encodeURIComponent(listKey) +
+    '&owner=' + encodeURIComponent(o));
+  return (j && j.rows) ? j.rows : [];
+}
+function secTotal(owner, which) {
+  // the section's TRUE total (from the overview totals — never the
+  // list length, which is only the 5-row preview now).
+  const o = owner === 'total' ? OV_TOTAL : OV_BY_OWNER[owner];
+  const t = o ? o.totals : null;
+  if (!t) return 0;
+  return t[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'] || 0;
+}
+function secRows(owner, which) {
+  // the rows a section shows / acts on: the fetched full list when
+  // cached, else the slimmed preview from the overview payload.
+  const full = SEC_FULL[secKey(owner, which)];
+  if (full) return full;
+  const m = SEC_META[which];
+  if (owner === 'total') return OV_TOTAL ? (OV_TOTAL[m.listKey] || []) : [];
+  const o = OV_BY_OWNER[owner];
+  return o ? (o[m.listKey] || []) : [];
+}
+async function ensureFullSecList(owner, which) {
+  // Fetch the full list for a section when the preview is not the
+  // whole truth (true total > preview rows) and no full list is
+  // cached yet. Merges the rows into the overview bucket (so
+  // applyKeyPatch sees the same rows) and returns true when the
+  // full list is in hand.
+  const k = secKey(owner, which);
+  if (k in SEC_FULL || SEC_FULL_LOADING[k]) return k in SEC_FULL;
+  const preview = secRows(owner, which);
+  if (secTotal(owner, which) <= preview.length) return true; // preview IS all
+  SEC_FULL_LOADING[k] = true;
+  try {
+    const rows = await fetchFullKeyList(SEC_META[which].listKey, owner);
+    SEC_FULL[k] = rows;
+    const m = SEC_META[which];
+    if (owner === 'total') { if (OV_TOTAL) OV_TOTAL[m.listKey] = rows; }
+    else if (OV_BY_OWNER[owner]) OV_BY_OWNER[owner][m.listKey] = rows;
+    // v6.2.34 (fix): the map stays the source of truth for the
+    // note — the fetched full rows agree with it (the same full
+    // list the map was counted from), so never re-count from rows
+    // while a map is in hand (other owners are still previews).
+    // Without a map (old payload) the row count is the fallback.
+    if (which === 'exp3' && !OV_EXP_BY_SERVER) {
+      EXP_COUNTS = expCountsFromRows();
+    }
+    return true;
+  } catch (e) { return false; } // preview stays: the tap simply does not expand further
+  finally { delete SEC_FULL_LOADING[k]; }
 }
 function secHeaderHtml(owner, which, title, total) {
   const m = SEC_META[which];
@@ -4401,23 +4556,29 @@ function secBodyHtml(owner, which, list, total) {
   if (!OVERVIEW_LOADED) return '<div class="spin">Loading…</div>';
   if (!list.length) return '<div class="empty">' + m.empty + '</div>';
   const all = SEC_ALL.has(secKey(owner, which));
-  const shown = all ? list : list.slice(0, 5);
+  // v6.2.34 (W2, item 3): "all" only counts when the full list is
+  // actually in hand — after a fresh overview drops the cache, an
+  // expanded section falls back to its 5-row preview + "See all".
+  // The button gates on the TRUE total, never the list length (the
+  // preview is only 5 rows now, so list.length > 5 is never true).
+  const showingAll = all && (secKey(owner, which) in SEC_FULL);
+  const shown = showingAll ? list : list.slice(0, 5);
   let body = '';
   // v6.1.2: bulk delete on EXPIRED sections only — Select all +
   // Delete selected above the rows, checkboxes on the rows. Expiring
   // / Low keys are still active, so they never get a delete bar.
-  if (which === 'expired') body += expSelBarHtml(owner, list);
+  if (which === 'expired') body += expSelBarHtml(owner, list, total);
   // v6.1.3: bulk renew on EXPIRING sections only — Select all +
   // month picker + Renew selected above the rows, checkboxes on the
   // rows. Expired / Low keys never get a renew bar.
-  if (which === 'exp3') body += renSelBarHtml(owner, list);
+  if (which === 'exp3') body += renSelBarHtml(owner, list, total);
   body += shown.map(m.row).join('');
-  if (!all && list.length > 5) {
+  if (!showingAll && total > 5) {
     body += '<button class="see-all" onclick="toggleOwnerSectionAll(\'' + esc(owner) + '\', \'' + which + '\', true)">See all ' + total + ' →</button>';
-  } else if (all && list.length > 5) {
+  } else if (showingAll && total > 5) {
     body += '<button class="see-all" onclick="toggleOwnerSectionAll(\'' + esc(owner) + '\', \'' + which + '\', false)">Show less ↑</button>';
   }
-  if (all && list.length < total) {
+  if (showingAll && list.length < total) {
     body += '<div class="muted small" style="text-align:center;padding:6px 0">Showing ' + list.length + ' of ' + total + '</div>';
   }
   return body;
@@ -4829,6 +4990,10 @@ function resetDashboardCollapseState() {
           s.summaryDate = null;
           s.summaryOwner = null;
           sessionStorage.setItem('khp_nav_cache_v3', JSON.stringify(s));
+          // v6.2.34 (W2, item 1): the stored bytes changed behind
+          // persistTabCache's back — forget the last-written string
+          // so the next persist is not wrongly skipped.
+          _lastTabCacheJson = null;
         }
       }
       sessionStorage.removeItem('khp_main_back_landing');
@@ -5393,7 +5558,9 @@ function ownerSectionsHtml(owner) {
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     // the payload lists are keyed 'expiring' / 'low_gb' / 'expired',
     // NOT by the section id ('exp3' / 'lowgb') — see SEC_META.listKey.
-    const list = o ? (o[m.listKey] || []) : [];
+    // v6.2.34 (W2, item 3): the fetched full list when cached, else
+    // the slimmed preview — one source for render + bulk actions.
+    const list = secRows(owner, which);
     const collapsed = secCollapsed(owner, which);
     const h = secHeaderHtml(owner, which, m.title, total);
     if (collapsed) return h;
@@ -5419,7 +5586,9 @@ function totalSectionsHtml() {
   return totalSalesBoxHtml() + totalMovedBoxHtml() + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
-    const list = OV_TOTAL ? (OV_TOTAL[m.listKey] || []) : [];
+    // v6.2.34 (W2, item 3): the fetched full list when cached, else
+    // the slimmed preview — one source for render + bulk actions.
+    const list = secRows('total', which);
     const collapsed = secCollapsed('total', which);
     const h = secHeaderHtml('total', which, 'Total ' + m.title, total);
     if (collapsed) return h;
@@ -5832,17 +6001,18 @@ function expiredRowHtml(c) {
 let EXP_SEL = new Set();
 function expSelKey(serverId, proto, name) { return serverId + '|' + proto + '|' + name; }
 function expSectionList(owner) {
-  // the listed expired keys for one section ('total' or an owner)
-  if (owner === 'total') return OV_TOTAL ? (OV_TOTAL.expired || []) : [];
-  const o = OV_BY_OWNER[owner];
-  return o ? (o.expired || []) : [];
+  // v6.2.34 (W2, item 3): the fetched full list when cached, else
+  // the slimmed preview — the bulk actions fetch first (see
+  // toggleExpSelAll / deleteExpiredSelected), so this is the full
+  // list by the time anything acts on it.
+  return secRows(owner, 'expired');
 }
-function expSelBarHtml(owner, list) {
+function expSelBarHtml(owner, list, total) {
   const n = list.filter(c => EXP_SEL.has(expSelKey(c.server_id, c.protocol || 'outline', c.name))).length;
   const allChecked = list.length > 0 && n === list.length;
   return '<div class="sel-bar exp-sel-bar" data-owner="' + esc(owner) + '">' +
     '<label class="sel-all"><input type="checkbox"' + (allChecked ? ' checked' : '') +
-    ' onchange="toggleExpSelAll(\'' + esc(owner) + '\', this.checked)"> <span>Select all (' + list.length + ')</span></label>' +
+    ' onchange="toggleExpSelAll(\'' + esc(owner) + '\', this.checked)"> <span>Select all (' + (total || list.length) + ')</span></label>' +
     '<button class="btn danger sm" style="display:' + (n ? '' : 'none') + '" onclick="deleteExpiredSelected(\'' + esc(owner) + '\', this)">Delete selected (' + n + ')</button></div>';
 }
 function toggleExpSel(cb) {
@@ -5850,7 +6020,10 @@ function toggleExpSel(cb) {
   if (cb.checked) EXP_SEL.add(k); else EXP_SEL.delete(k);
   updateExpSelBars();
 }
-function toggleExpSelAll(owner, checked) {
+async function toggleExpSelAll(owner, checked) {
+  // v6.2.34 (W2, item 3): "Select all" means ALL keys — fetch the
+  // full list FIRST, then select from it (never just the preview 5).
+  await ensureFullSecList(owner, 'expired');
   const list = expSectionList(owner);
   // selecting all also expands the section, so every selected row is
   // visible (the preview shows only 5).
@@ -5886,6 +6059,9 @@ function updateExpSelBars() {
   });
 }
 async function deleteExpiredSelected(owner, btn) {
+  // v6.2.34 (W2, item 3): fetch the full list FIRST — the delete set
+  // is every selected key, never just the preview rows.
+  await ensureFullSecList(owner, 'expired');
   const list = expSectionList(owner);
   const items = list.filter(c => EXP_SEL.has(expSelKey(c.server_id, c.protocol || 'outline', c.name)));
   if (!items.length) return;
@@ -5932,17 +6108,18 @@ async function deleteExpiredSelected(owner, btn) {
 let REN_SEL = new Set();
 function renSelKey(serverId, proto, name) { return serverId + '|' + proto + '|' + name; }
 function expiringSectionList(owner) {
-  // the listed expiring keys for one section ('total' or an owner)
-  if (owner === 'total') return OV_TOTAL ? (OV_TOTAL.expiring || []) : [];
-  const o = OV_BY_OWNER[owner];
-  return o ? (o.expiring || []) : [];
+  // v6.2.34 (W2, item 3): the fetched full list when cached, else
+  // the slimmed preview — the bulk actions fetch first (see
+  // toggleRenSelAll / renewExpiringSelected), so this is the full
+  // list by the time anything acts on it.
+  return secRows(owner, 'exp3');
 }
-function renSelBarHtml(owner, list) {
+function renSelBarHtml(owner, list, total) {
   const n = list.filter(c => REN_SEL.has(renSelKey(c.server_id, c.protocol || 'outline', c.name))).length;
   const allChecked = list.length > 0 && n === list.length;
   return '<div class="sel-bar ren-sel-bar" data-owner="' + esc(owner) + '">' +
     '<label class="sel-all"><input type="checkbox"' + (allChecked ? ' checked' : '') +
-    ' onchange="toggleRenSelAll(\'' + esc(owner) + '\', this.checked)"> <span>Select all (' + list.length + ')</span></label>' +
+    ' onchange="toggleRenSelAll(\'' + esc(owner) + '\', this.checked)"> <span>Select all (' + (total || list.length) + ')</span></label>' +
     '<button class="btn sm" style="display:' + (n ? '' : 'none') + '" onclick="renewExpiringSelected(\'' + esc(owner) + '\', this)">Renew selected (' + n + ')</button></div>';
 }
 function toggleRenSel(cb) {
@@ -5950,7 +6127,10 @@ function toggleRenSel(cb) {
   if (cb.checked) REN_SEL.add(k); else REN_SEL.delete(k);
   updateRenSelBars();
 }
-function toggleRenSelAll(owner, checked) {
+async function toggleRenSelAll(owner, checked) {
+  // v6.2.34 (W2, item 3): "Select all" means ALL keys — fetch the
+  // full list FIRST, then select from it (never just the preview 5).
+  await ensureFullSecList(owner, 'exp3');
   const list = expiringSectionList(owner);
   // selecting all also expands the section, so every selected row is
   // visible (the preview shows only 5).
@@ -5986,6 +6166,9 @@ function updateRenSelBars() {
   });
 }
 async function renewExpiringSelected(owner, btn) {
+  // v6.2.34 (W2, item 3): fetch the full list FIRST — the renew set
+  // is every selected key, never just the preview rows.
+  await ensureFullSecList(owner, 'exp3');
   const list = expiringSectionList(owner);
   const items = list.filter(c => REN_SEL.has(renSelKey(c.server_id, c.protocol || 'outline', c.name)));
   if (!items.length) return;
@@ -6238,6 +6421,11 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
       return d;
     };
     let d3 = 0, dL = 0, dX = 0;
+    // v6.2.34 (fix): whether THIS key is in an expiring list NOW,
+    // captured before patchLists runs — the note only moves when
+    // the patched key itself leaves the expiring list.
+    const _patchWasExp = OV_EXP_BY_SERVER && Object.values(OV_BY_OWNER).some(o =>
+      (o.expiring || []).some(c => c.server_id === serverId && c.name === oldName));
     Object.values(OV_BY_OWNER).forEach(o => {
       const d = patchLists(o);
       d3 += d[0]; dL += d[1]; dX += d[2];
@@ -6254,10 +6442,25 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
       setStat('stat-expiring3', OV_STATS.expiring_3d);
       setStat('stat-expired', OV_STATS.expired);
     }
-    EXP_COUNTS = {};
-    Object.values(OV_BY_OWNER).forEach(o => {
-      (o.expiring || []).forEach(c => { EXP_COUNTS[c.server_id] = (EXP_COUNTS[c.server_id] || 0) + 1; });
-    });
+    // v6.2.34 (fix): with a map in hand, never re-count from the
+    // slimmed preview rows — that would drop the note back to the
+    // preview counts. The patch touches at most one key, so the
+    // note only moves when THAT key leaves the expiring list (a
+    // renewal / delete / swap); a rename keeps it (the row stays,
+    // under its new name). Without a map, the row count is the
+    // fallback, as before. (A key expiring but outside the 5-row
+    // preview stays counted until the next overview refresh —
+    // the quiet re-fetch corrects that drift, as elsewhere.)
+    if (OV_EXP_BY_SERVER) {
+      const _afterName = patch.name || oldName;
+      const _isExp = Object.values(OV_BY_OWNER).some(o =>
+        (o.expiring || []).some(c => c.server_id === serverId && c.name === _afterName));
+      if (_patchWasExp && !_isExp) {
+        EXP_COUNTS[serverId] = Math.max(0, (EXP_COUNTS[serverId] || 0) - 1);
+      }
+    } else {
+      EXP_COUNTS = expCountsFromRows();
+    }
     if (!skipRender) renderServers();
   }
 }
@@ -7440,7 +7643,10 @@ function snapshotTab(url) {
   const q = document.getElementById('q');
   NAV_CACHE[url] = {title: document.title, html: main.innerHTML, populated: true,
     q: q ? q.value : ''};
-  persistTabCache();
+  // v6.2.34 (W2, item 1): DEFERRED — the write lands ~250 ms later
+  // (trailing, coalesced); a tap never waits on the ~340 KB write.
+  // pagehide / visibilitychange hidden flushes it at once.
+  scheduleTabCacheWrite();
 }
 /* v6.1.15: FIND A KEY is a box with a magnifier — tapping it turns
    THAT box itself into the search field. The input keeps its id
