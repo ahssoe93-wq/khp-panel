@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.32"
+APP_VERSION = "6.2.33"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4315,6 +4315,11 @@ OVERVIEW_LIST_CAP = 100
 #     {date, money} — the caller's own money (Ks) for the viewed
 #     day, preset price x keys that day, same rule as today_money;
 #     admin responses do NOT carry it (v6.2.30 shape unchanged).
+#     v6.2.33 (item 1): for an ADMIN caller it also carries
+#     day_money_by_owner {owner: money} + day_money_total — every
+#     owner's money for the viewed day, same rule, off the same
+#     day payloads the view renders; a pre-floor day carries no
+#     money fields (v6.2.32 rule).
 #   GET /api/key-overview?check=1 -> staleness probe, NO scan:
 #     {ok, stale, checked_at, version, etag}. Lets the frontend
 #     show its snapshot on entry and fetch the full payload only
@@ -4432,6 +4437,34 @@ def _day_money(day_payload, owner):
                for s in (day_payload or {}).get("summary") or [])
 
 
+def _admin_day_money(resp, day):
+    """v6.2.33 (item 1): the ADMIN's per-owner money (Ks) for one
+    viewed day — the same _day_money rule as the reseller's
+    day_money, off the SAME day payloads the day view renders
+    (the admin's own from resp["sold"], each reseller from their
+    _owner_day_payload in resp["sold_by_owner"]). Keys are the
+    owner usernames, exactly as today_money rows / sold_by_owner
+    key them ("admin" for the admin's own); the owner set is the
+    same fixed order today_money uses, plus any extra owner in
+    the response, so a no-sales day still lists every owner at 0
+    (never blank) and day_money_total is the sum. Returns None
+    for a pre-floor day — the v6.2.32 rule: no money fields
+    before 2026-11-28, never a reconstructed number."""
+    if day < SOLD_HISTORY_START:
+        return None
+    by_owner = {}
+    owners = ["admin", "sth28", "sbh04", "www93", "mk10", "xxx09",
+              "mt95"]
+    for owner in (resp.get("sold_by_owner") or {}):
+        if owner not in owners:
+            owners.append(owner)
+    payloads = {"admin": resp.get("sold")}
+    payloads.update(resp.get("sold_by_owner") or {})
+    for owner in owners:
+        by_owner[owner] = _day_money(payloads.get(owner), owner)
+    return {"by_owner": by_owner, "total": sum(by_owner.values())}
+
+
 @app.route("/api/key-overview")
 @login_required
 def api_key_overview():
@@ -4486,12 +4519,20 @@ def api_key_overview():
                 # v6.2.31 (item 5): the caller's money for the viewed
                 # day, off the SAME day payload the box renders
                 # (reseller only — admin keeps the v6.2.30 shape,
-                # no money on past days).
+                # no money on past days). v6.2.33 (item 1): the
+                # admin gets per-owner money instead, off the same
+                # payloads (their own from resp["sold"], each
+                # reseller from resp["sold_by_owner"]).
                 if current_user()["role"] != "admin":
                     resp["day_money"] = {
                         "date": day_arg,
                         "money": _day_money(
                             resp["sold"], current_user()["username"])}
+                else:
+                    _adm = _admin_day_money(resp, day)
+                    if _adm is not None:
+                        resp["day_money_by_owner"] = _adm["by_owner"]
+                        resp["day_money_total"] = _adm["total"]
                 _SOLD_DAY_CACHE[key] = [now, resp]
                 return jsonify(resp)
         payload, any_failed = _compute_overview_payload()
@@ -4509,11 +4550,19 @@ def api_key_overview():
         # v6.2.31 (item 5): the caller's money for the viewed day,
         # off the SAME day payload the box renders (reseller only —
         # admin keeps the v6.2.30 shape, no money on past days).
+        # v6.2.33 (item 1): the admin gets per-owner money instead,
+        # off the same payloads; a pre-floor day carries no money
+        # fields (see _admin_day_money).
         if current_user()["role"] != "admin":
             resp["day_money"] = {
                 "date": day_arg,
                 "money": _day_money(
                     resp["sold"], current_user()["username"])}
+        else:
+            _adm = _admin_day_money(resp, day)
+            if _adm is not None:
+                resp["day_money_by_owner"] = _adm["by_owner"]
+                resp["day_money_total"] = _adm["total"]
         _SOLD_DAY_CACHE[key] = [now, resp]
         return jsonify(resp)
     now = time.time()
