@@ -1197,7 +1197,8 @@ function summaryCombinedSplit(d) {
     .map(m => m + 'M x' + agg[m]).join(' • ');
 }
 function summaryDataFromPayload(p, viewIso) {
-  // p: {sold, sold_by_owner, today_money, today_vs_yesterday, sold_history}
+  // p: {sold, sold_by_owner, today_money, today_vs_yesterday,
+  //     sold_history, day_money_by_owner, day_money_total}
   const d = {date: viewIso, hasData: false, isToday: viewIso === summaryTodayIso(),
     tvyToday: 0, tvyYesterday: 0, rows: [], totalKeys: 0, totalMonths: 0,
     totalMoney: null, breakdown: '', sold: p.sold || null,
@@ -1227,6 +1228,10 @@ function summaryDataFromPayload(p, viewIso) {
     // to the admin, so a reseller's rows come from their own sold
     // payload instead: keys + months are exact, money stays null
     // (never a guessed number) until the backend sends it.
+    // v6.2.33 (W2, item 2): the backend DOES send past-day money
+    // to the admin now — day_money_by_owner / day_money_total on
+    // the ?day= response (W1, item 1) — so the rows below take
+    // their money from it (see the block after the totals).
     const owners = [];
     if (!IS_ADMIN) owners.push(BODY_USER);
     else {
@@ -1243,6 +1248,24 @@ function summaryDataFromPayload(p, viewIso) {
     d.totalKeys = d.rows.reduce((t, r) => t + r.keys, 0);
     d.totalMonths = d.rows.reduce((t, r) => t + r.months, 0);
     d.totalMoney = null;
+    // v6.2.33 (W2, item 2): past-day money for the ADMIN — the
+    // ?day= response carries day_money_by_owner / day_money_total
+    // (W1, item 1); each owner row takes its own owner's money,
+    // the TOTAL takes day_money_total. A reseller's ?day=
+    // response never carries these fields, so the reseller path
+    // is untouched (money stays null here; the reseller box reads
+    // day_money instead). Absent (an old cached response) or a
+    // missing owner -> null, never a guessed number; 0 is a real
+    // value — a no-sales day shows "0 Ks", never blank.
+    if (p.day_money_by_owner && typeof p.day_money_by_owner === 'object') {
+      d.rows.forEach(r => {
+        const m = p.day_money_by_owner[r.owner];
+        if (typeof m === 'number') r.money = m;
+      });
+      d.totalMoney = (typeof p.day_money_total === 'number') ? p.day_money_total
+        : (d.rows.some(r => r.money !== null)
+          ? d.rows.reduce((t, r) => t + (r.money || 0), 0) : null);
+    }
   }
   if (p.today_vs_yesterday) {
     d.tvyToday = p.today_vs_yesterday.today || 0;
@@ -1398,8 +1421,11 @@ function summaryDrillInHtml(data, viewIso, isToday) {
   // item 5), a number or an object carrying total_money / money.
   // Null = no source yet (W1 not landed) -> the line is omitted,
   // never a guessed number; a no-history day carries day_money 0
-  // -> "0 Ks", never blank. Admin keeps v6.2.30 behaviour: NO
-  // money line, and the Summary block below stays as it is.
+  // -> "0 Ks", never blank. Admin keeps v6.2.30 behaviour on
+  // TODAY (no money line); on a PAST day the admin drill-in
+  // shows the drilled owner's money (v6.2.33, item 3 — see the
+  // block after the reseller branch), and the Summary block
+  // below stays as it is.
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   h += '<div class="summary-drill-total"><div class="summary-drill-total-head">' +
     '<span class="summary-drill-total-title">TOTAL</span>' +
@@ -1417,6 +1443,17 @@ function summaryDrillInHtml(data, viewIso, isToday) {
       }
     }
     if (drillMoney === null || drillMoney === undefined) drillMoney = data.totalMoney;
+    if (drillMoney !== null && drillMoney !== undefined) {
+      h += '<div class="summary-drill-money">' + fmtKs(drillMoney) + '</div>';
+    }
+  }
+  // v6.2.33 (W2, item 3): admin drill-in on a PAST day shows
+  // the DRILLED OWNER's day money — from day_money_by_owner,
+  // already on data.rows — never the all-owner total. Today
+  // unchanged: the admin drill-in has no money line.
+  if (IS_ADMIN && !isToday) {
+    const row = (data.rows || []).find(r => r.owner === owner);
+    const drillMoney = row ? row.money : null;
     if (drillMoney !== null && drillMoney !== undefined) {
       h += '<div class="summary-drill-money">' + fmtKs(drillMoney) + '</div>';
     }
@@ -1525,6 +1562,13 @@ function viewSummaryDate(iso, ev) {
              Admin responses do NOT carry it. The reseller SOLD
              box reads exactly this field for past days; today
              still uses today_money.
+      day_money_by_owner: {owner: money} + day_money_total: money
+             — v6.2.33 (W1, item 1): the same day's money for the
+             ADMIN caller, per owner + the all-owner total, off
+             the same day payloads the view renders. A pre-floor
+             day carries neither field. The admin bar + drill-in
+             read exactly these fields for past days (W2, items
+             2 + 3); today still uses today_money.
       today_vs_yesterday: {today, yesterday}   (relative to the
              requested day: today = that day's count, yesterday =
              the day before's count),
@@ -1548,6 +1592,12 @@ async function fetchSummaryDay(iso) {
       // verbatim (number, or {total_money} / {money} object);
       // absent (W1 not landed yet) means null, never a guess.
       day_money: (j.day_money !== undefined ? j.day_money : null),
+      // v6.2.33 (W2, item 2): past-day money for the ADMIN —
+      // read by summaryDataFromPayload (bar) + summaryDrillInHtml
+      // (drill-in). Stored verbatim from the same ?day= response;
+      // absent (an old cached response) means null, never a guess.
+      day_money_by_owner: (j.day_money_by_owner !== undefined ? j.day_money_by_owner : null),
+      day_money_total: (j.day_money_total !== undefined ? j.day_money_total : null),
       today_vs_yesterday: j.today_vs_yesterday || null,
       sold_history: j.sold_history || null};
   } catch (e) {
