@@ -2454,8 +2454,9 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   color: #fff; white-space: nowrap; }
 /* v6.2.31 (W3, item 4): reseller drill-in money line — gold #FDE047,
    right-aligned under the TOTAL head, above the chips (sample:
-   "140,000 Ks"). Only the reseller branch renders this div; the
-   admin drill-in never has it. */
+   "140,000 Ks"). The reseller branch renders this div, and (v6.2.33,
+   item 3) the admin drill-in renders it too on a past day — the
+   drilled owner's money only; on TODAY the admin drill-in has none. */
 .summary-drill-money { text-align: right; color: #FDE047;
   font-size: 18px; font-weight: 800; margin-top: 6px;
   white-space: nowrap; }
