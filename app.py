@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.33"
+APP_VERSION = "6.2.34"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2868,6 +2868,13 @@ EXPIRING_CACHE = {}
 # v6.1: key-overview cache: owner_key -> [checked_at, payload] — same
 # one-pass scan, same 60s TTL, same per-owner keying.
 OVERVIEW_CACHE = {}
+# v6.2.34 (W1, item 3): the FULL (unslimmed) overview payload behind
+# the slimmed one, same keying + 60s TTL: the on-demand
+# /api/key-overview/lists endpoint serves its full capped-100 lists
+# from here, so a "See all" tap within 60s of the dashboard load
+# re-scans nothing. Only a successful (non-partial) scan is stored;
+# a partial scan never overwrites the last good full payload.
+_OVERVIEW_FULL_CACHE = {}
 # v6.2.29 (W1, item 2): on-demand day cache: (owner_key, ISO date) ->
 # [checked_at, day_response] — a ‹ › tap re-reads the same day for
 # 60s instead of re-scanning every backend. Same per-owner keying as
@@ -2957,6 +2964,7 @@ def invalidate_overview():
     dashboard sections and undo the client's in-place patch. The next
     fetch re-scans the panels."""
     OVERVIEW_CACHE.clear()
+    _OVERVIEW_FULL_CACHE.clear()
     EXPIRING_CACHE.clear()
     # v6.2.29 (W1, item 2): the on-demand day cache goes too — a
     # mutation must never leave a stale ‹ › day behind for 60s.
@@ -4281,6 +4289,12 @@ def api_expiring():
 # ---------------------------------------------------------------- v6.1 key overview
 LOW_GB_BYTES = 10 * 1073741824  # 10 GB — keys at/below this remaining are "low GB"
 OVERVIEW_LIST_CAP = 100
+# v6.2.34 (W1, item 3): the overview payload carries only this many
+# rows of each expiring / low_gb / expired list per owner and in
+# `total` (the preview the dashboard shows); the full capped-100
+# lists load on demand from /api/key-overview/lists. The TRUE totals
+# (counts) are unchanged — they never come from the list length.
+OVERVIEW_PREVIEW_ROWS = 5
 
 
 # ---------------------------------------------------------------- v6.2.29 (W1, item 2): slim key-overview
@@ -4296,11 +4310,25 @@ OVERVIEW_LIST_CAP = 100
 #     today_money: today only (unchanged shape); its keys/months are
 #       read off the same day payloads as the drill-in (item 8).
 #     today_vs_yesterday: {today, yesterday} ints (unchanged).
-#     by_owner / total expiring/low_gb/expired lists: UNCHANGED —
-#       they are the dashboard's visible sections (capped at 100
-#       rows each); no other endpoint serves them, so removing them
-#       would blank those sections. The history was the bloat
-#       (up to 200 buyers/day x 30 days x 7 owners).
+#     by_owner / total expiring/low_gb/expired lists: v6.2.34
+#       (W1, item 3) — SLIMMED to the FIRST 5 rows of each list
+#       (the preview the dashboard shows); the TRUE totals
+#       (counts) are UNCHANGED and always come from the totals,
+#       never from the list length. The full capped-100 lists load
+#       on demand from GET /api/key-overview/lists (see that route):
+#         ?which=expiring|low_gb|expired&owner=<username or empty>
+#         -> {ok, which, owner, rows, total}; owner empty means the
+#         merged `total` lists. Same sort orders as the overview,
+#         same reseller scoping (a reseller never sees another
+#         owner's rows; a reseller asking for another owner gets
+#         403). v6.2.34 (fix): the main payload also carries
+#         `expiring_by_server` — server_id -> count of expiring
+#         keys on THAT server, counted from the FULL lists before
+#         slimming (the per-server "N expiring" note on server
+#         cards reads this, never the preview length); servers
+#         with no expiring keys are absent (read as 0).
+#         The v6.2.29 text above is superseded for the lists
+#       only — the history slimming it describes is unchanged.
 #   GET /api/key-overview?day=YYYY-MM-DD -> ONE day's sold data:
 #     {ok, date, sold, sold_by_owner, partial}. sold_by_owner is
 #     null for a reseller. Day must be within [today-29, today].
@@ -4344,7 +4372,17 @@ def _slim_overview_payload(payload):
     """Main payload, today only: the 30-day buyer rows (up to 200/day
     for the caller, plus each reseller's 30 days for admin) leave the
     payload; the day index + true totals stay. Every number identical
-    — only transfer shrinks."""
+    — only transfer shrinks. v6.2.34 (item 3): the three key lists
+    are slimmed the same way — only the FIRST 5 rows of each
+    expiring / low_gb / expired list per owner and in `total` (the
+    preview); the `totals` counts inside each bucket are copied
+    untouched, so every count shown still comes from the TRUE total,
+    never from the preview length. The full capped-100 lists live
+    only behind /api/key-overview/lists. v6.2.34 (fix): the slimmed
+    payload also carries `expiring_by_server` — server_id -> count
+    of expiring keys on THAT server, counted from the FULL lists
+    before slimming (see below); the per-server "N expiring" note
+    reads this map, never the preview length."""
     slim = dict(payload)
     slim["sold_history"] = _slim_history(payload.get("sold_history"),
                                          payload["sold"])
@@ -4359,7 +4397,59 @@ def _slim_overview_payload(payload):
                  "summary": d["summary"], "total": d["total"]})
             slim_sbo[owner] = dd
         slim["sold_by_owner"] = slim_sbo
+
+    def _preview(bucket):
+        if not bucket:
+            return bucket
+        b = dict(bucket)
+        for key in ("expiring", "low_gb", "expired"):
+            b[key] = list(b.get(key) or [])[:OVERVIEW_PREVIEW_ROWS]
+        return b
+
+    slim["by_owner"] = {
+        owner: _preview(b)
+        for owner, b in (payload.get("by_owner") or {}).items()}
+    slim["total"] = _preview(payload.get("total"))
+    # v6.2.34 (fix): per-server expiring counts from the FULL lists,
+    # BEFORE slimming — counting the 5-row preview rows undercounts
+    # the per-server "N expiring" note on server cards (a preview
+    # holds at most 5 rows per owner, so a server with 44 expiring
+    # keys showed 3). One small int per server with expiring keys;
+    # servers with none are absent (the client reads 0).
+    # Reseller-scoped exactly like the rest of the payload:
+    # by_owner only ever holds the caller's visible servers.
+    # NOTE: the lists are capped at 100 rows per owner, so this
+    # counts the capped lists — the same numbers v6.2.33 showed
+    # (an owner over the cap still reports its TRUE total in
+    # `totals`, never here).
+    exp_by_server = {}
+    for b in (payload.get("by_owner") or {}).values():
+        for c in (b.get("expiring") or []):
+            sid = str(c.get("server_id"))
+            exp_by_server[sid] = exp_by_server.get(sid, 0) + 1
+    slim["expiring_by_server"] = exp_by_server
     return slim
+
+
+def _full_overview_payload():
+    """v6.2.34 (item 3): the FULL (unslimmed) overview payload for
+    one caller, sharing the main route's 60s scan: a fresh full
+    cache hit returns it with no re-scan; otherwise it runs the
+    same _compute_overview_payload() the main route runs (same
+    counting, same sort orders, same reseller scoping — the scan
+    itself only ever sees the caller's visible servers). Returns
+    (payload, any_failed); only a successful scan is cached, so a
+    partial scan never overwrites the last good full payload and
+    the caller can fall back to it under the STALE_MAX_OVERVIEW
+    rule, exactly like the main route does with its slim cache."""
+    now = time.time()
+    hit = _OVERVIEW_FULL_CACHE.get(owner_key())
+    if hit and now - hit[0] < 60:
+        return hit[1], False
+    payload, any_failed = _compute_overview_payload()
+    if not any_failed:
+        _OVERVIEW_FULL_CACHE[owner_key()] = [now, payload]
+    return payload, any_failed
 
 
 def _day_payload_from_full(payload, day, today):
@@ -4569,7 +4659,10 @@ def api_key_overview():
     cache = OVERVIEW_CACHE.get(owner_key())
     if cache and now - cache[0] < 60:
         return jsonify(cache[1])
-    payload, any_failed = _compute_overview_payload()
+    # v6.2.34 (item 3): the scan is shared with the on-demand
+    # /api/key-overview/lists endpoint — one scan per 60s serves
+    # both, and the full payload is cached for the lists endpoint.
+    payload, any_failed = _full_overview_payload()
     slim = _slim_overview_payload(payload)
     # v6.2.12: stale-on-failure. A partial scan must never overwrite
     # the last good numbers: one slow backend used to swing Active
@@ -4583,6 +4676,67 @@ def api_key_overview():
         return jsonify(prev[1])
     OVERVIEW_CACHE[owner_key()] = [now, slim]
     return jsonify(slim)
+
+
+@app.route("/api/key-overview/lists")
+@login_required
+def api_key_overview_lists():
+    """v6.2.34 (W1, item 3): the FULL capped-100 key lists, on
+    demand — the frontend calls this when a section expands to
+    "See all" OR before a bulk action (select-all / renew / delete)
+    on that section, so "Select all" still means ALL keys, never
+    just the 5 preview rows the slimmed main payload carries.
+      GET /api/key-overview/lists?which=<expiring|low_gb|expired>
+          &owner=<owner username, or empty/absent for the merged
+          total lists>
+      -> {ok, which, owner, rows, total}
+      which: the list to return (bad value -> 400 bad which).
+      owner: "" (or absent) = the merged `total` lists across all
+        VISIBLE servers; a username = that owner's `by_owner`
+        bucket (an unknown owner -> rows [], total 0). The owner
+        echo in the response is the requested value ("" for total).
+      rows: the FULL list, capped at OVERVIEW_LIST_CAP (100), in
+        the SAME sort order as the overview — expiring soonest
+        first, low_gb least remaining first, expired most recently
+        expired first.
+      total: the TRUE total count for that list (from the bucket's
+        `totals`, never len(rows)) — it can exceed 100, and it can
+        exceed len(rows) whenever the list is capped.
+    Reseller scoping is exactly the overview's: the scan only ever
+    sees the caller's visible servers, so a reseller's `total` is
+    their own servers only, and asking for another owner's bucket
+    is 403 (not your owner). A reseller asking for their own
+    username gets their own bucket. The 60s full-payload cache is
+    shared with the main route, so a tap within 60s of the
+    dashboard load re-scans nothing; on a partial scan the last
+    good full payload is served when it is within
+    STALE_MAX_OVERVIEW, mirroring the main route's stale rule."""
+    which = request.args.get("which") or ""
+    if which not in ("expiring", "low_gb", "expired"):
+        return jsonify({"ok": False, "error": "bad which"}), 400
+    owner = request.args.get("owner") or ""
+    u = current_user()
+    if u["role"] != "admin" and owner and owner != u["username"]:
+        return jsonify({"ok": False, "error": "not your owner"}), 403
+    now = time.time()
+    payload, any_failed = _full_overview_payload()
+    if any_failed:
+        prev = _OVERVIEW_FULL_CACHE.get(owner_key())
+        if prev and now - prev[0] <= STALE_MAX_OVERVIEW:
+            payload = prev[1]
+    if owner:
+        bucket = (payload.get("by_owner") or {}).get(owner)
+        if not bucket:
+            return jsonify({"ok": True, "which": which, "owner": owner,
+                            "rows": [], "total": 0})
+    else:
+        bucket = payload.get("total") or {}
+    total_key = {"expiring": "expiring_3d", "low_gb": "low_gb",
+                 "expired": "expired"}[which]
+    rows = list((bucket.get(which) or [])[:OVERVIEW_LIST_CAP])
+    total = (bucket.get("totals") or {}).get(total_key, 0)
+    return jsonify({"ok": True, "which": which, "owner": owner,
+                    "rows": rows, "total": total})
 
 
 def _compute_overview_payload():
