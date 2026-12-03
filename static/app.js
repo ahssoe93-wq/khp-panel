@@ -1376,13 +1376,40 @@ function summaryDrillInHtml(data, viewIso, isToday) {
     '<span class="summary-drill-title">' + title + '</span></div>';
   // v6.2.30 (W3, item 4): TOTAL chips block at the TOP of the
   // drill-in (same chips style as the main bar): TOTAL + "31 keys •
-  // 73 mo", chips "1M x9" / "2M x2" / "3M x20". The per-month
-  // Summary rows + Total Keys/Total Months detail rows below the
-  // buyers stay exactly as they are.
+  // 73 mo", chips "1M x9" / "2M x2" / "3M x20".
+  // v6.2.31 (W3, item 4): a RESELLER's drill-in adds the money line
+  // (gold, right-aligned, under TOTAL) — the same source as the
+  // reseller box, mirrored inline from resellerSoldMoney so this
+  // function stays self-contained for the extraction harnesses:
+  // today rides data.totalMoney off the today_money single row; a
+  // past day rides the ?day= response's `day_money` field (W1,
+  // item 5), a number or an object carrying total_money / money.
+  // Null = no source yet (W1 not landed) -> the line is omitted,
+  // never a guessed number; a no-history day carries day_money 0
+  // -> "0 Ks", never blank. Admin keeps v6.2.30 behaviour: NO
+  // money line, and the Summary block below stays as it is.
+  const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   h += '<div class="summary-drill-total"><div class="summary-drill-total-head">' +
     '<span class="summary-drill-total-title">TOTAL</span>' +
-    '<span class="summary-drill-total-nums">' + total + ' keys • ' + mo + ' mo</span></div>' +
-    summaryOwnerChipsHtml(summary) + '</div>';
+    '<span class="summary-drill-total-nums">' + total + ' keys • ' + mo + ' mo</span></div>';
+  if (!IS_ADMIN) {
+    let drillMoney = null;
+    if (!isToday) {
+      const c = SUMMARY_DAY_CACHE[viewIso];
+      const dm = c ? c.day_money : undefined;
+      if (typeof dm === 'number') drillMoney = dm;
+      else if (dm && typeof dm === 'object') {
+        if (typeof dm.total_money === 'number') drillMoney = dm.total_money;
+        else if (typeof dm.money === 'number') drillMoney = dm.money;
+        else if (typeof dm.total === 'number') drillMoney = dm.total;
+      }
+    }
+    if (drillMoney === null || drillMoney === undefined) drillMoney = data.totalMoney;
+    if (drillMoney !== null && drillMoney !== undefined) {
+      h += '<div class="summary-drill-money">' + fmtKs(drillMoney) + '</div>';
+    }
+  }
+  h += summaryOwnerChipsHtml(summary) + '</div>';
   if (!buyers.length) {
     h += '<div class="summary-empty">' + (isToday ? 'Nothing sold yet today.'
       : 'Nothing sold on ' + fmtSoldDate(viewIso) + '.') + '</div>';
@@ -1393,17 +1420,30 @@ function summaryDrillInHtml(data, viewIso, isToday) {
           (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
         : '');
   }
-  // Summary — the same block as the old SOLD box detail.
-  h += '<div class="sold-divider summary-divider"></div>' +
-    '<div class="sold-label summary-label">Summary</div>';
-  h += summary.map(s => '<div class="tvy-detail-row"><span>' + s.months + 'M key</span><span>' +
-    s.count + ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('');
-  h += '<div class="tvy-detail-row"><span>Total Keys</span><span>' + total +
-    ' key' + (total === 1 ? '' : 's') + '</span></div>' +
-    '<div class="tvy-detail-row"><span>Total Months</span><span>' + mo + ' mo</span></div>';
+  // Summary — the same block as the old SOLD box detail. ADMIN ONLY
+  // in v6.2.31 (W3, item 4): the reseller drill-in follows the
+  // sample — TOTAL already carries keys/mo + chips — so the
+  // per-month Summary rows below the buyers are dropped for
+  // resellers. Admin keeps the block exactly as in v6.2.30.
+  if (IS_ADMIN) {
+    h += '<div class="sold-divider summary-divider"></div>' +
+      '<div class="sold-label summary-label">Summary</div>';
+    h += summary.map(s => '<div class="tvy-detail-row"><span>' + s.months + 'M key</span><span>' +
+      s.count + ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('');
+    h += '<div class="tvy-detail-row"><span>Total Keys</span><span>' + total +
+      ' key' + (total === 1 ? '' : 's') + '</span></div>' +
+      '<div class="tvy-detail-row"><span>Total Months</span><span>' + mo + ' mo</span></div>';
+  }
   // Last 30 days — tap a day to view it (drill-in stays open).
   const hist = summaryHistoryFor(data, owner);
-  const days = hist ? (hist.days || []) : [];
+  // v6.2.31 (W3, item 4): the slim payload's `days` holds today only;
+  // its `index` IS the Last-30-days list (see the ?day= contract in
+  // app.py). A reseller's drill-in reads the index when `days`
+  // carries no past day, so Dec 2 — 41 keys shows live, as in the
+  // sample. Admin keeps the v6.2.30 days-only list, unchanged.
+  let days = hist ? (hist.days || []) : [];
+  if (!IS_ADMIN && hist && hist.index &&
+      days.filter(dy => dy.date !== viewIso).length === 0) days = hist.index;
   const total30 = hist ? (hist.total30 || 0) : 0;
   if (days.length) {
     h += '<div class="sold-divider summary-divider"></div>' +
@@ -1467,6 +1507,12 @@ function viewSummaryDate(iso, ev) {
              total, history: {days, total30}}} | null (admin only),
       today_money: {date, rows: [{owner, short, display, keys, months,
              money}], total_keys, total_months, total_money} | null,
+      day_money: {date, money} | null — v6.2.31 (W1, item 5): the
+             VIEWED day's money total for the CALLER (reseller =
+             own sales only, same price rule as today_money).
+             Admin responses do NOT carry it. The reseller SOLD
+             box reads exactly this field for past days; today
+             still uses today_money.
       today_vs_yesterday: {today, yesterday}   (relative to the
              requested day: today = that day's count, yesterday =
              the day before's count),
@@ -1485,6 +1531,11 @@ async function fetchSummaryDay(iso) {
       sold: j.sold || j.day || null,
       sold_by_owner: j.sold_by_owner || null,
       today_money: j.today_money || j.money || null,
+      // v6.2.31 (W2, item 5): the viewed day's money for the
+      // caller — read by resellerSoldMoney for past days. Stored
+      // verbatim (number, or {total_money} / {money} object);
+      // absent (W1 not landed yet) means null, never a guess.
+      day_money: (j.day_money !== undefined ? j.day_money : null),
       today_vs_yesterday: j.today_vs_yesterday || null,
       sold_history: j.sold_history || null};
   } catch (e) {
@@ -1493,15 +1544,117 @@ async function fetchSummaryDay(iso) {
   SUMMARY_DAY_LOADING = null;
   renderAdminDashRows();
 }
+/* v6.2.31 (W2, items 1-3): the RESELLER SOLD box — ONE compact
+   lime box, old v6.2.28 SOLD style, REPLACING the merged Summary
+   bar for resellers only. Admin never reaches this code (see the
+   branch at the top of renderAdminDashRows): the admin bar,
+   summaryMainHtml and summaryDrillInHtml are untouched.
+   Box: row 1 = title + circle day-nav ‹ › + keys dark pill +
+   months green pill (all visible from OUTSIDE, no tap needed);
+   row 2 = date (DEC 3); row 3 = money (140,000 Ks). NO Yesterday
+   row, NO Change row, NO TOTAL chips block, NO owner row.
+   Tap the box (not the nav arrows) opens the reseller's OWN
+   buyers drill-in via the existing openOwnSummaryBuyers entry
+   point — no second entry point is invented. Day nav flips days
+   in the SAME box via viewSummaryDate (clamped, never past today).
+   Money: today comes from the existing today_money single row
+   (data.totalMoney); a past day comes from the ?day= response's
+   `day_money` field (W1, item 5) — number, or an object carrying
+   total_money / money. Until W1 lands, a past day has no money
+   source, so the money line is omitted rather than guessed. */
+function resellerSoldMoney(data, viewIso) {
+  if (!viewIso || viewIso === summaryTodayIso()) return data.totalMoney;
+  const c = SUMMARY_DAY_CACHE[viewIso];
+  if (c && c.day_money !== undefined && c.day_money !== null) {
+    const dm = c.day_money;
+    if (typeof dm === 'number') return dm;
+    if (typeof dm === 'object') {
+      if (typeof dm.total_money === 'number') return dm.total_money;
+      if (typeof dm.money === 'number') return dm.money;
+      if (typeof dm.total === 'number') return dm.total;
+    }
+  }
+  // Fallback: a ?day= payload whose today_money is scoped to the
+  // viewed day (the v6.2.30 shape) already lands in totalMoney.
+  return data.totalMoney;
+}
+function resellerSoldNavHtml(viewIso) {
+  const todayIso = summaryTodayIso();
+  const earliest = soldShiftDay(todayIso, -29);
+  const canPrev = !!viewIso && viewIso > earliest;
+  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  const prev = canPrev
+    ? '<button type="button" class="reseller-sold-arrow" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">‹</button>'
+    : '<button type="button" class="reseller-sold-arrow off" disabled aria-label="Previous day">‹</button>';
+  const next = canNext
+    ? '<button type="button" class="reseller-sold-arrow" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">›</button>'
+    : '<button type="button" class="reseller-sold-arrow off" disabled aria-label="Next day">›</button>';
+  return '<span class="reseller-sold-nav">' + prev + next + '</span>';
+}
+function resellerSoldBoxHtml(data, viewIso, isToday) {
+  const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
+  const title = isToday ? "TODAY'S SOLD KEY"
+    : esc(fmtSoldDate(viewIso)).toUpperCase() + ' SOLD KEY';
+  const money = resellerSoldMoney(data, viewIso);
+  let h = '<div id="reseller-sold-box" class="reseller-sold-box" onclick="openOwnSummaryBuyers(event)">' +
+    '<div class="reseller-sold-head"><span class="reseller-sold-title">' + title + '</span>' +
+    resellerSoldNavHtml(viewIso) +
+    '<span class="reseller-sold-keys">' + data.totalKeys + '</span>' +
+    '<span class="reseller-sold-mo">' + data.totalMonths + ' M</span></div>' +
+    '<div class="reseller-sold-date">' + esc(fmtSoldDate(viewIso)).toUpperCase() + '</div>';
+  if (money !== null && money !== undefined) {
+    h += '<div class="reseller-sold-money">' + fmtKs(money) + '</div>';
+  }
+  return h + '</div>';
+}
+function renderResellerDashRows(el, data, viewIso, isToday) {
+  // Drill-in open: the buyers list itself is W3's page
+  // (summaryDrillInHtml, untouched here) — it renders in the same
+  // dark shell the merged bar used, so its white-on-dark rows
+  // keep their colours. The box itself is NOT rendered behind it.
+  if (SUMMARY_OWNER) {
+    if (!data.hasData) {
+      if (!OVERVIEW_LOADED || data.loading) {
+        el.innerHTML = '<div class="reseller-sold-box"><div class="reseller-sold-head">' +
+          '<span class="reseller-sold-title">TODAY\'S SOLD KEY</span></div>' +
+          '<div class="reseller-sold-date">Loading…</div></div>';
+      }
+      return;
+    }
+    el.innerHTML = '<div class="today-bar"><div class="today-bar-detail">' +
+      summaryDrillInHtml(data, viewIso, isToday) + '</div></div>';
+    return;
+  }
+  if (!data.hasData) {
+    // Genuinely never had data (fresh load, slow overview still
+    // scanning) -> a lime loading shell in the same spot. Data
+    // loaded before but absent from this render -> leave the
+    // last-known box exactly as it is.
+    if (!OVERVIEW_LOADED && !data.loading) {
+      el.innerHTML = '<div class="reseller-sold-box"><div class="reseller-sold-head">' +
+        '<span class="reseller-sold-title">TODAY\'S SOLD KEY</span></div>' +
+        '<div class="reseller-sold-date">Loading…</div></div>';
+    } else if (data.loading) {
+      el.innerHTML = '<div class="reseller-sold-box"><div class="reseller-sold-head">' +
+        '<span class="reseller-sold-title">' +
+        (isToday ? "TODAY'S SOLD KEY" : esc(fmtSoldDate(viewIso)).toUpperCase() + ' SOLD KEY') +
+        '</span></div>' +
+        '<div class="reseller-sold-date">Loading ' + esc(fmtSoldDate(viewIso)) + '…</div></div>';
+    }
+    return;
+  }
+  el.innerHTML = resellerSoldBoxHtml(data, viewIso, isToday);
+}
 function renderAdminDashRows() {
   const el = document.getElementById('dash-admin-rows');
   if (!el) return;
-  // v6.2.29: the merged bar is for EVERYONE — the admin sees all
-  // owners, a reseller sees only their own sales.
+  // v6.2.31 (W2): resellers get the simple SOLD box, NOT the merged
+  // bar. Everything below this branch is the admin path, unchanged.
   const todayIso = summaryTodayIso();
   const viewIso = SUMMARY_DATE || todayIso;
   const isToday = viewIso === todayIso;
   const data = summaryData(viewIso);
+  if (!IS_ADMIN) { renderResellerDashRows(el, data, viewIso, isToday); return; }
   if (!data.hasData) {
     // Genuinely never had data (fresh load, slow overview still
     // scanning) -> a Lime loading shell in the same spot, same
