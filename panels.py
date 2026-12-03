@@ -688,6 +688,34 @@ class XuiClient:
             pass
         return None
 
+    def last_online_map(self):
+        """v6.2.29 (W1, item 6): email -> last-online unix ms, from
+        POST /panel/api/clients/lastOnline (same call shape as
+        online_emails; the panel answers {"success": true, "obj":
+        {email: ms, ...}}). Returns None when the endpoint cannot be
+        read — the caller reports 'unknown', never an error. Values
+        arrive as ms; a seconds value is normalised to ms."""
+        try:
+            r = self._request("POST", "/panel/api/clients/lastOnline")
+            data = r.json()
+            obj = data.get("obj") if isinstance(data, dict) else None
+            if not isinstance(obj, dict):
+                return None
+            out = {}
+            for email, v in obj.items():
+                try:
+                    ms = int(v)
+                except (TypeError, ValueError):
+                    continue
+                if ms <= 0:
+                    continue
+                if ms < 10 ** 12:  # seconds -> ms
+                    ms *= 1000
+                out[str(email)] = ms
+            return out
+        except Exception:
+            return None
+
     def list_vless_clients(self):
         """VLESS clients, deduped by UUID across all vless inbounds.
         One customer key = the SAME UUID client on every vless inbound
@@ -1604,16 +1632,24 @@ class MarzbanClient:
             # v6.1: online = seen within ONLINE_WINDOW_SECS. Marzban's
             # online_at is a naive ISO string; treated as UTC (to be
             # confirmed by the live connect test in TEST-REPORT.md).
+            # v6.2.29 (W1, item 6): keep the raw last-seen time too —
+            # the on-tap last-online lookup reads it. Seconds since
+            # epoch, or None when Marzban never saw the user online.
+            # public_client() whitelists its fields, so this never
+            # leaks to the browser through the key lists.
             online = False
+            last_online = None
             oa = u.get("online_at")
             if oa:
                 try:
                     dt = datetime.fromisoformat(str(oa).replace("Z", "+00:00"))
                     if dt.tzinfo is None:
                         dt = dt.replace(tzinfo=timezone.utc)
-                    online = (time.time() - dt.timestamp()) <= ONLINE_WINDOW_SECS
+                    last_online = int(dt.timestamp())
+                    online = (time.time() - last_online) <= ONLINE_WINDOW_SECS
                 except (ValueError, TypeError):
                     online = False
+                    last_online = None
             # v6.2.8 (item 4): Marzban users carry their own created_at
             # (ISO) — map it to unix so the "Newest" sort has a real
             # creation time for keys this panel did not create (3X-UI
@@ -1638,9 +1674,25 @@ class MarzbanClient:
                 "method": meth,
                 "password": pw,
                 "online": online,
+                "last_online": last_online,
                 "created_at": created,
             })
         return out
+
+    def last_online_map(self):
+        """v6.2.29 (W1, item 6): username -> last-online unix ms,
+        from /api/users online_at (the same fetch list_users does).
+        A user Marzban never saw online maps to nothing — the caller
+        reports 'unknown'. Never raises: a failed fetch returns None."""
+        try:
+            out = {}
+            for u in self.list_users():
+                lo = u.get("last_online")
+                if lo:
+                    out[u["name"]] = int(lo) * 1000
+            return out
+        except Exception:
+            return None
 
     def get_user(self, username):
         r = self._request("GET", "/api/user/" + urllib.parse.quote(username))
