@@ -46,6 +46,12 @@
        The version still comes from APP_VERSION via the context
        processor, so it reads 6.2.29 once the backend bumps it. #}
     <div class="sub">Own VPN Panel <span class="hdr-ver-sep">•</span> <span class="hdr-ver-sub">V {{ app_version }}</span></div>
+    {# v6.2.35 (item 2): "Last checked" lives HERE, in the shared
+       header directly under the "Own VPN Panel • V …" line — filled
+       by app.js from /api/health wherever it lives. On non-dashboard
+       pages it stays empty (zero height, hidden — see the
+       #last-checked:empty rule in style.css). #}
+    <div class="muted small" id="last-checked"></div>
   </div>
   </div>
   <div class="spacer"></div>
