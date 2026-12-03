@@ -23,6 +23,7 @@ admin password on first run — do NOT use it in production.
 import base64
 import csv
 import functools
+import gzip
 import hashlib
 import hmac
 import io
@@ -59,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.28"
+APP_VERSION = "6.2.29"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -67,6 +68,65 @@ app.config["JSON_AS_ASCII"] = False
 # is the only file upload in the app (video max 50MB); anything
 # bigger is rejected with 413 before the view runs.
 app.config["MAX_CONTENT_LENGTH"] = 55 * 1024 * 1024
+
+# v6.2.29 (W1, item 2): gzip — static assets + API JSON were served
+# UNCOMPRESSED (app.js 398,314 B + style.css 120,136 B = ~506 KB per
+# fresh load, no Content-Encoding; gzip cuts that to ~141 KB, -73%).
+# Caddy also gets `encode gzip` (Caddyfile), so production compresses
+# at the edge; this after_request covers direct-gunicorn serving too.
+# Stdlib gzip only — no new dependency. Binary downloads (backup zips,
+# images, fonts), streamed responses and small bodies are never touched.
+_GZIP_TYPES = ("application/json", "text/css", "text/javascript",
+               "application/javascript", "text/html", "text/plain")
+
+
+@app.after_request
+def _gzip_response(resp):
+    try:
+        if resp.status_code != 200:
+            return resp
+        # send_file() responses (static assets) are streamed file
+        # wrappers — they are finite files, not open-ended streams,
+        # so they go through the direct_passthrough branch below.
+        # A genuinely streamed (generator) response is skipped.
+        if getattr(resp, "is_streamed", False) \
+                and not resp.direct_passthrough:
+            return resp
+        if resp.headers.get("Content-Encoding"):
+            return resp
+        if resp.headers.get("Content-Range"):
+            return resp
+        ctype = (resp.headers.get("Content-Type") or ""
+                 ).split(";")[0].strip()
+        if ctype not in _GZIP_TYPES:
+            return resp
+        if "gzip" not in (request.headers.get("Accept-Encoding") or ""):
+            return resp
+        # send_file() responses (static assets) ride direct_passthrough
+        # — read the file bytes in so they gzip like any other body.
+        # Binary downloads never reach here: their mimetype is not in
+        # _GZIP_TYPES, so this branch only ever reads text assets.
+        if resp.direct_passthrough:
+            try:
+                body = b"".join(resp.response)
+            except Exception:  # noqa: BLE001 — leave it uncompressed
+                return resp
+        else:
+            body = resp.get_data()
+        if len(body) < 1024:
+            return resp
+        gz = gzip.compress(body, compresslevel=6)
+        if len(gz) >= len(body):
+            return resp
+        resp.direct_passthrough = False
+        resp.set_data(gz)
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Content-Length"] = str(len(gz))
+        resp.headers["Vary"] = "Accept-Encoding"
+        return resp
+    except Exception:  # noqa: BLE001 — gzip must never break a response
+        return resp
+
 
 # ---------------------------------------------------------------- secrets
 from cryptography.fernet import Fernet  # noqa: E402
@@ -2798,6 +2858,11 @@ EXPIRING_CACHE = {}
 # v6.1: key-overview cache: owner_key -> [checked_at, payload] — same
 # one-pass scan, same 60s TTL, same per-owner keying.
 OVERVIEW_CACHE = {}
+# v6.2.29 (W1, item 2): on-demand day cache: (owner_key, ISO date) ->
+# [checked_at, day_response] — a ‹ › tap re-reads the same day for
+# 60s instead of re-scanning every backend. Same per-owner keying as
+# OVERVIEW_CACHE, so a reseller never sees another owner's day.
+_SOLD_DAY_CACHE = {}
 # v6.2.12: how old a previous overview payload may be and still be
 # served when a fresh scan comes back partial (a server failed).
 # 10 minutes: long enough to ride out a transient backend hiccup
@@ -2883,6 +2948,9 @@ def invalidate_overview():
     fetch re-scans the panels."""
     OVERVIEW_CACHE.clear()
     EXPIRING_CACHE.clear()
+    # v6.2.29 (W1, item 2): the on-demand day cache goes too — a
+    # mutation must never leave a stale ‹ › day behind for 60s.
+    _SOLD_DAY_CACHE.clear()
     # v6.2.22 (W3, S1): the search index goes too — every caller of
     # this function is a key mutation (add/delete/renew/swap), and a
     # search right after it must see the new state, not a 45s-old list.
@@ -4205,10 +4273,182 @@ LOW_GB_BYTES = 10 * 1073741824  # 10 GB — keys at/below this remaining are "lo
 OVERVIEW_LIST_CAP = 100
 
 
+# ---------------------------------------------------------------- v6.2.29 (W1, item 2): slim key-overview
+# CONTRACT (frontend workers: read this):
+#   GET /api/key-overview            -> main payload, TODAY only.
+#     sold: today's day payload {date, buyers, summary, total}.
+#     sold_history: {days: [today payload], index: [{date, total,
+#       months} x up to 30], total30: TRUE 30-day total, slim: true}.
+#       `index` is the Last-30-days list (counts only, no buyers);
+#       `total30` is still the true 30-day total, only the buyer
+#       rows moved out. Same shape for each sold_by_owner[owner]:
+#       its own today payload + history {days, index, total30}.
+#     today_money: today only (unchanged shape); its keys/months are
+#       read off the same day payloads as the drill-in (item 8).
+#     today_vs_yesterday: {today, yesterday} ints (unchanged).
+#     by_owner / total expiring/low_gb/expired lists: UNCHANGED —
+#       they are the dashboard's visible sections (capped at 100
+#       rows each); no other endpoint serves them, so removing them
+#       would blank those sections. The history was the bloat
+#       (up to 200 buyers/day x 30 days x 7 owners).
+#   GET /api/key-overview?day=YYYY-MM-DD -> ONE day's sold data:
+#     {ok, date, sold, sold_by_owner, partial}. sold_by_owner is
+#     null for a reseller. Day must be within [today-29, today].
+#     The numbers are the same ones the old full payload carried
+#     for that day (same scan, same sold_payload).
+#   GET /api/key-overview?check=1 -> staleness probe, NO scan:
+#     {ok, stale, checked_at, version, etag}. Lets the frontend
+#     show its snapshot on entry and fetch the full payload only
+#     when the server has newer data (item 2c: snapshot first,
+#     slim background refresh only). etag is the sha256 of the
+#     cached payload (first 16 hex); stale=true when nothing is
+#     cached yet. check wins over day when both are given.
+def _slim_history(history, today_payload):
+    """One history bucket slimmed: today keeps its buyer rows, the
+    other 29 days keep only their {date, total, months} index rows.
+    total30 is preserved untouched (a count, not rows)."""
+    days = (history or {}).get("days") or []
+    index = [{"date": d["date"], "total": d["total"],
+              "months": sum(s["months"] * s["count"]
+                            for s in (d.get("summary") or []))}
+             for d in days]
+    return {"days": [today_payload], "index": index,
+            "total30": (history or {}).get("total30", 0), "slim": True}
+
+
+def _slim_overview_payload(payload):
+    """Main payload, today only: the 30-day buyer rows (up to 200/day
+    for the caller, plus each reseller's 30 days for admin) leave the
+    payload; the day index + true totals stay. Every number identical
+    — only transfer shrinks."""
+    slim = dict(payload)
+    slim["sold_history"] = _slim_history(payload.get("sold_history"),
+                                         payload["sold"])
+    sbo = payload.get("sold_by_owner")
+    if sbo:
+        slim_sbo = {}
+        for owner, d in sbo.items():
+            dd = dict(d)
+            dd["history"] = _slim_history(
+                d.get("history"),
+                {"date": d["date"], "buyers": d["buyers"],
+                 "summary": d["summary"], "total": d["total"]})
+            slim_sbo[owner] = dd
+        slim["sold_by_owner"] = slim_sbo
+    return slim
+
+
+def _day_payload_from_full(payload, day, today):
+    """The caller's day payload out of a FULL (unslimmed) payload:
+    today -> payload['sold']; a past day -> its history day; a day
+    with no sales -> an empty sold_payload for that date."""
+    if day == today:
+        return payload["sold"]
+    for d in (payload.get("sold_history") or {}).get("days") or []:
+        if d["date"] == day.isoformat():
+            return d
+    return sold_payload([], day)
+
+
+def _owner_day_payload(owner_day, day, today):
+    """One reseller's day payload out of their FULL history bucket —
+    same lookup as _day_payload_from_full, today stripped to the
+    plain day shape (no owner/display/history keys)."""
+    if day == today:
+        return {"date": owner_day["date"], "buyers": owner_day["buyers"],
+                "summary": owner_day["summary"],
+                "total": owner_day["total"]}
+    for d in (owner_day.get("history") or {}).get("days") or []:
+        if d["date"] == day.isoformat():
+            return d
+    return sold_payload([], day)
+
+
 @app.route("/api/key-overview")
 @login_required
 def api_key_overview():
-    """One parallel scan of all visible servers computing the dashboard
+    """Dashboard overview: TODAY-only main payload (see the v6.2.29
+    contract above), one day on ?day=, or a no-scan staleness probe
+    on ?check=1. The 60s cache + stale-on-failure rules from v6.2.12
+    are unchanged; the scan itself lives in _compute_overview_payload."""
+    if request.args.get("check") == "1":
+        cache = OVERVIEW_CACHE.get(owner_key())
+        if not cache:
+            return jsonify({"ok": True, "stale": True,
+                            "version": APP_VERSION})
+        etag = hashlib.sha256(
+            json.dumps(cache[1], sort_keys=True,
+                       ensure_ascii=False).encode()).hexdigest()[:16]
+        return jsonify({"ok": True, "stale": False,
+                        "checked_at": cache[0],
+                        "version": APP_VERSION, "etag": etag})
+    day_arg = request.args.get("day")
+    if day_arg:
+        try:
+            day = datetime.fromisoformat(day_arg).date()
+        except ValueError:
+            return jsonify({"ok": False, "error": "bad day"}), 400
+        today = today_mm_date()
+        if day > today or (today - day).days > 29:
+            return jsonify({"ok": False,
+                            "error": "day out of range"}), 400
+        now = time.time()
+        key = (owner_key(), day_arg)
+        hit = _SOLD_DAY_CACHE.get(key)
+        if hit and now - hit[0] < 60:
+            return jsonify(hit[1])
+        if day == today:
+            # Today rides the main payload's 60s cache when fresh —
+            # a ‹ › tap back to today never re-scans the backends.
+            main = OVERVIEW_CACHE.get(owner_key())
+            if main and now - main[0] < 60:
+                resp = {"ok": True, "date": day_arg,
+                        "sold": main[1]["sold"],
+                        "sold_by_owner": None, "partial": False}
+                if main[1].get("sold_by_owner"):
+                    resp["sold_by_owner"] = {
+                        o: {"date": d["date"], "buyers": d["buyers"],
+                            "summary": d["summary"], "total": d["total"]}
+                        for o, d in main[1]["sold_by_owner"].items()}
+                _SOLD_DAY_CACHE[key] = [now, resp]
+                return jsonify(resp)
+        payload, any_failed = _compute_overview_payload()
+        resp = {"ok": True, "date": day_arg,
+                "sold": _day_payload_from_full(payload, day, today),
+                "sold_by_owner": None, "partial": bool(any_failed)}
+        if payload.get("sold_by_owner"):
+            resp["sold_by_owner"] = {
+                o: _owner_day_payload(d, day, today)
+                for o, d in payload["sold_by_owner"].items()}
+        _SOLD_DAY_CACHE[key] = [now, resp]
+        return jsonify(resp)
+    now = time.time()
+    cache = OVERVIEW_CACHE.get(owner_key())
+    if cache and now - cache[0] < 60:
+        return jsonify(cache[1])
+    payload, any_failed = _compute_overview_payload()
+    slim = _slim_overview_payload(payload)
+    # v6.2.12: stale-on-failure. A partial scan must never overwrite
+    # the last good numbers: one slow backend used to swing Active
+    # Keys 5,017 -> 4,409 and back on every refresh, because its four
+    # entries (TH-XI / SBH-TH / WWW-TH / X-TH, one Marzban instance)
+    # all counted 0 that round. Serve the previous payload instead;
+    # only with no usable previous payload do we cache the fresh
+    # partial.
+    prev = OVERVIEW_CACHE.get(owner_key())
+    if any_failed and prev and now - prev[0] <= STALE_MAX_OVERVIEW:
+        return jsonify(prev[1])
+    OVERVIEW_CACHE[owner_key()] = [now, slim]
+    return jsonify(slim)
+
+
+def _compute_overview_payload():
+    """v6.2.29 (W1, item 2): the scan behind /api/key-overview, split
+    out of the route so the main payload, the on-demand ?day= fetch and
+    the ?check=1 staleness probe share one counting path. Returns
+    (payload, any_failed) — the FULL payload, 30-day histories included;
+    the route slims it before caching/sending. One parallel scan of all
+    visible servers computing the dashboard
     stats + the three key lists in a single pass (replaces the old
     7-day /api/expiring scan for the dashboard):
       stats: active keys, keys expiring within 3 days, expired keys
@@ -4247,9 +4487,6 @@ def api_key_overview():
     Lists are capped at 100 rows each; the stats/totals counts are the
     TRUE totals, not the capped lengths."""
     now = time.time()
-    cache = OVERVIEW_CACHE.get(owner_key())
-    if cache and now - cache[0] < 60:
-        return jsonify(cache[1])
     _visible = list_servers()
     servers = [get_server(s["id"]) for s in _visible]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
@@ -4638,6 +4875,27 @@ def api_key_overview():
             d["history"] = {"days": owner_days,
                             "total30": owner_total30}
             sold_by_owner[owner] = d
+    # v6.2.29 (W1, item 8): ONE counting path for the row and the
+    # drill-in. The violet bar's per-owner row (today_money, below)
+    # and the SOLD-box / channel-box detail both read their
+    # keys/months off THESE day payloads — the same sold_payload
+    # objects the payload dict below sends as `sold` (caller) and
+    # sold_by_owner[owner] (resellers). The 31-vs-29 gap the user
+    # saw (drill-in 31 buyers / 73 mo, row 29 keys / 69 mo) cannot
+    # come from one payload: both sides already filtered the same
+    # sold_by_owner_rows list to today, so the two screenshots were
+    # two different fetches (two 2M keys sold in between: +2 keys,
+    # +4 mo) or two different viewed days. Deriving the row from
+    # the day payload makes agreement structural instead of
+    # coincidental. Money still sums from the raw rows (uncapped —
+    # the buyers list caps at 200, money must not).
+    _today_payloads = {me: sold_payload(sold_by_date.get(today, []),
+                                        today)}
+    if sold_by_owner:
+        for _o, _d in sold_by_owner.items():
+            _today_payloads[_o] = {
+                "date": _d["date"], "buyers": _d["buyers"],
+                "summary": _d["summary"], "total": _d["total"]}
     # v6.2.25 (W4, q/m): dashboard additions from the same sold rows
     # (no new scan, no sold-logic change — sold_by_owner_rows is the
     # already-attributed set: swaps / test keys / <15-day excluded).
@@ -4703,8 +4961,13 @@ def api_key_overview():
             _trows = [b for b in sold_by_owner_rows.get(_owner, [])
                       if datetime.fromtimestamp(
                           b["created_at"], MM).date() == today]
-            _keys = len(_trows)
-            _months = sum(b["months"] for b in _trows)
+            # v6.2.29 (W1, item 8): keys/months come from the day
+            # payload (see _today_payloads above) — the same object
+            # the drill-in renders — never a second count.
+            _dp = _today_payloads.get(_owner)
+            _keys = _dp["total"] if _dp else 0
+            _months = sum(s["months"] * s["count"]
+                          for s in (_dp["summary"] if _dp else []))
             _money = sum(_price_for_months(_owner, b["months"])
                          for b in _trows)
             _gm_keys += _keys
@@ -4720,6 +4983,29 @@ def api_key_overview():
                        "total_keys": _gm_keys,
                        "total_months": _gm_months,
                        "total_money": _gm_money}
+    else:
+        # v6.2.29 (merge fix, item 11): a reseller gets their OWN
+        # single-row today_money — keys/months off the same day
+        # payload the drill-in renders, money from their own preset
+        # prices x keys created today (same caveat as admin: preset
+        # price x created, NOT cash received). Never another
+        # reseller's or the admin's numbers.
+        _dp = _today_payloads.get(me)
+        _keys = _dp["total"] if _dp else 0
+        _months = sum(s["months"] * s["count"]
+                      for s in (_dp["summary"] if _dp else []))
+        _trows = [b for b in sold_by_owner_rows.get(me, [])
+                  if datetime.fromtimestamp(
+                      b["created_at"], MM).date() == today]
+        _money = sum(_price_for_months(me, b["months"]) for b in _trows)
+        today_money = {"date": today.isoformat(),
+                       "rows": [{"owner": me,
+                                 "short": owner_display.get(me, me),
+                                 "display": owner_display.get(me, me),
+                                 "keys": _keys, "months": _months,
+                                 "money": _money}],
+                       "total_keys": _keys, "total_months": _months,
+                       "total_money": _money}
     payload = {"ok": True,
                "stats": {"total": total, "active": active,
                          "expiring_3d": n_expiring, "low_gb": n_low,
@@ -4732,7 +5018,9 @@ def api_key_overview():
                # only, newest sale first; summary counts by duration
                # (only durations actually sold today); total is the
                # TRUE count even when the buyers list is capped.
-               "sold": sold_payload(sold_by_date.get(today, []), today),
+               # v6.2.29 (W1, item 8): literally the same object the
+               # today_money row reads (see _today_payloads above).
+               "sold": _today_payloads[me],
                # v6.2.10 (item 2): SOLD KEYS history — last 30 days.
                "sold_history": {"days": history_days,
                                 "total30": total30},
@@ -4744,18 +5032,34 @@ def api_key_overview():
                "resellers_online": resellers_online,
                "today_vs_yesterday": today_vs_yesterday,
                "today_money": today_money}
-    # v6.2.12: stale-on-failure (see STALE_MAX_OVERVIEW above). A
-    # partial scan must never overwrite the last good numbers: one
-    # slow backend used to swing Active Keys 5,017 -> 4,409 and back
-    # on every refresh, because its four entries (TH-XI / SBH-TH /
-    # WWW-TH / X-TH, one Marzban instance) all counted 0 that round.
-    # Serve the previous payload instead; only with no usable previous
-    # payload do we cache the fresh partial.
-    prev = OVERVIEW_CACHE.get(owner_key())
-    if any_failed and prev and now - prev[0] <= STALE_MAX_OVERVIEW:
-        return jsonify(prev[1])
-    OVERVIEW_CACHE[owner_key()] = [now, payload]
-    return jsonify(payload)
+    # v6.2.12: stale-on-failure (see STALE_MAX_OVERVIEW above) is
+    # applied by the ROUTE (api_key_overview), not here — the helper
+    # only reports whether any backend failed, so the day fetch can
+    # apply the same rule to its own cache.
+    return payload, any_failed
+
+
+@app.route("/api/server/<int:server_id>/clients/<path:name>/last-online")
+@login_required
+def api_client_last_online(server_id, name):
+    """v6.2.29 (W1, item 6): last time this key was online, on TAP
+    only (never with the key list or the dashboard). 3X-UI: POST
+    /panel/api/clients/lastOnline (email -> ms). Marzban: the
+    driver's online_at. last_online is unix ms, or null when the
+    panel never saw the key online / the lookup failed — the
+    frontend shows 'Never seen online'. Never errors: a down
+    server still answers ok:true with null."""
+    server, err = _owned_server(server_id)
+    if err:
+        return err
+    try:
+        client = make_client(server)
+        m = client.last_online_map()
+        last = (m or {}).get(name)
+    except Exception:  # noqa: BLE001 — unknown, never an error
+        last = None
+    return jsonify({"ok": True, "last_online": last,
+                    "source": server["type"]})
 
 
 @app.route("/api/server/<int:server_id>/test", methods=["POST"])
