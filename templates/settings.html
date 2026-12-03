@@ -2,19 +2,6 @@
 {% set nav='settings' %}
 {% block body_class %}settings-page{% endblock %}
 {% block title %}Settings — KHP Panel
-{# v6.2.25 (item p): in-panel update — backup first, then the
-   installer runs detached and the panel restarts. Admin only
-   (the whole Settings page is admin-only). #}
-<div id="set-sec-update" class="set-sec" style="display:none">
-  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
-  <h2 class="sec">Panel update</h2>
-  <div class="card">
-    <p class="muted small">Update this panel to the latest version from GitHub. A backup is made first, then the installer runs in the background and the panel restarts — this takes a minute or two. Your servers, keys, users and password are kept: the installer only replaces the code.</p>
-    <p>Current version: <b id="update-current">{{ app_version }}</b></p>
-    <button class="btn block" onclick="runPanelUpdate(this)">Update panel now</button>
-    <div id="update-result" style="margin-top:10px"></div>
-  </div>
-</div>
 {% endblock %}
 {% block content %}
 {# v6.2.10 (item 6): Settings opens on BUTTONS first — the page was
@@ -180,6 +167,24 @@
   </div>
 </div>
 {# v6.2.25 (W4, r/x) — END W4 BLOCK #}
+
+{# v6.2.29 (item 3): the Panel Update section lived inside
+   {% block title %} since v6.2.25, so it rendered inside <head>
+   and could never be shown. Moved here into {% block content %}
+   beside the other sections — menu button + JS + backend were
+   already fine. Admin only (the whole Settings page is
+   admin-only). Backup first, then the installer runs detached
+   and the panel restarts. #}
+<div id="set-sec-update" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec">Panel update</h2>
+  <div class="card">
+    <p class="muted small">Update this panel to the latest version from GitHub. A backup is made first, then the installer runs in the background and the panel restarts — this takes a minute or two. Your servers, keys, users and password are kept: the installer only replaces the code.</p>
+    <p>Current version: <b id="update-current">{{ app_version }}</b></p>
+    <button class="btn block" onclick="runPanelUpdate(this)">Update panel now</button>
+    <div id="update-result" style="margin-top:10px"></div>
+  </div>
+</div>
 
 {# v6.2.27 (item 9b): STATS — Resellers online + Keys over 90%
    used, moved off the dashboard. Rows are filled by
