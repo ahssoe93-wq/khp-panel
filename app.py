@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.30"
+APP_VERSION = "6.2.31"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4300,7 +4300,11 @@ OVERVIEW_LIST_CAP = 100
 #     to the REQUESTED day — both read off the same history-day
 #     totals as the day view, so a past day's Yesterday is the
 #     previous day's total (never 0 while history exists). The
-#     main payload's today_vs_yesterday is untouched.
+#     main payload's today_vs_yesterday is untouched. v6.2.31
+#     (item 5): for a RESELLER caller it also carries day_money
+#     {date, money} — the caller's own money (Ks) for the viewed
+#     day, preset price x keys that day, same rule as today_money;
+#     admin responses do NOT carry it (v6.2.30 shape unchanged).
 #   GET /api/key-overview?check=1 -> staleness probe, NO scan:
 #     {ok, stale, checked_at, version, etag}. Lets the frontend
 #     show its snapshot on entry and fetch the full payload only
@@ -4397,6 +4401,19 @@ def _day_tvy(payload, day, today):
             "yesterday": _day_totals(payload, prev, today)}
 
 
+def _day_money(day_payload, owner):
+    """v6.2.31 (item 5): the caller's money (Ks) for one viewed day —
+    preset price x keys that day, read off the SAME day payload the
+    day view renders. The summary counts are uncapped (only the
+    buyers list caps at 200 — see sold_payload), so this equals
+    summing _price_for_months over the raw rows, frozen ledger rows
+    included: the money always agrees with the keys/months shown.
+    A day with no sales -> 0, never blank. Admin callers never get
+    this field (their ?day= response keeps the v6.2.30 shape)."""
+    return sum(_price_for_months(owner, s["months"]) * s["count"]
+               for s in (day_payload or {}).get("summary") or [])
+
+
 @app.route("/api/key-overview")
 @login_required
 def api_key_overview():
@@ -4448,6 +4465,15 @@ def api_key_overview():
                         o: {"date": d["date"], "buyers": d["buyers"],
                             "summary": d["summary"], "total": d["total"]}
                         for o, d in main[1]["sold_by_owner"].items()}
+                # v6.2.31 (item 5): the caller's money for the viewed
+                # day, off the SAME day payload the box renders
+                # (reseller only — admin keeps the v6.2.30 shape,
+                # no money on past days).
+                if current_user()["role"] != "admin":
+                    resp["day_money"] = {
+                        "date": day_arg,
+                        "money": _day_money(
+                            resp["sold"], current_user()["username"])}
                 _SOLD_DAY_CACHE[key] = [now, resp]
                 return jsonify(resp)
         payload, any_failed = _compute_overview_payload()
@@ -4462,6 +4488,14 @@ def api_key_overview():
             resp["sold_by_owner"] = {
                 o: _owner_day_payload(d, day, today)
                 for o, d in payload["sold_by_owner"].items()}
+        # v6.2.31 (item 5): the caller's money for the viewed day,
+        # off the SAME day payload the box renders (reseller only —
+        # admin keeps the v6.2.30 shape, no money on past days).
+        if current_user()["role"] != "admin":
+            resp["day_money"] = {
+                "date": day_arg,
+                "money": _day_money(
+                    resp["sold"], current_user()["username"])}
         _SOLD_DAY_CACHE[key] = [now, resp]
         return jsonify(resp)
     now = time.time()
