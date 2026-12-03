@@ -93,6 +93,10 @@ header {
 header h1 { color: var(--emerald-ink); font-size: 21px; letter-spacing: 0.5px; line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hdr-title { min-width: 0; }
 header .sub { color: var(--muted); font-size: 13px; }
+/* v6.2.35 (item 2): #last-checked lives in the header (base.html).
+   Empty on non-dashboard pages it takes NO space at all — the
+   header looks exactly as before until app.js fills it. */
+#last-checked:empty { display: none; }
 header .spacer { flex: 1; }
 .chip {
   border: 1px solid var(--border);
@@ -2306,8 +2310,18 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   font-weight: 800; line-height: 1; padding: 0 6px 0 0; cursor: pointer; }
 .summary-drill-title { font-size: 17px; font-weight: 800; }
 .summary-buyers { display: flex; flex-direction: column; gap: 8px; }
+/* v6.2.35 (item 4): FIXED tracks for time / plan / country — the
+   old `auto auto auto` sized each row's columns by THAT row's text,
+   so "8:45 AM" vs "3:01 PM" started at a different x on every row.
+   Widths measured with DejaVu Bold at the 15px row font (row
+   font-size 15px desktop, 14px phone — the 15px measure covers
+   both): "12:00 AM" 79.5px -> 84px, "6M" 25.4px -> 30px, "SG"
+   23.1px -> 28px, each with ~5px margin. Text is LEFT-aligned in
+   its fixed track, so every row's time/plan/country starts at the
+   same x; a wider value truncates (ellipsis) instead of shifting
+   the column. Same grid at all widths. */
 .summary-buyer { display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) auto auto auto 14px;
+  grid-template-columns: 28px minmax(0, 1fr) 84px 30px 28px 14px;
   align-items: baseline; gap: 10px;
   background: rgba(11, 18, 32, .28); border-radius: 10px;
   padding: 10px 12px; color: #fff; font-size: 15px; font-weight: 700; }
@@ -2316,9 +2330,12 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .summary-buyer-name { min-width: 0; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; font-weight: 800; }
 .summary-buyer-time { color: rgba(255, 255, 255, .8); font-weight: 700;
-  white-space: nowrap; }
-.summary-buyer-dur { color: #FB923C; font-weight: 800; white-space: nowrap; }
-.summary-buyer-country { color: #22D3EE; font-weight: 800; white-space: nowrap; }
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  text-align: left; }
+.summary-buyer-dur { color: #FB923C; font-weight: 800; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.summary-buyer-country { color: #22D3EE; font-weight: 800; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .summary-buyer .sold-chev { color: rgba(255, 255, 255, .75); }
 .summary-empty { color: rgba(255, 255, 255, .85); font-size: 14px;
   padding: 6px 2px; }
@@ -2343,49 +2360,59 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   .summary-buyer { gap: 8px; padding: 10px; font-size: 14px; }
 }
 
-/* ---- v6.2.31 (W2, items 1-3) ---- */
+/* ---- v6.2.35 (W2, item 2) ---- */
 /* Reseller SOLD box ONLY (admin never renders it): ONE compact
-   lime #BFFF00 box, old v6.2.28 SOLD style, dark #111827 text.
-   SOLD KEYS HEADER RULE (v6.2.21): the box must NEVER get big —
-   title row + date + money only, tight padding, no dead space.
-   Row 1: bold title left + circle day-nav arrows (dark outline
-   circles) + dark keys pill + green months pill, all on ONE line
-   at 360px (title truncates with ellipsis, pills never wrap).
-   Row 2: date, smaller muted dark. Row 3: money, bold dark. */
+   lime #BFFF00 box, dark #111827 text. DOM CONTRACT with app.js
+   (W1): the box emits SIX direct children in order — title, keys
+   pill, months pill, money, ‹ arrow, › arrow — and the box itself
+   is the grid (no .reseller-sold-head / .reseller-sold-nav wrappers
+   any more, no .reseller-sold-date line — the title carries the
+   date now). Row 1: title + keys pill + months pill. Row 2: money
+   (left) + ‹ › (right). ALIGNMENT IS DYNAMIC: each arrow column is
+   as wide as its pill above it (column width = max(pill, arrow) =
+   pill width), and the arrow centres itself in that column with
+   justify-self: center — so when keys/mo become 3 digits ("125" /
+   "180 M") and the pills get wider, each arrow still sits under
+   its own pill's centre. No fixed pixel positions.
+   Arrow design A: SOLID dark circle (#111827) with a WHITE bold
+   chevron — replaces the thin outline-circle + text-glyph arrows.
+   Disabled keeps the faded look (opacity .35). Title + money stay
+   DARK (#111827) on lime — white on lime is washed out; white is
+   used ONLY inside dark elements (dark arrow circles, dark keys
+   pill). Title is 16px at phone width too (= FIND A KEY size).
+   Fit at 360px (DejaVu Bold, the wider-than-phone measuring font):
+   "DEC 3 SUMMARY" 16px = 154.2px incl. letter-spacing, pills
+   "125" + "180 M" at 13px = 43.1 + 60.6px, gaps 2x4px — 265.9px
+   against 308px of box content, so the one-line head row fits
+   with ~42px to spare. */
 .reseller-sold-box { background: #BFFF00; color: #111827; border-radius: 16px;
-  padding: 10px 14px 12px; margin-bottom: 12px; cursor: pointer; }
-.reseller-sold-head { display: flex; align-items: center; gap: 6px; }
-.reseller-sold-title { flex: 1 1 auto; min-width: 0; font-size: 16px;
+  padding: 10px 14px 12px; margin-bottom: 12px; cursor: pointer;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-areas: "title keys mo" "money prev next";
+  column-gap: 6px; row-gap: 6px; align-items: center; }
+.reseller-sold-title { grid-area: title; min-width: 0; font-size: 16px;
   font-weight: 800; letter-spacing: .02em; color: #111827;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.reseller-sold-nav { flex: none; display: flex; align-items: center; gap: 6px; }
-.reseller-sold-arrow { width: 26px; height: 26px; flex: none; display: flex;
-  align-items: center; justify-content: center; background: none;
-  border: 1.5px solid #111827; border-radius: 50%; color: #111827;
+.reseller-sold-keys { grid-area: keys; background: #111827; color: #fff;
+  border-radius: 999px; padding: 4px 10px; font-size: 14px;
+  font-weight: 800; white-space: nowrap; }
+.reseller-sold-mo { grid-area: mo; background: #15803D; color: #fff;
+  border-radius: 999px; padding: 4px 10px; font-size: 14px;
+  font-weight: 800; white-space: nowrap; }
+.reseller-sold-money { grid-area: money; font-size: 20px; font-weight: 800;
+  color: #111827; white-space: nowrap; }
+.reseller-sold-arrow:first-of-type { grid-area: prev; }
+.reseller-sold-arrow:last-of-type { grid-area: next; }
+.reseller-sold-arrow { width: 26px; height: 26px; justify-self: center;
+  display: flex; align-items: center; justify-content: center;
+  background: #111827; border: 0; border-radius: 50%; color: #fff;
   font-size: 16px; font-weight: 800; line-height: 1; padding: 0; cursor: pointer; }
 .reseller-sold-arrow.off { opacity: .35; cursor: default; }
-.reseller-sold-keys { flex: none; background: #111827; color: #fff;
-  border-radius: 999px; padding: 4px 10px; font-size: 14px;
-  font-weight: 800; white-space: nowrap; }
-.reseller-sold-mo { flex: none; background: #15803D; color: #fff;
-  border-radius: 999px; padding: 4px 10px; font-size: 14px;
-  font-weight: 800; white-space: nowrap; }
-.reseller-sold-date { margin-top: 6px; font-size: 13px; font-weight: 700;
-  color: rgba(17, 24, 39, .65); }
-.reseller-sold-money { margin-top: 2px; font-size: 20px; font-weight: 800;
-  color: #111827; white-space: nowrap; }
 @media (max-width: 560px) {
-  /* 360px phone: the head row must stay on ONE line — title +
-     circle arrows + both pills. DejaVu Bold (the repo's sample
-     font, wider than a phone system font) measures 299.5px for the
-     longest real strings ("TODAY'S SOLD KEY" + "41" + "28 M")
-     against 308px of box content (360 - main 32 - box 20), so the
-     title drops to 14px, pills to 13px, arrows to 24px and gaps
-     to 4px here. Desktop keeps the larger sizes above. */
-  .reseller-sold-box { padding: 10px 10px 12px; }
-  .reseller-sold-head { gap: 4px; }
-  .reseller-sold-title { font-size: 14px; }
-  .reseller-sold-nav { gap: 4px; }
+  /* 360px phone: title stays 16px (was 14px), pills 13px, arrows
+     24px — the head row stays on ONE line (see fit math above). */
+  .reseller-sold-box { padding: 10px 10px 12px; column-gap: 4px; }
+  .reseller-sold-title { font-size: 16px; }
   .reseller-sold-arrow { width: 24px; height: 24px; font-size: 15px; }
   .reseller-sold-keys, .reseller-sold-mo { font-size: 13px; padding: 4px 8px; }
   .reseller-sold-money { font-size: 19px; }
@@ -2465,6 +2492,66 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   background: #15803D; color: #fff; border-radius: 8px;
   padding: 6px 4px; font-size: 14px; font-weight: 800;
   white-space: nowrap; }
+/* ---- v6.2.35 (W2, item 3) ---- */
+/* ONE continuous card: the TOTAL block on top + the buyers body
+   below, joined as a SINGLE card — no gap, no horizontal line
+   between TOTAL and the first buyer row, one smooth seam. The
+   border is the SAME dark green as the TOTAL block (#166534), NOT
+   a brighter green. overflow: hidden clips the inner corners to
+   the card radius, so TOTAL gets rounded TOP corners only (bottom
+   square) and the buyers body gets its rounded BOTTOM corners from
+   the wrapper. The "+ N more buyers" line sits inside the body,
+   under the rows. Card radius 14px (in the 12-16px range).
+   Chips on a 4-bucket day (class .chips-many, set by app.js when
+   the summary has 4+ buckets): they WRAP to two rows, 2 + 2, at
+   13px — this DEVIATES from the SPEC's "never wrap" line (see
+   measurement note below): the "never wrap" line was the
+   spec-writer's inference, NOT a user order, and measurement
+   proves no readable size fits four "1M x19 = 19" chips on one
+   row at 360px. The user's actual orders are: show the
+   multiplication, shrink fonts if space is needed, keep it neat.
+   3-or-fewer-bucket days stay one row (see the <=400px rule
+   below). Buyer-row fonts unchanged. The main-bar TOTAL chips
+   (.summary-total-chip) are NOT touched. */
+/* MEASUREMENT NOTE (DejaVu Bold, the repo's wider-than-phone
+   measuring font; chips row is 297px wide at 360px = 328 main
+   content - 3 card border - 28 TOTAL padding, 344px at 407px):
+   a 4-bucket day does NOT fit one row at 13px ("1M x19 = 19" =
+   91.0px vs a 60.25px slot) nor at 12px (84.0px vs 60.25px) — no
+   readable size fits the "1M x19 = 19" text four-across at 360px,
+   and even the most compact faithful text ("1Mx19=19") is 71.5px
+   at 12px. COORDINATOR DECISION (W4 fix): 4-bucket days wrap 2+2
+   at 13px — flex 1 1 40% gives exactly 2 chips per row (3 x 40%
+   + gaps > row width, so the 3rd wraps); each chip is 144.5px at
+   360px / 168.0px at 407px, text space 136.5px / 160.0px, and the
+   widest chip text at 13px is 91.0px — fits with 45px+ margin,
+   no overflow. A 3-bucket day stays one row: at <=400px the chip
+   font drops to 12px (84.0px vs an 85.7px slot at 360px — 1.7px
+   margin); above 400px the base 14px applies (98.0px vs a
+   101.3px slot at 407px — 3.3px margin). The <=400px 12px rule
+   is a plain .summary-drill-chip selector, so the more specific
+   .chips-many 13px rule still wins for 4-bucket days at any width. */
+.summary-drill-card { border: 1.5px solid #166534; border-radius: 14px;
+  overflow: hidden; margin-bottom: 10px; }
+.summary-drill-card .summary-drill-total { border-radius: 14px 14px 0 0;
+  margin-bottom: 0; }
+.summary-drill-card .summary-buyers { padding: 10px; }
+.summary-drill-card .sold-more { padding: 0 10px 10px; }
+.summary-drill-card .summary-empty { padding: 10px; }
+/* v6.2.35 (W4, item 3 chips-fit fix): 4-bucket days wrap 2+2 at
+   13px (see measurement note above — one row cannot fit at any
+   readable size). flex 1 1 40% = exactly 2 chips per row. */
+.summary-drill-chips.chips-many { flex-wrap: wrap; }
+.summary-drill-chips.chips-many .summary-drill-chip { flex: 1 1 40%; font-size: 13px; }
+/* v6.2.35 (W4): narrow-screen shrink for 3-or-fewer-bucket days —
+   at <=400px the chip font drops 14px -> 12px so a 3-bucket day
+   still fits one row at 360px (84.0px vs 85.7px text space). Above
+   400px the base 14px applies (98.0px vs 101.3px at 407px). The
+   .chips-many rule above is more specific, so 4-bucket days keep
+   13px at every width. */
+@media (max-width: 400px) {
+  .summary-drill-chip { font-size: 12px; }
+}
 /* (item 9) Reseller tap targets on the main bar — the Today row
    and the TOTAL block are tappable ONLY for a reseller (the
    onclick is only rendered when !IS_ADMIN); admin keeps no tap
