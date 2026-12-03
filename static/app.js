@@ -1086,9 +1086,11 @@ function toggleOver90() {
   renderOver90Strip();
 }
 /* v6.2.27 (item 9): the merged TODAY bar + the moved STATS rows.
-   - The merged bar (renderAdminDashRows) is ONE Violet #8B5CF6 bar
-     holding Today & Yesterday AND TODAY'S INCOME: header line 1 is
-     "TODAY • N keys • M Ks", line 2 is "Yesterday N (▼ -76)"; a tap
+   - The merged bar (renderAdminDashRows) is ONE Lime #BFFF00 /
+     dark #111827 bar (v6.2.30 items 1/2/6/7: lime header, dark body;
+     the violet #8B5CF6 bar is gone) holding Today & Yesterday AND
+     TODAY'S INCOME: header line 1 is "TODAY'S SUMMARY", line 2 is
+     "TODAY • N keys • M Ks" (no Yesterday sub-line); a tap
      opens BOTH details stacked (the today/yesterday rows, then the
      per-reseller income rows + TOTAL). The Resellers online row and
      the 90% strip no longer live on the dashboard — they render in
@@ -1126,7 +1128,7 @@ function toggleTodayBar() {
 function toggleTvyBox() { toggleTodayBar(); }
 function toggleMoneyBox() { toggleTodayBar(); }
 /* v6.2.29 (W2, items 8 + 11): the merged TODAY'S SUMMARY bar.
-   ONE violet bar for EVERY caller — the admin sees every owner, a
+   ONE lime bar for EVERY caller — the admin sees every owner, a
    reseller sees ONLY their own sales (the payloads are already
    caller-scoped server-side; a reseller never receives another
    owner's numbers). Collapsed: title only, "TODAY'S SUMMARY" + ▼ —
@@ -1135,8 +1137,18 @@ function toggleMoneyBox() { toggleTodayBar(); }
    money, justified with equal gaps), the TOTAL green block (dark
    green #166534 fill, bright green #4ADE80 text, with the combined
    "1M x63 • 2M x16 …" breakdown) and the ‹ Dec 3 › day navigation.
-   DESIGN A: header money in GOLD (#FDE047); main rows white;
-   breakdown lines light lavender. Owner labels: WWW → "WW",
+   v6.2.30 (W2): lime header #BFFF00 + dark text #111827, dark body
+   #111827, owner rows as dark cards #1E293B with gold money, money
+   never wraps (nowrap + auto-width money column), no Yesterday
+   sub-line under the header, Today/Yesterday values cyan #22D3EE
+   and Change up-green / down-red / zero-white, TOTAL as a headline
+   row + separate #15803D chips, and NO owner row at all for a
+   reseller (item 8 — their numbers already live in the header and
+   TOTAL). The Today row (id summary-today-row) and TOTAL block
+   (id summary-total-block) carry stable ids so W3 can wire the
+   reseller taps (item 9); the admin Today tap does nothing.
+   Owner-row money in GOLD (#FDE047); main rows white.
+   Owner labels: WWW → "WW",
    X → "XX" (SUMMARY_SHORT). Tapping an owner row drills into THAT
    owner's buyers — chronological, FIRST buyer of the day is #1
    (the old SOLD box had it reversed) — with Summary + Last 30 days
@@ -1278,20 +1290,42 @@ function summaryDayNavHtml(viewIso) {
 function summaryMainHtml(data, viewIso, isToday, arrow) {
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   const todayLabel = isToday ? 'Today' : fmtSoldDate(viewIso);
-  let h = '<div class="tvy-detail-row"><span>' + esc(todayLabel) + '</span><span>' + data.tvyToday + ' keys</span></div>' +
-    '<div class="tvy-detail-row"><span>Yesterday</span><span>' + data.tvyYesterday + ' keys</span></div>' +
-    '<div class="tvy-detail-row"><span>Change</span><span>' + arrow + '</span></div>';
-  h += '<div class="summary-rows">' + data.rows.map(r =>
-    '<div class="summary-row" onclick="openSummaryOwner(\'' + esc(r.owner).replace(/'/g, "\\'") + '\', event)">' +
-    '<span class="summary-name">' + esc(r.short) + '</span>' +
-    '<span class="summary-keys">' + r.keys + ' keys •</span>' +
-    '<span class="summary-mo">' + r.months + ' mo</span>' +
-    '<span class="summary-money">' + (r.money !== null ? fmtKs(r.money) : '') + '</span></div>').join('') + '</div>';
-  h += '<div class="summary-total"><div class="summary-total-left">' +
-    '<span class="summary-total-title">TOTAL</span>' +
-    (data.breakdown ? '<span class="summary-total-split">' + esc(data.breakdown) + '</span>' : '') + '</div>' +
-    '<div class="summary-total-right"><span class="summary-total-keys">' + data.totalKeys + ' keys</span>' +
-    '<span class="summary-total-mo">' + data.totalMonths + ' mo</span></div></div>';
+  // v6.2.30 (item 7): Today/Yesterday values ONE colour (cyan,
+  // .tvy-val); Change two colours — up green, down red, zero white.
+  const d = data.tvyToday - data.tvyYesterday;
+  const changeCls = d > 0 ? 'tvy-change-up' : (d < 0 ? 'tvy-change-down' : 'tvy-change-zero');
+  // id summary-today-row: stable hook for W3 (item 9, reseller tap
+  // opens their own buyers). No handler here — the admin Today tap
+  // does nothing, and W3 wires the reseller tap.
+  // v6.2.30 (W3, item 9): a RESELLER taps Today or TOTAL to open
+  // their OWN buyers (openOwnSummaryBuyers, their own owner only).
+  // Admin: no tap wiring here — admin Today does nothing (unchanged)
+  // and only an owner-row tap drills in.
+  const ownTap = IS_ADMIN ? '' : ' summary-tappable" onclick="openOwnSummaryBuyers(event)';
+  let h = '<div id="summary-today-row" class="tvy-detail-row' + ownTap + '"><span>' + esc(todayLabel) + '</span><span class="tvy-val">' + data.tvyToday + ' keys</span></div>' +
+    '<div class="tvy-detail-row"><span>Yesterday</span><span class="tvy-val">' + data.tvyYesterday + ' keys</span></div>' +
+    '<div class="tvy-detail-row"><span>Change</span><span class="' + changeCls + '">' + arrow + '</span></div>';
+  // v6.2.30 (item 8): a reseller sees ONLY their own sales, so the
+  // single owner row is removed — header + tvy rows + TOTAL + day
+  // nav only. Admin keeps every owner row, tap → drill-in.
+  if (IS_ADMIN) {
+    h += '<div class="summary-rows">' + data.rows.map(r =>
+      '<div class="summary-row" onclick="openSummaryOwner(\'' + esc(r.owner).replace(/'/g, "\\'") + '\', event)">' +
+      '<span class="summary-name">' + esc(r.short) + '</span>' +
+      '<span class="summary-keys">' + r.keys + ' keys •</span>' +
+      '<span class="summary-mo">' + r.months + ' mo</span>' +
+      '<span class="summary-money">' + (r.money !== null ? fmtKs(r.money) : '') + '</span></div>').join('') + '</div>';
+  }
+  // v6.2.30 (item 3): TOTAL headline row (TOTAL + "N keys • N mo",
+  // white) + the breakdown as separate chips, split on '•'. Zero
+  // chips when the breakdown is empty — never an empty pill row.
+  // id summary-total-block: stable hook for W3 (item 9, reseller tap).
+  const chips = (data.breakdown || '').split('•').map(s => s.trim()).filter(s => s);
+  h += '<div id="summary-total-block" class="summary-total' + ownTap + '">' +
+    '<div class="summary-total-head"><span class="summary-total-title">TOTAL</span>' +
+    '<span class="summary-total-keys">' + data.totalKeys + ' keys • ' + data.totalMonths + ' mo</span></div>' +
+    (chips.length ? '<div class="summary-total-chips">' +
+      chips.map(c => '<span class="summary-total-chip">' + esc(c) + '</span>').join('') + '</div>' : '') + '</div>';
   h += summaryDayNavHtml(viewIso);
   return h;
 }
@@ -1311,6 +1345,14 @@ function summaryBuyerRowHtml(b, i) {
     '<span class="summary-buyer-country">' + esc((b.country || '').toUpperCase()) + '</span>' +
     '<span class="sold-chev">›</span></div>';
 }
+/* v6.2.30 (W3, item 4): the drill-in TOTAL chips — the owner's own
+   per-month buckets (ascending), one pill each ("1M x9"). Empty
+   breakdown renders NO chips row at all (never an empty pill row). */
+function summaryOwnerChipsHtml(summary) {
+  const chips = (summary || []).slice().sort((a, b) => (a.months || 0) - (b.months || 0))
+    .map(s => '<span class="summary-drill-chip">' + s.months + 'M x' + (s.count || 0) + '</span>').join('');
+  return chips ? '<div class="summary-drill-chips">' + chips + '</div>' : '';
+}
 function summaryDrillInHtml(data, viewIso, isToday) {
   const owner = SUMMARY_OWNER;
   const short = summaryShort(owner);
@@ -1324,10 +1366,23 @@ function summaryDrillInHtml(data, viewIso, isToday) {
   const summary = pay ? (pay.summary || []) : [];
   const total = pay ? (pay.total || 0) : 0;
   const mo = soldMonthsOf(summary);
+  // v6.2.30 (W3, item 4): lime header strip. Admin: "‹ KHP — Today's
+  // buyers" (owner prefix). Reseller: "‹ Today's buyers" — NO owner
+  // prefix, it is their own list.
+  const buyersLabel = isToday ? "Today's buyers" : fmtSoldDate(viewIso) + ' buyers';
+  const title = IS_ADMIN ? esc(short) + ' — ' + buyersLabel : buyersLabel;
   let h = '<div class="summary-drill-head">' +
     '<button type="button" class="summary-back" onclick="closeSummaryOwner(event)" aria-label="Back to summary">‹</button>' +
-    '<span class="summary-drill-title">' + esc(short) + ' — ' +
-    (isToday ? "Today's buyers" : fmtSoldDate(viewIso) + ' buyers') + '</span></div>';
+    '<span class="summary-drill-title">' + title + '</span></div>';
+  // v6.2.30 (W3, item 4): TOTAL chips block at the TOP of the
+  // drill-in (same chips style as the main bar): TOTAL + "31 keys •
+  // 73 mo", chips "1M x9" / "2M x2" / "3M x20". The per-month
+  // Summary rows + Total Keys/Total Months detail rows below the
+  // buyers stay exactly as they are.
+  h += '<div class="summary-drill-total"><div class="summary-drill-total-head">' +
+    '<span class="summary-drill-total-title">TOTAL</span>' +
+    '<span class="summary-drill-total-nums">' + total + ' keys • ' + mo + ' mo</span></div>' +
+    summaryOwnerChipsHtml(summary) + '</div>';
   if (!buyers.length) {
     h += '<div class="summary-empty">' + (isToday ? 'Nothing sold yet today.'
       : 'Nothing sold on ' + fmtSoldDate(viewIso) + '.') + '</div>';
@@ -1364,6 +1419,15 @@ function summaryDrillInHtml(data, viewIso, isToday) {
   h += summaryDayNavHtml(viewIso);
   return h;
 }
+/* v6.2.30 (W3, item 9): reseller Today / TOTAL tap — opens the
+   reseller's OWN buyers drill-in (their own owner, BODY_USER, only;
+   a reseller's payload carries no other owner's numbers at all).
+   Admin: does nothing — admin Today tap stays unwired (unchanged). */
+function openOwnSummaryBuyers(ev) {
+  if (IS_ADMIN) return;
+  openSummaryOwner(BODY_USER, ev);
+}
+
 function openSummaryOwner(owner, ev) {
   if (ev) ev.stopPropagation();
   SUMMARY_OWNER = owner;
@@ -1440,7 +1504,7 @@ function renderAdminDashRows() {
   const data = summaryData(viewIso);
   if (!data.hasData) {
     // Genuinely never had data (fresh load, slow overview still
-    // scanning) -> a Violet loading shell in the same spot, same
+    // scanning) -> a Lime loading shell in the same spot, same
     // shape as the real bar. Data loaded before but absent from
     // this render -> leave the last-known bar exactly as it is.
     if (!OVERVIEW_LOADED && !data.loading) {
@@ -1471,13 +1535,17 @@ function renderAdminDashRows() {
       '<span class="today-bar-title">TODAY\'S SUMMARY</span></span>' +
       '<span class="today-bar-chev">▼</span></button>';
   } else {
+    // v6.2.30 (items 2/6): header = title + "TODAY • N keys • M Ks"
+    // only (2 lines, lime). The Yesterday sub-line is REMOVED — the
+    // Today/Yesterday/Change rows below already carry it. For a past
+    // day the second line carries that day's date instead of TODAY.
     html += '<button type="button" class="today-bar-head" id="today-bar-head"' +
       ' onclick="toggleTodayBar()" aria-expanded="true">' +
       '<span class="today-bar-main">' +
-      '<span class="today-bar-title">' + (isToday ? 'TODAY' : esc(fmtSoldDate(viewIso)).toUpperCase()) +
+      '<span class="today-bar-title">TODAY\'S SUMMARY</span>' +
+      '<span class="today-bar-sub">' + (isToday ? 'TODAY' : esc(fmtSoldDate(viewIso)).toUpperCase()) +
       ' • ' + data.totalKeys + ' keys' +
-      (data.totalMoney !== null ? ' • <span class="today-bar-money">' + fmtKs(data.totalMoney) + '</span>' : '') + '</span>' +
-      '<span class="today-bar-sub">Yesterday ' + data.tvyYesterday + ' (' + arrow + ')</span></span>' +
+      (data.totalMoney !== null ? ' • <span class="today-bar-money">' + fmtKs(data.totalMoney) + '</span>' : '') + '</span></span>' +
       '<span class="today-bar-chev">▲</span></button>';
   }
   if (open) {
@@ -1490,7 +1558,7 @@ function renderAdminDashRows() {
   el.innerHTML = html;
 }
 /* (m) TODAY'S INCOME — v6.2.27 (item 9a): the income rows now live
-   inside the merged Violet TODAY bar (renderAdminDashRows above),
+   inside the merged Lime TODAY bar (renderAdminDashRows above),
    so this renderer only clears the old #today-money-box container.
    The per-reseller rows, the TOTAL row and the money math are
    unchanged — only the two captions are gone (item 3). Kept as a
@@ -4404,7 +4472,7 @@ function mainBackFromServer(ev) {
      SEC_COLLAPSED all true + the localStorage keys to '1'.
    - TODAY'S SOLD KEYS (own + per-channel + TOTAL): the
      khp_soldkey_ / khp_chsold_ / khp_tsold_ keys to '1'.
-   - The merged Violet TODAY bar (v6.2.27 item 9a: Today &
+   - The merged Lime TODAY bar (v6.2.27 item 9a, v6.2.30 lime: Today &
      Yesterday + TODAY'S INCOME in one bar): the khp_tvy_ /
      khp_tmoney_ keys to '1' — the merged renderer reads
      localStorage at render time, so the re-render in
