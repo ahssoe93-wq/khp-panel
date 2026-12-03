@@ -351,6 +351,13 @@ let SOLD = null;
 let SOLD_LOADED = false;
 let SOLD_HIST = null; // v6.2.10 (item 2): {days: [...], total30}
 let SOLD_DATE = null; // v6.2.10 (item 2): ISO date being viewed; null = today
+// v6.2.29 (W2, item 8): the merged TODAY'S SUMMARY bar's viewed day
+// (null = today) + drill-in owner (null = main view). Declared here,
+// above the snapshot-restore block, for the same TDZ reason as SOLD.
+let SUMMARY_DATE = null;
+let SUMMARY_OWNER = null;
+let SUMMARY_DAY_CACHE = {}; // iso -> on-demand day payload (item 2)
+let SUMMARY_DAY_LOADING = null; // iso currently being fetched
 // v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY (admin only) —
 // owner -> sold_payload for today, from /api/key-overview.
 let SOLD_BY_OWNER = null;
@@ -384,6 +391,10 @@ try {
     // fresh at 8:34 PM, bar back only once the scan landed).
     OV_TVY = _s.ovTvy || null;
     OV_TODAY_MONEY = _s.ovTodayMoney || null;
+    // v6.2.29 (W2, item 8): the drill-in owner + viewed day survive
+    // a server-page visit + return, so Back returns to the buyers list.
+    SUMMARY_DATE = _s.summaryDate || null;
+    SUMMARY_OWNER = _s.summaryOwner || null;
     EXPANDED = new Set(_s.expanded || []);
     EXP_COUNTS = {};
     Object.values(OV_BY_OWNER).forEach(o => {
@@ -401,6 +412,7 @@ function persistTabCache() {
       soldByOwner: SOLD_BY_OWNER, // v6.2.19 (item 4)
       soldHist: SOLD_HIST, soldDate: SOLD_DATE, // v6.2.28 (W1)
       ovTvy: OV_TVY, ovTodayMoney: OV_TODAY_MONEY, // v6.2.28 (W1)
+      summaryDate: SUMMARY_DATE, summaryOwner: SUMMARY_OWNER, // v6.2.29 (W2)
       expanded: [...EXPANDED]}));
   } catch (e) { /* ignore */ }
 }
@@ -511,7 +523,7 @@ async function loadDashboard(force) {
       // v6.1: the blue "Active keys" card comes from the overview scan,
       // not the health total (active = enabled + not expired + under GB).
       document.getElementById('last-checked').textContent =
-        'Last checked ' + fmtTime(CHECKED_AT) + ' • auto-refresh every 60s';
+        'Last checked - ' + fmtTime(CHECKED_AT);
       renderServers();
     }
     const oj = await ovP;
@@ -582,7 +594,7 @@ async function refreshDashboardQuiet() {
       statEl.textContent = online + ' / ' + h.health.length;
       statEl.parentElement.classList.toggle('down', online < h.health.length);
       document.getElementById('last-checked').textContent =
-        'Last checked ' + fmtTime(CHECKED_AT) + ' • auto-refresh every 60s';
+        'Last checked - ' + fmtTime(CHECKED_AT);
       renderServers();
     }
     const oj = await ovP;
@@ -749,14 +761,144 @@ async function refreshServerKeys(btn) {
   if (b) b.disabled = false;
   REFRESHING_KEYS = false;
 }
-/* v6.2.25 (item d1), v6.2.27: double-tap on any EMPTY space inside a key
-   card (2 taps on the same card within 700ms) triggers the same
-   real refresh. Taps on buttons, the checkbox, links or the move
-   picker are NOT empty space and never count — so Show/Hide,
-   Renew, Delete etc. can never double-fire a refresh. Bound once
-   on #client-list (the element survives renderClients, only its
-   innerHTML is replaced). */
-let CARD_TAPS = {t: 0, n: 0, key: ''};
+/* v6.2.25 (item d1), v6.2.27: double-tap refresh, v6.2.29 (W3,
+   items 4/5/6): tap gestures on any EMPTY space inside a key
+   card — 1 tap Show/Hide, 2 taps copy the Outline link,
+   3 taps refresh. The 1-tap toggle waits for the 700ms window
+   to close (the per-card timer) before acting, so a 2-tap or
+   3-tap never also toggles Show/Hide on the way. Taps on
+   buttons, the checkbox, links or the move picker are NOT
+   empty space and never count — so Show/Hide, Renew, Delete
+   etc. can never double-fire a gesture. The GB line/bar
+   (item 5) and the Online/Offline pill (item 6) are handled
+   first and never count toward the gesture count either.
+   Bound once on #client-list (the element survives
+   renderClients, only its innerHTML is replaced). */
+let CARD_TAPS = {}; // per-card tap state: key -> {t, n, timer}
+   // (per-card, so tapping card A then card B quickly keeps
+   // each card's own count and timer instead of clobbering it)
+/* v6.2.29 (W3, item 5): per-card GB-cycle state, keyed like
+   EXPANDED_CARDS ("serverId|proto|name"); 0 = used/total,
+   1 = % used, 2 = GB left, 3 = days left. Survives re-renders
+   (renderClients reads it); a refresh keeps the last state. */
+let GB_CYCLE = {};
+function fmtGB1(n) {
+  if (!n) return '0.0 GB';
+  return (n / 1073741824).toFixed(1) + ' GB';
+}
+/* v6.2.29 (W3, item 5): the GB text for cycle state idx — all
+   data is already on the card, no server fetch. idx 0 is the
+   default "used / limit" (the two-span HTML the card always
+   had); 1..3 are plain text. Days left uses ceil so a key
+   expiring later today still reads "1 day left". */
+function gbCycleText(c, idx) {
+  if (idx === 1) return (c.pct || 0) + '% used';
+  if (idx === 2)
+    return fmtGB1(Math.max(0, (c.limit || 0) - (c.used || 0))) + ' left';
+  if (idx === 3) {
+    if (!c.expiry) return 'No expiry';
+    const d = Math.ceil((c.expiry - Date.now() / 1000) / 86400);
+    if (d <= 0) return 'Expired';
+    return d + (d === 1 ? ' day left' : ' days left');
+  }
+  return (c.used_h || fmtGB1(c.used)) + ' / ' + (c.limit_h || fmtGB1(c.limit));
+}
+function gbCycleHtml(c, idx) {
+  if (idx === 0)
+    return '<span class="used-big">' + esc(c.used_h || '') + '</span> ' +
+      '<span class="muted">/ ' + esc(c.limit_h || '') + '</span>';
+  return esc(gbCycleText(c, idx));
+}
+/* v6.2.29 (W3, items 4/5/6): identify the tapped card from its
+   data-* attributes (renderClients stamps them) or, for old
+   markup, from its .name-text + SERVER_ID. */
+function cardFromTap(card) {
+  const ds = (card && card.dataset) || {};
+  const nm = card && card.querySelector ? card.querySelector('.name-text') : null;
+  return {
+    serverId: ds.server ? parseInt(ds.server, 10) :
+      (typeof SERVER_ID !== 'undefined' ? SERVER_ID : 0),
+    proto: ds.proto || 'outline',
+    name: ds.name || (nm ? nm.textContent : '')
+  };
+}
+function findClientForTap(info) {
+  try {
+    const list = (typeof ALL_CLIENTS !== 'undefined' && ALL_CLIENTS) || [];
+    return list.find(c => c.name === info.name &&
+      (c.protocol || 'outline') === info.proto) ||
+      list.find(c => c.name === info.name);
+  } catch (e) { return undefined; }
+}
+/* v6.2.29 (W3, item 5): one GB tap advances this card's cycle
+   and rewrites ONLY its .cc-gb cell in place — no re-render,
+   no Show/Hide toggle, no gesture counting. */
+function cycleGbCard(card) {
+  const info = cardFromTap(card);
+  const c = findClientForTap(info);
+  if (!c) return;
+  const k = cardCollapseKey(info.serverId, info.proto, info.name);
+  GB_CYCLE[k] = ((GB_CYCLE[k] || 0) + 1) % 4;
+  const gbEl = card.querySelector ? card.querySelector('.cc-gb') : null;
+  if (gbEl) gbEl.innerHTML = gbCycleHtml(c, GB_CYCLE[k]);
+}
+/* v6.2.29 (W3, item 6): friendly last-online text — the same
+   "Today 2:15 PM" / "Yesterday 8:30 PM" style as the panel's
+   other "last seen" lines. */
+function fmtLastOnlineText(online, ts) {
+  if (online === true) return 'Online now';
+  if (!ts) return 'Never seen online';
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const dayStart = x => new Date(x.getFullYear(), x.getMonth(), x.getDate());
+  const diff = Math.round((dayStart(now) - dayStart(d)) / 86400000);
+  const t = d.toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit'});
+  if (diff === 0) return 'Last online: Today ' + t;
+  if (diff === 1) return 'Last online: Yesterday ' + t;
+  if (diff > 1 && diff < 7) return 'Last online: ' + diff + ' days ago';
+  return 'Last online: ' + d.toLocaleDateString('en-GB',
+    {day: 'numeric', month: 'short', year: 'numeric'}) + ' ' + t;
+}
+/* v6.2.29 (W3, item 6): LAST-ONLINE CONTRACT (frontend side) —
+   GET /api/server/<id>/clients/<name>/last-online, fetched on
+   pill tap ONLY, never with the key list. Response:
+   {online: bool, last_seen: <epoch seconds>|null} — the
+   frontend also accepts `last_online` / `lastOnline` for the
+   timestamp. Offline + no timestamp -> "Never seen online".
+   The backend worker owns this route (3X-UI: POST
+   /panel/api/clients/lastOnline; Marzban: driver data if it
+   has one, else null). */
+async function fetchLastOnline(serverId, name) {
+  return api('/api/server/' + serverId + '/clients/' +
+    encodeURIComponent(name) + '/last-online');
+}
+async function showLastOnline(pill, serverId, name) {
+  try {
+    const j = await fetchLastOnline(serverId, name);
+    let ts = j.last_seen || j.last_online || j.lastOnline || null;
+    // v6.2.29 (merge fix): the backend sends unix MILLISECONDS;
+    // fmtLastOnlineText wants seconds — normalise either unit.
+    if (ts && ts > 1e12) ts = Math.floor(ts / 1000);
+    // v6.2.29 (merge fix): the backend sends no `online` flag — the
+    // pill itself carries it (data-online="online"/"offline", stamped
+    // by onlinePillHtml), so read it there first.
+    const online = (pill && pill.dataset && pill.dataset.online)
+      ? (pill.dataset.online === 'online')
+      : ((typeof j.online === 'boolean') ? j.online : undefined);
+    toast(fmtLastOnlineText(online, ts));
+  } catch (e) { toast('Last online unavailable'); }
+}
+/* v6.2.29 (W3, item 4): fires when the 700ms tap window
+   closes — the count decides the gesture. 1 = toggle Show/Hide
+   (same toggleCardCollapse as the ▼/▲ buttons); 2 = copy the
+   Outline link (same copyLink + feedback as the Outline
+   button — the fake btn object only carries .disabled, which
+   is all copyLink touches); 3+ = refresh the key list. */
+function dispatchCardTaps(card, info, n) {
+  if (n === 1) toggleCardCollapse(null, info.serverId, info.name, info.proto);
+  else if (n === 2) copyLink(info.serverId, info.name, {disabled: false}, 'outline');
+  else if (n >= 3) refreshServerKeys();
+}
 function bindClientListTap() {
   const list = document.getElementById('client-list');
   if (!list || list._khpTapBound) return;
@@ -766,13 +908,33 @@ function bindClientListTap() {
       ? ev.target.closest('.card.client') : null;
     if (!card) return;
     if (ev.target.closest('button, input, a, select, textarea, .move-picker')) return;
-    const nm = card.querySelector('.name-text');
-    const key = nm ? nm.textContent : '';
+    // v6.2.29 (W3, item 6): a pill tap shows last-online only —
+    // never toggles, never counts toward the gestures.
+    const pill = ev.target.closest
+      ? ev.target.closest('.pill-online, .pill-offline') : null;
+    if (pill) {
+      const info = cardFromTap(card);
+      showLastOnline(pill, info.serverId, info.name);
+      return;
+    }
+    // v6.2.29 (W3, item 5): a GB line/bar tap cycles the numbers
+    // only — never toggles, never counts toward the gestures.
+    const gb = ev.target.closest
+      ? ev.target.closest('.cc-gb, .cc-bar') : null;
+    if (gb) { cycleGbCard(card); return; }
+    const info = cardFromTap(card);
+    const key = cardCollapseKey(info.serverId, info.proto, info.name);
     const now = Date.now();
-    if (CARD_TAPS.key === key && now - CARD_TAPS.t < 700) CARD_TAPS.n += 1;
-    else CARD_TAPS = {t: now, n: 1, key: key};
-    CARD_TAPS.t = now;
-    if (CARD_TAPS.n >= 2) { CARD_TAPS.n = 0; refreshServerKeys(); }
+    const entry = CARD_TAPS[key] || {t: 0, n: 0, timer: null};
+    if (now - entry.t < 700) entry.n += 1;
+    else entry.n = 1;
+    entry.t = now;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      delete CARD_TAPS[key];
+      dispatchCardTaps(card, info, entry.n);
+    }, 700);
+    CARD_TAPS[key] = entry;
   });
 }
 /* v6.1.1: one overview payload feeds the blue/yellow/red stat cards
@@ -807,7 +969,6 @@ function applyOverview(j) {
   renderOver90Strip();
   renderAdminDashRows();
   renderTodayMoneyBox();
-  renderResellerContactKHP();
   EXP_COUNTS = {};
   Object.values(OV_BY_OWNER).forEach(o => {
     (o.expiring || []).forEach(c => { EXP_COUNTS[c.server_id] = (EXP_COUNTS[c.server_id] || 0) + 1; });
@@ -953,67 +1114,376 @@ function todayBarCollapsed() {
   return tvyCollapsed() && moneyCollapsed();
 }
 function toggleTodayBar() {
-  const collapsed = todayBarCollapsed();
+  const open = !todayBarCollapsed();
+  if (!open) closeAllDashboardSectionsExcept('today');
+  else SUMMARY_OWNER = null; // collapsing the bar leaves the drill-in too
   try {
-    localStorage.setItem('khp_tvy_' + BODY_USER + '_collapsed', collapsed ? '0' : '1');
-    localStorage.setItem('khp_tmoney_' + BODY_USER + '_collapsed', collapsed ? '0' : '1');
+    localStorage.setItem('khp_tvy_' + BODY_USER + '_collapsed', open ? '1' : '0');
+    localStorage.setItem('khp_tmoney_' + BODY_USER + '_collapsed', open ? '1' : '0');
   } catch (e) {}
   renderAdminDashRows();
 }
 function toggleTvyBox() { toggleTodayBar(); }
 function toggleMoneyBox() { toggleTodayBar(); }
+/* v6.2.29 (W2, items 8 + 11): the merged TODAY'S SUMMARY bar.
+   ONE violet bar for EVERY caller — the admin sees every owner, a
+   reseller sees ONLY their own sales (the payloads are already
+   caller-scoped server-side; a reseller never receives another
+   owner's numbers). Collapsed: title only, "TODAY'S SUMMARY" + ▼ —
+   no numbers, no money outside. Expanded (main view): Today /
+   Yesterday / Change rows, one line per owner (name → keys → mo →
+   money, justified with equal gaps), the TOTAL green block (dark
+   green #166534 fill, bright green #4ADE80 text, with the combined
+   "1M x63 • 2M x16 …" breakdown) and the ‹ Dec 3 › day navigation.
+   DESIGN A: header money in GOLD (#FDE047); main rows white;
+   breakdown lines light lavender. Owner labels: WWW → "WW",
+   X → "XX" (SUMMARY_SHORT). Tapping an owner row drills into THAT
+   owner's buyers — chronological, FIRST buyer of the day is #1
+   (the old SOLD box had it reversed) — with Summary + Last 30 days
+   below; the day navigation carries into the drill-in. Tapping a
+   buyer row opens that customer's key (goSoldKey, same as the old
+   SOLD box). The lime SOLD box (main, channel and TOTAL) is gone:
+   renderSoldKeyBox is a no-op and its call sites are removed.
+   Past days are fetched ON DEMAND (item 2) — see fetchSummaryDay. */
+const SUMMARY_SHORT = {admin: 'KHP', sth28: 'STH', sbh04: 'SBH', www93: 'WW', mk10: 'MK', xxx09: 'XX', mt95: 'MT'};
+function summaryShort(owner) { return SUMMARY_SHORT[owner] || (owner || '').toUpperCase(); }
+function yangonTodayIso() {
+  try { return new Date().toLocaleDateString('en-CA', {timeZone: 'Asia/Yangon'}); }
+  catch (e) { return new Date().toISOString().slice(0, 10); }
+}
+function summaryTodayIso() {
+  if (SOLD && SOLD.date) return SOLD.date;
+  if (OV_TODAY_MONEY && OV_TODAY_MONEY.date) return OV_TODAY_MONEY.date;
+  return yangonTodayIso();
+}
+/* One day's sold payload for ONE owner: the caller's own `sold`
+   for the admin himself / any reseller, sold_by_owner[owner] for
+   the other owners (admin only — a reseller's payload has no
+   sold_by_owner at all). */
+function summaryDayPayloadFor(d, owner) {
+  if (!IS_ADMIN) return d.sold;
+  if (owner === 'admin') return d.sold;
+  return d.soldByOwner ? (d.soldByOwner[owner] || null) : null;
+}
+function summaryHistoryFor(d, owner) {
+  if (!IS_ADMIN) return d.soldHistory;
+  if (owner === 'admin') return d.soldHistory;
+  const p = d.soldByOwner ? d.soldByOwner[owner] : null;
+  return p ? (p.history || null) : null;
+}
+/* Combined "1M x63 • 2M x16 • 3M x21 • 6M x3" split for the TOTAL
+   block — every owner's summary buckets summed (the admin's own
+   bucket is `sold`, the others ride sold_by_owner). */
+function summaryCombinedSplit(d) {
+  const agg = {};
+  const add = (summary) => (summary || []).forEach(s => {
+    agg[s.months] = (agg[s.months] || 0) + (s.count || 0);
+  });
+  if (d.sold) add(d.sold.summary);
+  if (d.soldByOwner) Object.keys(d.soldByOwner).forEach(o => add(d.soldByOwner[o].summary));
+  return Object.keys(agg).sort((a, b) => a - b)
+    .map(m => m + 'M x' + agg[m]).join(' • ');
+}
+function summaryDataFromPayload(p, viewIso) {
+  // p: {sold, sold_by_owner, today_money, today_vs_yesterday, sold_history}
+  const d = {date: viewIso, hasData: false, isToday: viewIso === summaryTodayIso(),
+    tvyToday: 0, tvyYesterday: 0, rows: [], totalKeys: 0, totalMonths: 0,
+    totalMoney: null, breakdown: '', sold: p.sold || null,
+    soldByOwner: p.sold_by_owner || null, soldHistory: p.sold_history || null};
+  if (!p.sold && !p.today_money && !p.sold_by_owner && !p.today_vs_yesterday) return d;
+  d.hasData = true;
+  if (p.today_money && p.today_money.rows) {
+    const m = p.today_money;
+    let rows = m.rows.slice();
+    if (!IS_ADMIN) {
+      rows = rows.filter(r => r.owner === BODY_USER);
+      if (!rows.length && m.rows.length === 1) rows = m.rows.slice();
+    }
+    d.rows = rows.map(r => ({owner: r.owner, short: summaryShort(r.owner),
+      keys: r.keys || 0, months: r.months || 0,
+      money: (typeof r.money === 'number') ? r.money : null}));
+    // Totals fall back to the row sums when the (slim) payload
+    // omits them — the bar must never show 0 while rows show sales.
+    d.totalKeys = m.total_keys || d.rows.reduce((t, r) => t + r.keys, 0);
+    d.totalMonths = m.total_months || d.rows.reduce((t, r) => t + r.months, 0);
+    d.totalMoney = (typeof m.total_money === 'number') ? m.total_money
+      : (d.rows.some(r => r.money !== null)
+        ? d.rows.reduce((t, r) => t + (r.money || 0), 0) : null);
+  }
+  if (!d.rows.length) {
+    // No money payload — the current backend only sends today_money
+    // to the admin, so a reseller's rows come from their own sold
+    // payload instead: keys + months are exact, money stays null
+    // (never a guessed number) until the backend sends it.
+    const owners = [];
+    if (!IS_ADMIN) owners.push(BODY_USER);
+    else {
+      TOTAL_SOLD_ORDER.forEach(o => owners.push(o));
+      if (d.soldByOwner) Object.keys(d.soldByOwner).forEach(o => {
+        if (owners.indexOf(o) < 0) owners.push(o);
+      });
+    }
+    d.rows = owners.map(o => {
+      const pay = summaryDayPayloadFor(d, o);
+      return {owner: o, short: summaryShort(o), keys: pay ? (pay.total || 0) : 0,
+        months: soldMonthsOf(pay ? (pay.summary || []) : []), money: null};
+    });
+    d.totalKeys = d.rows.reduce((t, r) => t + r.keys, 0);
+    d.totalMonths = d.rows.reduce((t, r) => t + r.months, 0);
+    d.totalMoney = null;
+  }
+  if (p.today_vs_yesterday) {
+    d.tvyToday = p.today_vs_yesterday.today || 0;
+    d.tvyYesterday = p.today_vs_yesterday.yesterday || 0;
+  } else {
+    // No comparison in the payload (on-demand past day): today is
+    // the viewed day's total, yesterday is the previous day in the
+    // history when it is known.
+    d.tvyToday = d.totalKeys;
+    const prev = soldShiftDay(viewIso, -1);
+    const hist = d.soldHistory ? (d.soldHistory.days || []) : [];
+    const pd = hist.find(x => x.date === prev);
+    d.tvyYesterday = pd ? (pd.total || 0) : 0;
+  }
+  d.breakdown = summaryCombinedSplit(d);
+  return d;
+}
+function summaryData(viewIso) {
+  const todayIso = summaryTodayIso();
+  if (viewIso === todayIso) {
+    return summaryDataFromPayload({sold: SOLD, sold_by_owner: SOLD_BY_OWNER,
+      today_money: OV_TODAY_MONEY, today_vs_yesterday: OV_TVY,
+      sold_history: SOLD_HIST}, viewIso);
+  }
+  const c = SUMMARY_DAY_CACHE[viewIso];
+  if (!c) {
+    return {date: viewIso, hasData: false, isToday: false, loading: SUMMARY_DAY_LOADING === viewIso,
+      tvyToday: 0, tvyYesterday: 0, rows: [], totalKeys: 0, totalMonths: 0,
+      totalMoney: null, breakdown: '', sold: null, soldByOwner: null, soldHistory: null};
+  }
+  return summaryDataFromPayload(c, viewIso);
+}
+function summaryDayNavHtml(viewIso) {
+  const todayIso = summaryTodayIso();
+  const earliest = soldShiftDay(todayIso, -29);
+  const canPrev = !!viewIso && viewIso > earliest;
+  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  return '<div class="summary-daynav">' +
+    '<button type="button" class="summary-nav' + (canPrev ? '' : ' off') +
+    '" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">‹</button>' +
+    '<span class="summary-daynav-date">' + esc(fmtSoldDate(viewIso)) + '</span>' +
+    '<button type="button" class="summary-nav' + (canNext ? '' : ' off') +
+    '" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">›</button></div>';
+}
+function summaryMainHtml(data, viewIso, isToday, arrow) {
+  const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
+  const todayLabel = isToday ? 'Today' : fmtSoldDate(viewIso);
+  let h = '<div class="tvy-detail-row"><span>' + esc(todayLabel) + '</span><span>' + data.tvyToday + ' keys</span></div>' +
+    '<div class="tvy-detail-row"><span>Yesterday</span><span>' + data.tvyYesterday + ' keys</span></div>' +
+    '<div class="tvy-detail-row"><span>Change</span><span>' + arrow + '</span></div>';
+  h += '<div class="summary-rows">' + data.rows.map(r =>
+    '<div class="summary-row" onclick="openSummaryOwner(\'' + esc(r.owner).replace(/'/g, "\\'") + '\', event)">' +
+    '<span class="summary-name">' + esc(r.short) + '</span>' +
+    '<span class="summary-keys">' + r.keys + ' keys •</span>' +
+    '<span class="summary-mo">' + r.months + ' mo</span>' +
+    '<span class="summary-money">' + (r.money !== null ? fmtKs(r.money) : '') + '</span></div>').join('') + '</div>';
+  h += '<div class="summary-total"><div class="summary-total-left">' +
+    '<span class="summary-total-title">TOTAL</span>' +
+    (data.breakdown ? '<span class="summary-total-split">' + esc(data.breakdown) + '</span>' : '') + '</div>' +
+    '<div class="summary-total-right"><span class="summary-total-keys">' + data.totalKeys + ' keys</span>' +
+    '<span class="summary-total-mo">' + data.totalMonths + ' mo</span></div></div>';
+  h += summaryDayNavHtml(viewIso);
+  return h;
+}
+function summaryBuyerRowHtml(b, i) {
+  // Time = the KEY's created time (created_at, epoch seconds).
+  const t = b.created_at ? fmtTime(b.created_at) : '';
+  let cls = 'summary-buyer', extra = '';
+  if (b.server_id && b.key) {
+    cls += ' tappable';
+    extra = ' onclick="goSoldKey(' + b.server_id + ', \'' +
+      esc(b.key).replace(/'/g, "\\'") + '\', event)"';
+  }
+  return '<div class="' + cls + '"' + extra + '><span class="summary-num">' + (i + 1) + '.</span>' +
+    '<span class="summary-buyer-name">' + esc(b.name) + '</span>' +
+    '<span class="summary-buyer-time">' + esc(t) + '</span>' +
+    '<span class="summary-buyer-dur">' + b.months + 'M</span>' +
+    '<span class="summary-buyer-country">' + esc((b.country || '').toUpperCase()) + '</span>' +
+    '<span class="sold-chev">›</span></div>';
+}
+function summaryDrillInHtml(data, viewIso, isToday) {
+  const owner = SUMMARY_OWNER;
+  const short = summaryShort(owner);
+  const pay = summaryDayPayloadFor(data, owner);
+  const buyers = pay ? (pay.buyers || []) : [];
+  // Chronological: the FIRST buyer of the day is #1, the LATEST
+  // buyer is the LAST number. The backend ships buyers newest-first,
+  // so sort by created time ascending before numbering (the old SOLD
+  // box numbered the reversed list, latest = #1 — wrong).
+  const chrono = buyers.slice().sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+  const summary = pay ? (pay.summary || []) : [];
+  const total = pay ? (pay.total || 0) : 0;
+  const mo = soldMonthsOf(summary);
+  let h = '<div class="summary-drill-head">' +
+    '<button type="button" class="summary-back" onclick="closeSummaryOwner(event)" aria-label="Back to summary">‹</button>' +
+    '<span class="summary-drill-title">' + esc(short) + ' — ' +
+    (isToday ? "Today's buyers" : fmtSoldDate(viewIso) + ' buyers') + '</span></div>';
+  if (!buyers.length) {
+    h += '<div class="summary-empty">' + (isToday ? 'Nothing sold yet today.'
+      : 'Nothing sold on ' + fmtSoldDate(viewIso) + '.') + '</div>';
+  } else {
+    h += '<div class="summary-buyers">' + chrono.map(summaryBuyerRowHtml).join('') + '</div>' +
+      (total > buyers.length
+        ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers ' +
+          (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
+        : '');
+  }
+  // Summary — the same block as the old SOLD box detail.
+  h += '<div class="sold-divider summary-divider"></div>' +
+    '<div class="sold-label summary-label">Summary</div>';
+  h += summary.map(s => '<div class="tvy-detail-row"><span>' + s.months + 'M key</span><span>' +
+    s.count + ' key' + (s.count === 1 ? '' : 's') + '</span></div>').join('');
+  h += '<div class="tvy-detail-row"><span>Total Keys</span><span>' + total +
+    ' key' + (total === 1 ? '' : 's') + '</span></div>' +
+    '<div class="tvy-detail-row"><span>Total Months</span><span>' + mo + ' mo</span></div>';
+  // Last 30 days — tap a day to view it (drill-in stays open).
+  const hist = summaryHistoryFor(data, owner);
+  const days = hist ? (hist.days || []) : [];
+  const total30 = hist ? (hist.total30 || 0) : 0;
+  if (days.length) {
+    h += '<div class="sold-divider summary-divider"></div>' +
+      '<div class="sold-label summary-label">Last 30 days</div>' +
+      days.map(dy => '<div class="summary-day' +
+        (dy.date === viewIso ? ' is-viewing' : '') +
+        '" onclick="viewSummaryDate(\'' + dy.date + '\', event)">' +
+        '<span>' + fmtSoldDate(dy.date) + '</span><span>' + dy.total +
+        ' key' + (dy.total === 1 ? '' : 's') + '</span></div>').join('') +
+      '<div class="tvy-detail-row"><span>30 days total</span><span>' + total30 +
+      ' key' + (total30 === 1 ? '' : 's') + '</span></div>';
+  }
+  h += summaryDayNavHtml(viewIso);
+  return h;
+}
+function openSummaryOwner(owner, ev) {
+  if (ev) ev.stopPropagation();
+  SUMMARY_OWNER = owner;
+  try { persistTabCache(); } catch (e) {}
+  renderAdminDashRows();
+}
+function closeSummaryOwner(ev) {
+  if (ev) ev.stopPropagation();
+  SUMMARY_OWNER = null;
+  try { persistTabCache(); } catch (e) {}
+  renderAdminDashRows();
+}
+function viewSummaryDate(iso, ev) {
+  // Jump the merged bar to one day — clamped to the last 30 days
+  // and never past today. A past day is fetched on demand (item 2);
+  // today always comes from the live overview state, never a fetch.
+  if (ev) ev.stopPropagation();
+  const todayIso = summaryTodayIso();
+  if (!iso || !todayIso) return;
+  const earliest = soldShiftDay(todayIso, -29);
+  if (iso < earliest) iso = earliest;
+  if (iso > todayIso) iso = todayIso;
+  const prevIso = SUMMARY_DATE || todayIso;
+  SUMMARY_DATE = (iso === todayIso) ? null : iso;
+  try { persistTabCache(); } catch (e) {}
+  renderAdminDashRows();
+  if (iso !== todayIso && iso !== prevIso && !SUMMARY_DAY_CACHE[iso]) fetchSummaryDay(iso);
+}
+/* v6.2.29 (W2, item 2) — ON-DEMAND DAY FETCH CONTRACT:
+   GET /api/key-overview?day=YYYY-MM-DD returns that ONE day's sold
+   payload for the caller (same shape as the main overview's
+   day-scoped fields, caller-scoped exactly like the main payload):
+     {ok: true, date: "2026-12-02",
+      sold: {date, buyers: [{name, months, country, server, server_id,
+             key, created_at}], summary: [{months, count}], total},
+      sold_by_owner: {owner: {owner, display, date, buyers, summary,
+             total, history: {days, total30}}} | null (admin only),
+      today_money: {date, rows: [{owner, short, display, keys, months,
+             money}], total_keys, total_months, total_money} | null,
+      today_vs_yesterday: {today, yesterday}   (relative to the
+             requested day: today = that day's count, yesterday =
+             the day before's count),
+      sold_history: {days: [{date, buyers, summary, total}], total30}}
+   A response without today_money / today_vs_yesterday still renders
+   (keys + months from the sold payloads; the Yesterday/Change rows
+   fall back to the history). A failed fetch toasts and leaves the
+   bar on the day it was already showing. */
+async function fetchSummaryDay(iso) {
+  if (SUMMARY_DAY_CACHE[iso] || SUMMARY_DAY_LOADING === iso) return;
+  SUMMARY_DAY_LOADING = iso;
+  renderAdminDashRows(); // shows the "Loading…" state for that day
+  try {
+    const j = await api('/api/key-overview?day=' + encodeURIComponent(iso));
+    SUMMARY_DAY_CACHE[iso] = {
+      sold: j.sold || j.day || null,
+      sold_by_owner: j.sold_by_owner || null,
+      today_money: j.today_money || j.money || null,
+      today_vs_yesterday: j.today_vs_yesterday || null,
+      sold_history: j.sold_history || null};
+  } catch (e) {
+    toast('Could not load ' + fmtSoldDate(iso) + ': ' + e.message);
+  }
+  SUMMARY_DAY_LOADING = null;
+  renderAdminDashRows();
+}
 function renderAdminDashRows() {
   const el = document.getElementById('dash-admin-rows');
   if (!el) return;
-  if (!IS_ADMIN) { el.innerHTML = ''; return; }
-  if (!OV_TVY && !OV_TODAY_MONEY) {
-    // v6.2.28 (W1, item 1): the bar must NEVER look missing.
+  // v6.2.29: the merged bar is for EVERYONE — the admin sees all
+  // owners, a reseller sees only their own sales.
+  const todayIso = summaryTodayIso();
+  const viewIso = SUMMARY_DATE || todayIso;
+  const isToday = viewIso === todayIso;
+  const data = summaryData(viewIso);
+  if (!data.hasData) {
     // Genuinely never had data (fresh load, slow overview still
     // scanning) -> a Violet loading shell in the same spot, same
     // shape as the real bar. Data loaded before but absent from
     // this render -> leave the last-known bar exactly as it is.
-    if (!OVERVIEW_LOADED) {
+    if (!OVERVIEW_LOADED && !data.loading) {
       el.innerHTML = '<div class="today-bar"><div class="today-bar-head">' +
         '<span class="today-bar-main">' +
-        '<span class="today-bar-title">TODAY • …</span>' +
+        '<span class="today-bar-title">TODAY\'S SUMMARY</span>' +
         '<span class="today-bar-sub">Loading…</span></span>' +
-        '</div></div>';
+        '<span class="today-bar-chev">▼</span></div></div>';
+    } else if (data.loading) {
+      el.innerHTML = '<div class="today-bar"><div class="today-bar-head">' +
+        '<span class="today-bar-main">' +
+        '<span class="today-bar-title">TODAY\'S SUMMARY</span>' +
+        '<span class="today-bar-sub">Loading ' + esc(fmtSoldDate(viewIso)) + '…</span></span>' +
+        '<span class="today-bar-chev">▲</span></div></div>';
     }
     return;
   }
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
-  const today = (OV_TVY && OV_TVY.today) || (OV_TODAY_MONEY && OV_TODAY_MONEY.total_keys) || 0;
-  const yesterday = (OV_TVY && OV_TVY.yesterday) || 0;
-  const d = today - yesterday;
-  const arrow = d > 0 ? '▲ +' + d : (d < 0 ? '▼ ' + d : '— 0');
   const open = !todayBarCollapsed();
-  let html = '<div class="today-bar"><button type="button" class="today-bar-head" id="today-bar-head"' +
-    ' onclick="toggleTodayBar()" aria-expanded="' + open + '">' +
-    '<span class="today-bar-main">' +
-    '<span class="today-bar-title">TODAY • ' + today + ' keys' +
-    (OV_TODAY_MONEY ? ' • ' + fmtKs(OV_TODAY_MONEY.total_money) : '') + '</span>' +
-    '<span class="today-bar-sub">Yesterday ' + yesterday + ' (' + arrow + ')</span></span>' +
-    '<span class="today-bar-chev">' + (open ? '▲' : '▼') + '</span></button>';
+  const d = data.tvyToday - data.tvyYesterday;
+  const arrow = d > 0 ? '▲ +' + d : (d < 0 ? '▼ ' + d : '— 0');
+  let html = '<div class="today-bar">';
+  if (!open) {
+    // Collapsed: title ONLY — no numbers, no money outside.
+    html += '<button type="button" class="today-bar-head" id="today-bar-head"' +
+      ' onclick="toggleTodayBar()" aria-expanded="false">' +
+      '<span class="today-bar-main">' +
+      '<span class="today-bar-title">TODAY\'S SUMMARY</span></span>' +
+      '<span class="today-bar-chev">▼</span></button>';
+  } else {
+    html += '<button type="button" class="today-bar-head" id="today-bar-head"' +
+      ' onclick="toggleTodayBar()" aria-expanded="true">' +
+      '<span class="today-bar-main">' +
+      '<span class="today-bar-title">' + (isToday ? 'TODAY' : esc(fmtSoldDate(viewIso)).toUpperCase()) +
+      ' • ' + data.totalKeys + ' keys' +
+      (data.totalMoney !== null ? ' • <span class="today-bar-money">' + fmtKs(data.totalMoney) + '</span>' : '') + '</span>' +
+      '<span class="today-bar-sub">Yesterday ' + data.tvyYesterday + ' (' + arrow + ')</span></span>' +
+      '<span class="today-bar-chev">▲</span></button>';
+  }
   if (open) {
     html += '<div class="today-bar-detail">';
-    if (OV_TVY) {
-      html += '<div class="tvy-detail-row"><span>Today</span><span>' + (OV_TVY.today || 0) + ' keys</span></div>' +
-        '<div class="tvy-detail-row"><span>Yesterday</span><span>' + (OV_TVY.yesterday || 0) + ' keys</span></div>' +
-        '<div class="tvy-detail-row"><span>Change</span><span>' + arrow + '</span></div>';
-    }
-    if (OV_TODAY_MONEY) {
-      const m = OV_TODAY_MONEY;
-      (m.rows || []).forEach(r => {
-        html += '<div class="money-row"><span class="money-name">' + esc(r.short || r.owner) + '</span>' +
-          '<span class="money-mid">' + r.keys + ' key' + (r.keys === 1 ? '' : 's') +
-          ' • ' + r.months + ' mo</span>' +
-          '<span class="money-amt">' + fmtKs(r.money) + '</span></div>';
-      });
-      html += '<div class="money-row money-total"><span class="money-name">TOTAL</span>' +
-        '<span class="money-mid">' + m.total_keys + ' key' + (m.total_keys === 1 ? '' : 's') +
-        ' • ' + m.total_months + ' mo</span>' +
-        '<span class="money-amt">' + fmtKs(m.total_money) + '</span></div>';
-    }
+    if (SUMMARY_OWNER) html += summaryDrillInHtml(data, viewIso, isToday);
+    else html += summaryMainHtml(data, viewIso, isToday, arrow);
     html += '</div>';
   }
   html += '</div>';
@@ -1030,22 +1500,12 @@ function renderTodayMoneyBox() {
   const el = document.getElementById('today-money-box');
   if (el) el.innerHTML = '';
 }
-/* (q) reseller dashboard Contact KHP shortcut — opens the
-   in-panel Messages thread with the admin (panel contact, as in
-   Settings). Admins never see it. */
-function renderResellerContactKHP() {
-  const el = document.getElementById('reseller-contact-khp');
-  if (!el) return;
-  if (IS_ADMIN) { el.innerHTML = ''; return; }
-  el.innerHTML = '<button type="button" class="btn block reseller-contact-btn" ' +
-    'onclick="contactKHPShortcut()">Contact KHP</button>';
-}
-function contactKHPShortcut() {
-  // Open Messages first (the thread lives inside that view), then
-  // the KHP thread itself.
-  goMessages();
-  try { openNewKHPThread(); } catch (e) { /* list stays open */ }
-}
+/* v6.2.29 (W2, item 10): the green shortcut button on the
+   RESELLER dashboard is GONE — its renderer, its shortcut handler
+   and its dashboard container are all removed. The separate card
+   in reseller Settings (templates/reseller_settings.html,
+   sendContactKHP()) is untouched — the Messages thread with KHP
+   stays. */
 /* (x) AUTO-LOCK — client-side idle timer. Real user activity only
    (tap / key / touch) resets it; the 60s dashboard refresh and the
    message poll do NOT, or an open dashboard would never lock. The
@@ -1059,6 +1519,9 @@ function armIdleTimer() {
   if (!IDLE_MINUTES) return;
   const mins = IDLE_MINUTES;
   IDLE_TIMER = setTimeout(function () {
+    // v6.2.29 (W2, item 9): an auto-lock logout is still a logout —
+    // the next login starts all-closed.
+    try { resetDashboardCollapseState(); } catch (e) {}
     try { location.href = '/logout'; } catch (e) { /* already gone */ }
   }, mins * 60 * 1000);
   if (!IDLE_BOUND) {
@@ -3559,8 +4022,9 @@ function ownerGroupHtml(key, title, servers, f, persons) {
       // v6.2.20 (item a): the channel's TODAY'S SOLD KEYS box
       // sits first — directly under the channel card, ABOVE the
       // country groups (the reseller's own panel layout).
+      // v6.2.29 (W2, item 8): the channel TODAY'S SOLD KEYS box is
+      // gone — its buyers now live in the merged bar's drill-in.
       return ph + '<div class="person-body">' +
-        channelSoldBoxHtml(p.owner) +
         countryGroupsHtml(p.servers, f, pkey) +
         ownerSectionsHtml(p.owner) + '</div>';
     }).join('');
@@ -3570,7 +4034,16 @@ function ownerGroupHtml(key, title, servers, f, persons) {
   return html;
 }
 function toggleGroup(g) {
-  if (EXPANDED.has(g)) EXPANDED.delete(g); else EXPANDED.add(g);
+  // v6.2.29 (W2, items 7 + 9): country groups are an accordion —
+  // opening one closes every other group (same owner/channel AND
+  // every other one) and every other dashboard section; tapping the
+  // already-open header closes it, so all can be closed. The
+  // group’s owner/channel ancestors stay open (or the group would
+  // be invisible). Owner/channel open state itself is unchanged
+  // except by its own tap.
+  const wasOpen = EXPANDED.has(g);
+  if (!wasOpen) closeAllDashboardSectionsExcept('group', g);
+  else EXPANDED.delete(g);
   renderServers();
   // v5: persist the choice at once, so the expanded group survives a
   // server-page visit and the return shows it straight away.
@@ -3608,8 +4081,12 @@ function secCollapsed(owner, which) {
   return SEC_COLLAPSED[k];
 }
 function toggleOwnerSection(owner, which) {
+  // v6.2.29 (W2, item 9): accordion everywhere — opening a section
+  // closes every other dashboard section first.
   const k = secKey(owner, which);
-  const v = !secCollapsed(owner, which);
+  const wasOpen = !secCollapsed(owner, which);
+  if (!wasOpen) closeAllDashboardSectionsExcept('sec', k);
+  const v = wasOpen;
   SEC_COLLAPSED[k] = v;
   localStorage.setItem('khp_sec_' + BODY_USER + '_' + owner + '_' + which + '_collapsed', v ? '1' : '0');
   renderServers();
@@ -3689,9 +4166,12 @@ function salesBoxCollapsed(key) {
   } catch (e) { return true; } // default collapsed
 }
 function toggleSalesBoxKey(key) {
+  // v6.2.29 (W2, item 9): accordion everywhere.
+  const wasOpen = !salesBoxCollapsed(key);
+  if (!wasOpen) closeAllDashboardSectionsExcept('sales', key);
   try {
     localStorage.setItem('khp_sales_' + BODY_USER + '_' + key + '_collapsed',
-      salesBoxCollapsed(key) ? '0' : '1');
+      wasOpen ? '1' : '0');
   } catch (e) {}
   renderServers();
 }
@@ -3762,7 +4242,7 @@ function rememberServerReturn(country, owner) {
 }
 /* One funnel for every dashboard -> server-page navigation (server
    row, down-servers row, search result, sold/moved/expired row).
-   suffix is e.g. '?key=<name>' for the ?key= pin + flash. */
+   suffix is e.g. '?key=<name>' for the ?key= search highlight. */
 function openServer(id, country, owner, suffix) {
   rememberServerReturn(country, owner);
   location.href = '/server/' + id + (suffix || '');
@@ -3806,6 +4286,9 @@ function maybeReturnToSales() {
   // The box may be collapsed (default) — open it, so the SALE rows
   // are right there, exactly as the user left them.
   if (typeof salesBoxCollapsed === 'function' && salesBoxCollapsed(owner)) {
+    // v6.2.29 (W2, item 9): the sales box is the ONE open section
+    // on this landing.
+    closeAllDashboardSectionsExcept('sales', owner);
     try {
       localStorage.setItem('khp_sales_' + BODY_USER + '_' + owner + '_collapsed', '0');
     } catch (e) {}
@@ -3843,8 +4326,9 @@ function maybeReturnToGroup() {
     }
     sessionStorage.removeItem('khp_return_group');
   } catch (e) { return false; }
-  (saved.ancestors || []).forEach(k => EXPANDED.add(k));
-  EXPANDED.add(saved.key);
+  // v6.2.29 (W2, item 9): the remembered group is the ONE open
+  // section on the return landing, like a tap.
+  closeAllDashboardSectionsExcept('group', saved.key);
   try { if (typeof persistTabCache === 'function') persistTabCache(); } catch (e) {}
   if (typeof renderServers === 'function') renderServers();
   let head = null;
@@ -3930,43 +4414,133 @@ function mainBackFromServer(ev) {
    Today's Sales boxes are NOT touched: the sales box is not in
    item 4's list, and its own return rule (v6.2.20 item f) owns
    that landing. */
-function collapseAllDashboardSections() {
-  try { EXPANDED.clear(); } catch (e) {}
+/* v6.2.29 (W2, items 7 + 9): ACCORDION EVERYWHERE — one open
+   section at a time, dashboard-wide. kind/key names the section
+   being OPENED (it stays open); everything else closes. kind is
+   'today' (the merged bar), 'group' (a country/owner/channel
+   header — its owner/channel ancestors stay open, or the group
+   would be invisible), 'sec' (an Expiring / Low GB / Expired
+   section, key 'owner|which'), 'sales' (a TODAY'S SALES box) or
+   'moved' (a MOVED KEYS bar); kind null closes everything. */
+function dashboardOwners() {
+  const owners = ['total', 'admin'];
+  try {
+    (SERVERS || []).forEach(s => {
+      if (s.owner && owners.indexOf(s.owner) < 0) owners.push(s.owner);
+    });
+  } catch (e) {}
+  try {
+    if (typeof BODY_USER !== 'undefined' && BODY_USER &&
+        owners.indexOf(BODY_USER) < 0) owners.push(BODY_USER);
+  } catch (e) {}
+  return owners;
+}
+function groupAncestors(key) {
+  // A country-group key's owner/channel headers, which must stay
+  // open for the group to be visible at all.
+  if (!key) return [];
+  const parts = key.split(':');
+  if (parts[0] === 'owner' && parts.length === 3) {
+    if (parts[1] === 'admin') return ['owner:admin'];
+    return ['group:other', 'owner:' + parts[1]];
+  }
+  return [];
+}
+function closeAllDashboardSectionsExcept(kind, key) {
   try { OV90_OPEN = false; } catch (e) {}
   try {
+    const keep = new Set();
+    if (kind === 'group' && key) {
+      keep.add(key);
+      groupAncestors(key).forEach(k => keep.add(k));
+    }
+    EXPANDED.clear();
+    keep.forEach(k => EXPANDED.add(k));
+  } catch (e) {}
+  try {
     if (typeof SEC_WHICH !== 'undefined') {
-      const owners = ['total', 'admin'];
-      try {
-        (SERVERS || []).forEach(s => {
-          if (s.owner && owners.indexOf(s.owner) < 0) owners.push(s.owner);
-        });
-      } catch (e) {}
-      if (typeof BODY_USER !== 'undefined' && BODY_USER &&
-          owners.indexOf(BODY_USER) < 0) owners.push(BODY_USER);
-      owners.forEach(o => SEC_WHICH.forEach(w => {
-        try { SEC_COLLAPSED[o + '|' + w] = true; } catch (e) {}
+      dashboardOwners().forEach(o => SEC_WHICH.forEach(w => {
+        const k = o + '|' + w;
+        const isExcept = kind === 'sec' && key === k;
+        try { SEC_COLLAPSED[k] = !isExcept; } catch (e) {}
         try {
-          localStorage.setItem('khp_sec_' + BODY_USER + '_' + o + '_' + w + '_collapsed', '1');
+          localStorage.setItem('khp_sec_' + BODY_USER + '_' + o + '_' + w + '_collapsed',
+            isExcept ? '0' : '1');
         } catch (e) {}
       }));
-      try { Object.keys(SEC_COLLAPSED).forEach(k => { SEC_COLLAPSED[k] = true; }); } catch (e) {}
+      try {
+        Object.keys(SEC_COLLAPSED).forEach(k => {
+          if (!(kind === 'sec' && k === key)) SEC_COLLAPSED[k] = true;
+        });
+      } catch (e) {}
     }
   } catch (e) {}
   try {
-    localStorage.setItem('khp_tvy_' + BODY_USER + '_collapsed', '1');
-    localStorage.setItem('khp_tmoney_' + BODY_USER + '_collapsed', '1');
+    if (kind !== 'today') {
+      localStorage.setItem('khp_tvy_' + BODY_USER + '_collapsed', '1');
+      localStorage.setItem('khp_tmoney_' + BODY_USER + '_collapsed', '1');
+    }
   } catch (e) {}
+  try { if (kind !== 'today') SUMMARY_OWNER = null; } catch (e) {}
   try {
     localStorage.setItem('khp_soldkey_' + BODY_USER + '_collapsed', '1');
     localStorage.setItem('khp_tsold_' + BODY_USER + '_collapsed', '1');
-    (SERVERS || []).forEach(s => {
-      if (s.owner) {
+    dashboardOwners().forEach(o => {
+      try {
+        localStorage.setItem('khp_chsold_' + BODY_USER + '_' + o + '_collapsed', '1');
+      } catch (e) {}
+    });
+  } catch (e) {}
+  try {
+    dashboardOwners().forEach(o => {
+      if (!(kind === 'sales' && key === o)) {
         try {
-          localStorage.setItem('khp_chsold_' + BODY_USER + '_' + s.owner + '_collapsed', '1');
+          localStorage.setItem('khp_sales_' + BODY_USER + '_' + o + '_collapsed', '1');
         } catch (e) {}
       }
     });
   } catch (e) {}
+  try {
+    dashboardOwners().forEach(o => {
+      if (!(kind === 'moved' && key === o)) {
+        try {
+          localStorage.setItem('khp_moved_' + BODY_USER + '_' + o + '_collapsed', '1');
+        } catch (e) {}
+      }
+    });
+  } catch (e) {}
+}
+function collapseAllDashboardSections() {
+  // v6.2.26 (item 4) Main Back landing + v6.2.29 (item 9) fresh
+  // login: EVERY dashboard collapsible section closed.
+  closeAllDashboardSectionsExcept(null, null);
+  try { SUMMARY_DATE = null; SUMMARY_OWNER = null; } catch (e) {}
+  try { persistTabCache(); } catch (e) {}
+}
+/* v6.2.29 (W2, item 9): FRESH LOGIN = ALL CLOSED. No matter what
+   was open at logout, after login everything starts closed — the
+   collapse keys in localStorage AND the expanded set in the
+   sessionStorage snapshot (khp_nav_cache_v3) are reset, so no open
+   state survives logout. Called from the Logout link (base.html),
+   the auto-lock logout, and the login page itself (see the
+   login-page block at the end of this file). */
+function resetDashboardCollapseState() {
+  try { collapseAllDashboardSections(); } catch (e) {}
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = sessionStorage.getItem('khp_nav_cache_v3');
+      if (raw) {
+        const s = JSON.parse(raw);
+        if (s) {
+          s.expanded = [];
+          s.summaryDate = null;
+          s.summaryOwner = null;
+          sessionStorage.setItem('khp_nav_cache_v3', JSON.stringify(s));
+        }
+      }
+      sessionStorage.removeItem('khp_main_back_landing');
+    }
+  } catch (e) { /* storage unavailable: the keys above still reset */ }
 }
 /* v6.2.26 (item 4): consume the one-shot Main Back landing flag
    (sessionStorage survives a full-reload fallback; the in-memory
@@ -4346,7 +4920,7 @@ function viewSoldDate(iso, ev) {
 }
 function goSoldKey(serverId, key, ev) {
   // v6.2.10 (item 3): a buyer name tap jumps straight to that key —
-  // the server page's ?key= pin + flash (v6.2.5) does the rest.
+  // the server page's ?key= search highlight (v6.2.5, v6.2.29 W3 item 1) does the rest.
   // v6.2.25 (item c/h): via openServer, so the return remembers
   // this server's country group (B), like every other entry.
   if (ev) ev.stopPropagation();
@@ -4372,86 +4946,13 @@ function soldBuyerRowHtml(b, i) {
     '<span class="sold-country">' + esc((b.country || '').toUpperCase()) + '</span>' + chev + '</div>';
 }
 function renderSoldKeyBox() {
+  // v6.2.29 (W2, item 8): the lime TODAY'S SOLD KEY box is GONE —
+  // merged into the TODAY'S SUMMARY bar (renderAdminDashRows).
+  // Kept as a function so the applyOverview / renderServers /
+  // snapshotTab callers keep working; it only clears the (removed)
+  // container if an old snapshot still carries one.
   const el = document.getElementById('sold-key-box');
-  if (!el) return;
-  const todayIso = SOLD ? SOLD.date : '';
-  const viewIso = SOLD_DATE || todayIso;
-  const day = soldDayPayload(viewIso);
-  const total = day ? (day.total || 0) : 0;
-  const badge = SOLD_LOADED ? '<span class="badge-sold">' + total + '</span>' : '';
-  // v6.2.20 (item d, A): the months total rides in the header as a
-  // pill beside the count — the day arrows stay exactly as they are.
-  // v6.2.21 (item 1): the pill reads "M" now ("41 M"), not "mo".
-  const moBadge = SOLD_LOADED
-    ? '<span class="badge-mo">' + soldMonthsOf(day ? (day.summary || []) : []) + ' M</span>' : '';
-  // v6.2.21 (item 1): the chevrons + badges ride in one
-  // .sold-controls group beside the title, so the header is ONE
-  // LINE again — it wraps (title line 1, controls line 2) only
-  // where the line truly cannot fit, instead of truncating the
-  // title. The v6.2.20 ≤560px forced wrap is gone.
-  const open = !soldKeyCollapsed();
-  const isToday = !viewIso || viewIso === todayIso;
-  // v6.2.10 (item 2): date navigator in the bar — ‹ › move one day,
-  // up to 30 days back, never past today. The arrows stop the click
-  // so they change the day instead of collapsing the box.
-  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
-  const canPrev = !!viewIso && viewIso > earliest;
-  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
-  const title = isToday ? "TODAY'S SOLD KEY" : 'SOLD KEY';
-  // v6.2.15 (item 6, Design B): the bar is ONE full-width pink box
-  // like the TOTAL boxes — title (+ date under it) at the left, the
-  // ‹ › chevrons side by side inside the box at the right end, the
-  // count badge at the far right edge. The chevrons stop the click
-  // so they change the day instead of collapsing the box.
-  const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
-  let html = '<div class="sec-head sold-head' + (open ? ' sold-open' : '') +
-    '" onclick="toggleSoldKeyBox()">' +
-    '<h2 class="sec sec-sold"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
-    (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
-    '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
-    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
-    '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
-    '" onclick="viewSoldDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
-    '<span class="sold-badges">' + badge + moBadge + '</span></span></h2></div>';
-  if (open) {
-    const buyers = day ? (day.buyers || []) : [];
-    const summary = day ? (day.summary || []) : [];
-    let inner = '';
-    if (!SOLD_LOADED) {
-      inner = '<div class="sold-empty">Loading today\'s sales…</div>';
-    } else if (!buyers.length) {
-      inner = '<div class="sold-empty">' + (isToday ? 'Nothing sold yet today.'
-        : 'Nothing sold on ' + fmtSoldDate(viewIso) + '.') + '</div>';
-    } else {
-      inner = '<div class="sold-label">' + (isToday ? "Today's buyers"
-          : fmtSoldDate(viewIso) + ' buyers') + '</div>' +
-        buyers.map(soldBuyerRowHtml).join('') +
-        (total > buyers.length
-          ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers ' +
-            (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
-          : '') +
-        soldSummaryRowsHtml(summary, total);
-    }
-    // v6.2.10 (item 2): Last 30 days — one row per day with sales
-    // (tap to jump to that day) plus the gold 30-day total.
-    const days = (SOLD_HIST && SOLD_HIST.days) || [];
-    const total30 = (SOLD_HIST && SOLD_HIST.total30) || 0;
-    if (SOLD_LOADED && days.length) {
-      inner += '<div class="sold-divider"></div>' +
-        '<div class="sold-label">Last 30 days</div>' +
-        days.map(dy => '<div class="sold-row sold-day' +
-          (dy.date === viewIso ? ' is-viewing' : '') +
-          '" onclick="viewSoldDate(\'' + dy.date + '\', event)">' +
-          '<span class="sold-name">' + fmtSoldDate(dy.date) + '</span>' +
-          '<span class="sold-count">' + dy.total +
-          ' key' + (dy.total === 1 ? '' : 's') + '</span></div>').join('') +
-        '<div class="sold-row sold-total"><span class="sold-name">30 days total</span>' +
-        '<span class="sold-count">' + total30 + ' key' + (total30 === 1 ? '' : 's') +
-        '</span></div>';
-    }
-    html += '<div class="sold-list">' + inner + '</div>';
-  }
-  if (el._soldHtml !== html) { el.innerHTML = html; el._soldHtml = html; }
+  if (el) el.innerHTML = '';
 }
 /* v6.2.4: "my box" shortcuts — the logged-in user's own owner box.
    Nothing in the dashboard calls these any more (ownerSectionsHtml
@@ -4620,7 +5121,9 @@ function totalSectionsHtml() {
   // it — every TOTAL bar shifts down one step to free the top spot.
   // v6.2.22 (W2, item 4): the TOTAL MOVED KEYS bar sits between
   // TOTAL TODAY'S SALES and TOTAL EXPIRING IN 3 DAYS.
-  return totalSoldBoxHtml() + totalSalesBoxHtml() + totalMovedBoxHtml() + SEC_WHICH.map(which => {
+  // v6.2.29 (W2, item 8): the TOTAL TODAY'S SOLD KEYS box is gone
+  // — merged into the TODAY'S SUMMARY bar.
+  return totalSalesBoxHtml() + totalMovedBoxHtml() + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     const list = OV_TOTAL ? (OV_TOTAL[m.listKey] || []) : [];
@@ -4704,9 +5207,12 @@ function movedCollapsed(key) {
 }
 function toggleMovedBoxKey(key, ev) {
   if (ev) ev.stopPropagation();
+  // v6.2.29 (W2, item 9): accordion everywhere.
+  const wasOpen = !movedCollapsed(key);
+  if (!wasOpen) closeAllDashboardSectionsExcept('moved', key);
   try {
     localStorage.setItem('khp_moved_' + BODY_USER + '_' + key + '_collapsed',
-      movedCollapsed(key) ? '0' : '1');
+      wasOpen ? '1' : '0');
   } catch (e) {}
   renderServers();
 }
@@ -5010,7 +5516,7 @@ function expiredRowHtml(c) {
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleExpSel(this)">' +
     // v6.2.15 (item 8): the expired key's NAME is tappable — it jumps
-    // straight to that key (server page ?key= pin + flash, same as
+    // straight to that key (server page ?key= search highlight, same as
     // the sold-box buyer rows). The checkbox and buttons are untouched.
     '<div class="grow"><div class="name" style="cursor:pointer" title="Open this key" onclick="goSoldKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', event)"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + reason + '</div></div>' +
@@ -5239,8 +5745,9 @@ function renderSearchResults() {
       const n = esc(c.name).replace(/'/g, "\\'");
       const proto = c.protocol || 'outline';
       return '<div class="card client' + frameClass(c) + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) +
-      // v6.2.5 (item 2): the key rides along in ?key=, so the server
-      // page pins it to the top and flashes it once.
+      // v6.2.5 (item 2, v6.2.29 W3 item 1): the key rides along
+      // in ?key=, so the server page shows it as a solid Violet
+      // card in its original place.
       '" onclick="openServerFromSearch(' + c.server_id + ', \'' + n + '\')">' +
       '<div class="row"><div class="grow"><div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
       '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + esc(c.used_h) + ' / ' + esc(c.limit_h) +
@@ -5298,9 +5805,10 @@ let SORT_BY = 'newest'; // v4: newest keys first (was expiry)
 let FILTER_BY = 'all';
 const PAGE_SIZE = 20;
 let SHOWN = PAGE_SIZE;
-/* v6.2.5 (item 2): a key reached from the magnifier search is pinned
-   to the top of this list and flashed once — HIGHLIGHT_NAME is the
-   key, HIGHLIGHT_SCROLLED keeps the scroll one-time. Any filter,
+/* v6.2.5 (item 2), v6.2.29 (W3, item 1): a key reached from the
+   magnifier search is shown as a whole solid Violet card IN ITS
+   ORIGINAL sort position — HIGHLIGHT_NAME is the key,
+   HIGHLIGHT_SCROLLED keeps the scroll one-time. Any filter,
    sort or list change clears it. */
 let HIGHLIGHT_NAME = null;
 let HIGHLIGHT_SCROLLED = false;
@@ -5531,8 +6039,10 @@ async function loadServerPage() {
     document.getElementById('srv-status').textContent = ALL_CLIENTS.length + ' clients';
     document.getElementById('srv-dot').className = 'dot on';
     // v6.2.5 (item 1): the sort/filter vars start on Newest / All,
-    // as the chips render. (item 2): a ?key= from the magnifier
-    // search pins that key to the top with a one-time flash.
+    // as the chips render. (item 2, v6.2.29 W3 item 1): a ?key=
+    // from the magnifier search marks that key with a one-time
+    // solid Violet card IN ITS ORIGINAL PLACE — never pinned
+    // to the top.
     resetListToNewest();
     const hk = new URLSearchParams(location.search).get('key');
     if (hk) { HIGHLIGHT_NAME = hk; HIGHLIGHT_SCROLLED = false; }
@@ -5566,8 +6076,11 @@ function statusText(s) {
    (never "everyone Offline" on a failed read). Online is NOT the same
    as Active: a disabled key can still be online, an enabled key offline. */
 function onlinePillHtml(c) {
-  if (c.online === true) return '<span class="pill-online">● Online</span>';
-  if (c.online === false) return '<span class="pill-offline">● Offline</span>';
+  // v6.2.29 (W3, item 6): data-* stamps let the server-page tap
+  // handler find the key without a name lookup; the pill is still
+  // a span, not a button.
+  if (c.online === true) return '<span class="pill-online" data-server="' + c.server_id + '" data-name="' + esc(c.name) + '" data-online="online">● Online</span>';
+  if (c.online === false) return '<span class="pill-offline" data-server="' + c.server_id + '" data-name="' + esc(c.name) + '" data-online="offline">● Offline</span>';
   return '';
 }
 /* v6.1: bulk selection — "proto:name" keys, kept across re-renders. */
@@ -5817,13 +6330,10 @@ function filteredClients() {
     list.sort((a, b) => (b.used || 0) - (a.used || 0));
   // v6.2.25 (item b): Name sort is gone — SORT_BY is only ever
   // newest / expiry / usage now, so there is no fallback branch.
-  // v6.2.5 (item 2): the key reached from the magnifier search pins
-  // to the front, ahead of the sort — so it is the first row on the
-  // server page and needs no hunting.
-  if (HIGHLIGHT_NAME) {
-    const i = list.findIndex(c => c.name === HIGHLIGHT_NAME);
-    if (i > 0) list.unshift(list.splice(i, 1)[0]);
-  }
+  // v6.2.29 (W3, item 1): the key reached from the magnifier
+  // search stays in its ORIGINAL sort position — it is NEVER
+  // moved to the front. HIGHLIGHT_NAME only marks it for the
+  // solid Violet card + the scroll-into-view in renderClients.
   return list;
 }
 /* v6.2.12: the NEW badge is GONE (user order 2026-11-30 — it took
@@ -5857,6 +6367,13 @@ function frameClass(c) {
 function renderClients() {
   const el = document.getElementById('client-list');
   const list = filteredClients();
+  // v6.2.29 (W3, item 1): if the searched key sits past the
+  // current page (SHOWN), widen the page to include it IN PLACE
+  // — never move it, never leave it below the fold to scroll to.
+  if (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED) {
+    const hi = list.findIndex(c => c.name === HIGHLIGHT_NAME);
+    if (hi >= SHOWN) SHOWN = hi + 1;
+  }
   if (!list.length) { el.innerHTML = '<div class="empty">No keys found.</div>'; }
   else {
     el.innerHTML = list.slice(0, SHOWN).map(c => {
@@ -5896,7 +6413,19 @@ function renderClients() {
       // toasts when there are none. No Diagnose button (item 7).
       const collapsed =
         !EXPANDED_CARDS.has(cardCollapseKey(c.server_id, proto, c.name));
-      const cardOpen = '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED && c.name === HIGHLIGHT_NAME ? ' flash' : '') + '">';
+      // v6.2.29 (W3, item 1): at search time ONLY, the searched
+      // card is a whole solid Violet box (class
+      // search-highlight, #8B5CF6 — his colour pick is still
+      // pending; Blue was explicitly NOT chosen). data-* stamps
+      // identify the card for the tap gestures (item 4).
+      // solid while HIGHLIGHT_NAME is set (scroll happens only
+      // once, via HIGHLIGHT_SCROLLED); a later re-render must
+      // NOT drop the solid box before he has seen it.
+      const isSearchHit = HIGHLIGHT_NAME && c.name === HIGHLIGHT_NAME;
+      const cardOpen = '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (isSearchHit ? ' search-highlight' : '') + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) + '" data-proto="' + proto + '">';
+      // v6.2.29 (W3, item 5): the GB cell renders this card's
+      // current cycle state (GB_CYCLE), default 0 = used/total.
+      const gbIdx = GB_CYCLE[cardCollapseKey(c.server_id, proto, c.name)] || 0;
       // v6.2.25 (item a) — collapsed card v2 (smallest box, per the
       // sample): a 2-column grid, 4 rows. Left: name / GB / exp /
       // usage bar. Right: Active / Offline / 1Month / Show — so the
@@ -5909,7 +6438,7 @@ function renderClients() {
         '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
         '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
         '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
-        '<div class="cc-gb"><span class="used-big">' + esc(c.used_h) + '</span> <span class="muted">/ ' + esc(c.limit_h) + '</span></div>' +
+        '<div class="cc-gb">' + gbCycleHtml(c, gbIdx) + '</div>' +
         '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
         '<div class="cc-exp muted small">exp ' + esc(c.expiry_h) + '</div>' +
         '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
@@ -5926,7 +6455,7 @@ function renderClients() {
       '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
       '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
       '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
-      '<div class="cc-gb"><span class="used-big">' + esc(c.used_h) + '</span> <span class="muted">/ ' + esc(c.limit_h) + '</span></div>' +
+      '<div class="cc-gb">' + gbCycleHtml(c, gbIdx) + '</div>' +
       '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
       '<div class="cc-exp exp-big">exp ' + esc(c.expiry_h) + '</div>' +
       '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
@@ -5960,12 +6489,14 @@ function renderClients() {
       '<div class="move-picker"></div></div>';
     }).join('');
   }
-  // v6.2.5 (item 2): the searched key flashes once and scrolls into
-  // view; the pin clears on the next filter/sort/list change.
+  // v6.2.29 (W3, item 1): the searched key's solid Violet card
+  // scrolls into view once (it may sit far down its original
+  // sort position); the highlight clears on the next
+  // filter/sort/list change.
   if (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED) {
-    const flash = el.querySelector('.card.client.flash');
-    if (flash) {
-      flash.scrollIntoView({ block: 'center' });
+    const hit = el.querySelector('.card.client.search-highlight');
+    if (hit) {
+      hit.scrollIntoView({ block: 'center' });
       HIGHLIGHT_SCROLLED = true;
       setTimeout(clearHighlight, 60000);
     }
@@ -6732,11 +7263,36 @@ function initDashboardQuiet() {
   bindDashboardInputs();
   bindDashPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
-  refreshDashboardQuiet();
+  // v6.2.29 (W2, item 2 — ★ MOST IMPORTANT): NO immediate full
+  // re-fetch on entry. The snapshot is shown as-is; a background
+  // refresh runs only when the snapshot is stale (see
+  // maybeBackgroundRefresh). The 60s timer above still runs.
+  maybeBackgroundRefresh();
   setTimeout(() => prefetchTab('/settings'), 800);
   // v6.2.26 (W5, item 16): snapshot-restore arrival from the
   // Settings ‹ Back button lands at the dashboard BOTTOM.
   maybeScrollSettingsBack();
+}
+/* v6.2.29 (W2, item 2): STALENESS THRESHOLD — a snapshot is stale
+   when its health check is older than the 60s refresh interval
+   (SUMMARY_STALE_SECS = 60s), or when no overview has ever loaded.
+   A fresh snapshot gets NO refresh at all on entry (not even a
+   background one) until the 60s timer fires; a stale one gets ONE
+   background refresh ~1.5s after entry — never a synchronous,
+   blocking fetch, so entry always paints instantly. His explicit
+   refresh (pull-to-refresh) still refreshes at once. */
+const SUMMARY_STALE_SECS = 60;
+function snapshotAgeSecs() {
+  try {
+    if (CHECKED_AT) return Math.max(0, Date.now() / 1000 - CHECKED_AT);
+  } catch (e) {}
+  return Infinity;
+}
+function maybeBackgroundRefresh() {
+  if (OVERVIEW_LOADED && snapshotAgeSecs() <= SUMMARY_STALE_SECS) return;
+  setTimeout(function () {
+    try { refreshDashboardQuiet(); } catch (e) { /* quiet: next tick retries */ }
+  }, 1500);
 }
 /* v4.3: on a fresh dashboard load, restore the last populated snapshot
    instantly (no "–" stats, no spinner) and refresh quietly behind it. */
@@ -8181,3 +8737,15 @@ async function loadAuditLog() {
   } catch (e) { el.innerHTML = '<div class="error">Could not load audit log: ' + esc(e.message) + '</div>'; }
 }
 /* --- W3-SECURITY-END --- */
+
+/* v6.2.29 (W2, item 9): the login page itself resets the collapse
+   state — a fresh login starts all-closed even if the logout link
+   was never tapped (session expiry, closed tab, plain POST login).
+   app.js loads on every page including /login, so this runs before
+   the dashboard ever loads after a login. */
+try {
+  if (typeof location !== 'undefined' &&
+      (location.pathname === '/login' || location.pathname === '/logout')) {
+    resetDashboardCollapseState();
+  }
+} catch (e) { /* login must never break over this */ }
