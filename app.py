@@ -41,7 +41,7 @@ import time
 import urllib.parse
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from flask import (Flask, Response, abort, g, jsonify, redirect,
                    render_template, render_template_string, request,
@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.31"
+APP_VERSION = "6.2.32"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1727,6 +1727,16 @@ def ensure_created_stamps(server_id, live_names):
             db.execute("DELETE FROM panel_keys "
                        "WHERE server_id=? AND name=?", (server_id, n))
     db.commit()
+
+
+# v6.2.32 (item 1): the sold history starts here — FIXED. The
+# panel only started tracking per-day sales ~Nov 29-30 (the frozen
+# ledger exists from Nov 30; Nov 28-29 survive via the Nov 29
+# backfill + Marzban real created_at); Nov 27 and earlier have NO
+# record anywhere and are NOT reconstructed. The 30-day sliding
+# window still applies on top: once Nov 28 falls out of it, it
+# disappears naturally. Yangon date.
+SOLD_HISTORY_START = date(2026, 11, 28)
 
 
 def sold_payload(buyers, today):
@@ -4350,7 +4360,12 @@ def _slim_overview_payload(payload):
 def _day_payload_from_full(payload, day, today):
     """The caller's day payload out of a FULL (unslimmed) payload:
     today -> payload['sold']; a past day -> its history day; a day
-    with no sales -> an empty sold_payload for that date."""
+    with no sales -> an empty sold_payload for that date. v6.2.32
+    (item 2): a day before SOLD_HISTORY_START is always empty —
+    never stale or wrong numbers; Nov 28 itself returns its real
+    rows."""
+    if day < SOLD_HISTORY_START:
+        return sold_payload([], day)
     if day == today:
         return payload["sold"]
     for d in (payload.get("sold_history") or {}).get("days") or []:
@@ -4362,7 +4377,10 @@ def _day_payload_from_full(payload, day, today):
 def _owner_day_payload(owner_day, day, today):
     """One reseller's day payload out of their FULL history bucket —
     same lookup as _day_payload_from_full, today stripped to the
-    plain day shape (no owner/display/history keys)."""
+    plain day shape (no owner/display/history keys). v6.2.32
+    (item 2): a day before SOLD_HISTORY_START is always empty."""
+    if day < SOLD_HISTORY_START:
+        return sold_payload([], day)
     if day == today:
         return {"date": owner_day["date"], "buyers": owner_day["buyers"],
                 "summary": owner_day["summary"],
@@ -4776,8 +4794,11 @@ def _compute_overview_payload():
                     continue
                 # v6.2.10 (item 2): keep every sale in the last
                 # 30 days (Yangon dates), not just today's.
+                # v6.2.32 (item 1): and never before the history
+                # floor — Nov 27 and earlier have no record.
                 cdate = datetime.fromtimestamp(created, MM).date()
-                if cdate > today or (today - cdate).days > 29:
+                if (cdate > today or (today - cdate).days > 29
+                        or cdate < SOLD_HISTORY_START):
                     continue
                 months = months_for_duration(created, exp)
                 if not months:
@@ -4829,7 +4850,8 @@ def _compute_overview_payload():
                 _sale_kept.add(m["key_name"])
                 mdate = datetime.fromtimestamp(
                     m["orig_created_at"], MM).date()
-                if mdate > today or (today - mdate).days > 29:
+                if (mdate > today or (today - mdate).days > 29
+                        or mdate < SOLD_HISTORY_START):
                     continue
                 sold_by_owner_rows.setdefault(
                     full["owner"], []).append({
@@ -4898,12 +4920,18 @@ def _compute_overview_payload():
             datetime.fromtimestamp(b["created_at"], MM).date(),
             []).append(b)
     frozen = ledger_rows_for(
-        me, today - timedelta(days=29), today)
+        me, max(SOLD_HISTORY_START, today - timedelta(days=29)),
+        today)
     for d, rows in frozen.items():
         sold_by_date[d] = rows
     history_days = []
     total30 = 0
     for d in sorted(sold_by_date, reverse=True):
+        # v6.2.32 (item 1): the floor drops earlier dates — a live
+        # row or ledger row dated before Nov 28 never reaches the
+        # history (or total30, which sums only these kept days).
+        if d < SOLD_HISTORY_START:
+            continue
         day_payload = sold_payload(sold_by_date[d], d)
         history_days.append(day_payload)
         total30 += day_payload["total"]
@@ -4939,12 +4967,18 @@ def _compute_overview_payload():
                     datetime.fromtimestamp(b["created_at"], MM).date(),
                     []).append(b)
             owner_frozen = ledger_rows_for(
-                owner, today - timedelta(days=29), today)
+                owner, max(SOLD_HISTORY_START,
+                           today - timedelta(days=29)), today)
             for fd, frows in owner_frozen.items():
                 owner_by_date[fd] = frows
             owner_days = []
             owner_total30 = 0
             for od in sorted(owner_by_date, reverse=True):
+                # v6.2.32 (item 1): same floor as the caller's
+                # history — earlier dates never reach the history
+                # (or owner_total30).
+                if od < SOLD_HISTORY_START:
+                    continue
                 od_payload = sold_payload(owner_by_date[od], od)
                 owner_days.append(od_payload)
                 owner_total30 += od_payload["total"]
