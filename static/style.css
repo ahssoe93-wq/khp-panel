@@ -1064,7 +1064,13 @@ footer.ver-foot b { color: var(--muted); font-weight: 700; margin-left: 4px; }
    gap below the last total box, like the gap between the total
    boxes. The nav margin below still clears the fixed footer. */
 main { padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
-body[data-role="reseller"] main { padding-bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
+/* v6.2.29 (W2, item 13): reseller main bottom padding matches the
+   admin's 16px (was 52px) — the Settings/Messages pills now sit
+   under EXPIRED KEY with the SAME spacing as between the bars
+   above (a sec-head's 10px bottom margin + this 16px), NOT glued
+   tight and no longer a wide empty gap. Pills, footer and the
+   admin dashboard are unchanged. */
+body[data-role="reseller"] main { padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
 #toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 body[data-role="reseller"] #toast { bottom: calc(52px + env(safe-area-inset-bottom, 0px)); }
 
@@ -2227,3 +2233,130 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .vless-row { display: flex; gap: 8px; margin-top: 8px; }
 .vless-row .btn { flex: 1 1 0; min-width: 0; }
 .card.client.collapsed .vless-row { display: none; }
+
+/* ---- v6.2.29 (W2) ---- */
+/* Item 12 — header: "Own VPN Panel • V 6.2.29" is ONE line. The
+   version span stays white in dark mode (and dark ink on light
+   mode, where white would vanish on the light header — v6.2.12). */
+.hdr-title .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hdr-ver-sep { color: var(--muted); }
+/* Item 8 — merged TODAY'S SUMMARY bar (Design A): header money in
+   GOLD #FDE047; main rows white; the TOTAL block is a separate
+   GREEN block (dark green #166534 fill, bright green #4ADE80 text,
+   same style as the old SOLD box TOTAL). Collapsed shows the title
+   only — no numbers outside. */
+.today-bar-money { color: #FDE047; }
+.today-bar-detail { padding-bottom: 2px; }
+/* One line per owner, name → keys → mo → money, JUSTIFIED with
+   equal gaps (grid columns, not left-grouped + money at the far
+   edge). Clear vertical spacing between rows — rows never stick
+   together. Tappable: opens that owner's drill-in. */
+.summary-rows { margin-top: 6px; }
+.summary-row { display: grid; grid-template-columns: 54px 1fr 1fr 1fr;
+  align-items: baseline; gap: 8px; padding: 10px 0; cursor: pointer;
+  color: #fff; font-size: 15px; font-weight: 700; }
+.summary-name { font-weight: 800; }
+.summary-keys { text-align: left; }
+.summary-mo { text-align: left; }
+.summary-money { text-align: right; font-weight: 800; }
+/* TOTAL green block: title + combined breakdown on the left,
+   keys + months on the right (same style as the SOLD box TOTAL). */
+.summary-total { display: flex; justify-content: space-between; gap: 10px;
+  background: #166534; color: #4ADE80; border-radius: 12px;
+  padding: 12px 14px; margin: 10px 0 4px; }
+.summary-total-left { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.summary-total-title { font-size: 17px; font-weight: 800; letter-spacing: .02em; }
+.summary-total-split { font-size: 13px; font-weight: 700; color: #4ADE80;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.summary-total-right { display: flex; flex-direction: column; gap: 2px;
+  text-align: right; flex: none; font-weight: 800; }
+.summary-total-keys { font-size: 17px; }
+.summary-total-mo { font-size: 14px; }
+/* Day navigation ‹ Dec 3 › — inside the bar, main view and drill-in. */
+.summary-daynav { display: flex; align-items: center; justify-content: center;
+  gap: 20px; padding: 10px 0 2px; color: #fff; }
+.summary-daynav-date { font-size: 17px; font-weight: 800; }
+.summary-nav { background: none; border: 0; color: #fff; font-size: 22px;
+  font-weight: 800; line-height: 1; padding: 2px 8px; cursor: pointer; }
+.summary-nav.off { opacity: .35; cursor: default; }
+/* Drill-in: back arrow + owner title, buyer rows "1. Name — Time —
+   1M — SG ›" (time = the key's created time), Summary + Last 30 days. */
+.summary-drill-head { display: flex; align-items: center; gap: 8px;
+  padding: 2px 0 10px; }
+.summary-back { background: none; border: 0; color: #fff; font-size: 26px;
+  font-weight: 800; line-height: 1; padding: 0 6px 0 0; cursor: pointer; }
+.summary-drill-title { font-size: 17px; font-weight: 800; }
+.summary-buyers { display: flex; flex-direction: column; gap: 8px; }
+.summary-buyer { display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto auto auto 14px;
+  align-items: baseline; gap: 10px;
+  background: rgba(11, 18, 32, .28); border-radius: 10px;
+  padding: 10px 12px; color: #fff; font-size: 15px; font-weight: 700; }
+.summary-buyer.tappable { cursor: pointer; }
+.summary-num { color: rgba(255, 255, 255, .75); font-weight: 800; }
+.summary-buyer-name { min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; font-weight: 800; }
+.summary-buyer-time { color: rgba(255, 255, 255, .8); font-weight: 700;
+  white-space: nowrap; }
+.summary-buyer-dur { color: #FB923C; font-weight: 800; white-space: nowrap; }
+.summary-buyer-country { color: #22D3EE; font-weight: 800; white-space: nowrap; }
+.summary-buyer .sold-chev { color: rgba(255, 255, 255, .75); }
+.summary-empty { color: rgba(255, 255, 255, .85); font-size: 14px;
+  padding: 6px 2px; }
+.summary-divider { background: rgba(255, 255, 255, .35); }
+.summary-label { color: rgba(255, 255, 255, .85); }
+.summary-day { display: flex; justify-content: space-between; gap: 8px;
+  padding: 6px 0; font-size: 14px; font-weight: 700; color: #fff;
+  cursor: pointer; }
+.summary-day.is-viewing { font-weight: 800; text-decoration: underline; }
+/* The merged bar's detail rows keep the violet readable: the
+   lavender secondary lines from Design A. */
+.today-bar .tvy-detail-row span:first-child { color: #EDE9FE; }
+@media (max-width: 560px) {
+  /* 360px phone: the owner row's four parts must stay on ONE line.
+     The name column shrinks so "236,000 Ks" never wraps. */
+  .summary-row { grid-template-columns: 44px 1fr 1fr 1fr; gap: 6px;
+    font-size: 14px; }
+  .summary-total-split { white-space: normal; }
+  .summary-buyer { gap: 8px; padding: 10px; font-size: 14px; }
+}
+
+/* ---- v6.2.29 (W3, key-card frontend: items 1/4/5/6) ---- */
+/* (item 4 sub-fix) key-card text is NOT selectable — tapping
+   "exp" used to select the word and Chrome popped up its
+   Google search bar. user-select is inherited, so setting it
+   on the card covers the name / GB / exp text inside it. */
+.card.client {
+  user-select: none; -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+/* (items 5/6) the GB line/bar and the Online/Offline pill are
+   tap targets of their own — show the pointer cursor. */
+.card.client .cc-gb, .card.client .cc-bar { cursor: pointer; }
+.card.client .pill-online, .card.client .pill-offline { cursor: pointer; }
+/* (item 1) searched key, search time ONLY: the WHOLE card is a
+   solid Violet box (#8B5CF6 — Muse's recommendation; the user's
+   colour pick is still PENDING, Blue explicitly NOT chosen).
+   White text, pills inverted (white fill, dark text), bar
+   inverted (white fill on a translucent track). Normal browsing
+   (no search) never gets this class. These rules sit last so
+   they win over the frame colours (.frame-expired/.frame-expiring)
+   and the blue key-name rule at equal specificity. */
+.card.client.search-highlight {
+  background: #8B5CF6; border-color: #8B5CF6; color: #fff;
+  box-shadow: 0 0 14px rgba(139, 92, 246, .55);
+}
+.card.client.search-highlight .name { color: #fff; }
+.card.client.search-highlight .muted,
+.card.client.search-highlight .cc-gb,
+.card.client.search-highlight .cc-exp { color: rgba(255, 255, 255, .88); }
+.card.client.search-highlight .cc-gb .muted { color: rgba(255, 255, 255, .88); }
+.card.client.search-highlight .status,
+.card.client.search-highlight .pill-online,
+.card.client.search-highlight .pill-offline,
+.card.client.search-highlight .pill-life,
+.card.client.search-highlight .pill-moved {
+  background: #fff; color: #0b1220; border-color: #fff;
+}
+.card.client.search-highlight .bar { background: rgba(255, 255, 255, .35); }
+.card.client.search-highlight .bar > i { background: #fff; }
