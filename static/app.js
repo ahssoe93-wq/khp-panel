@@ -1275,9 +1275,21 @@ function summaryData(viewIso) {
   }
   return summaryDataFromPayload(c, viewIso);
 }
+/* v6.2.32 (W2, item 3): the sales history starts on 2026-11-28 —
+   no day before it exists (SPEC-v6232). Every sales day-nav
+   clamps its earliest day to this floor, so the ‹ arrow can never
+   reach Nov 27 or earlier. The 30-day sliding window still
+   applies on top: once Nov 28 falls out of it, the sliding
+   earliest (today − 29d) takes over. No new UI, no new text —
+   the existing disabled-arrow behaviour is reused. */
+const SOLD_HISTORY_START = '2026-11-28';
+function soldHistoryEarliest(todayIso) {
+  const sliding = soldShiftDay(todayIso, -29);
+  return sliding > SOLD_HISTORY_START ? sliding : SOLD_HISTORY_START;
+}
 function summaryDayNavHtml(viewIso) {
   const todayIso = summaryTodayIso();
-  const earliest = soldShiftDay(todayIso, -29);
+  const earliest = soldHistoryEarliest(todayIso);
   const canPrev = !!viewIso && viewIso > earliest;
   const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
   return '<div class="summary-daynav">' +
@@ -1487,7 +1499,7 @@ function viewSummaryDate(iso, ev) {
   if (ev) ev.stopPropagation();
   const todayIso = summaryTodayIso();
   if (!iso || !todayIso) return;
-  const earliest = soldShiftDay(todayIso, -29);
+  const earliest = soldHistoryEarliest(todayIso);
   if (iso < earliest) iso = earliest;
   if (iso > todayIso) iso = todayIso;
   const prevIso = SUMMARY_DATE || todayIso;
@@ -1580,7 +1592,7 @@ function resellerSoldMoney(data, viewIso) {
 }
 function resellerSoldNavHtml(viewIso) {
   const todayIso = summaryTodayIso();
-  const earliest = soldShiftDay(todayIso, -29);
+  const earliest = soldHistoryEarliest(todayIso);
   const canPrev = !!viewIso && viewIso > earliest;
   const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
   const prev = canPrev
@@ -4665,6 +4677,16 @@ function groupAncestors(key) {
     if (parts[1] === 'admin') return ['owner:admin'];
     return ['group:other', 'owner:' + parts[1]];
   }
+  // v6.2.32 (W2, item 5): a 2-part reseller CHANNEL key
+  // (owner:<name>) — tapping it inside OTHERS' must keep
+  // group:other open, or the channel's expansion is invisible
+  // (regression from the v6.2.29 accordion: this returned [] and
+  // EXPANDED.clear() dropped group:other, so NO reseller could
+  // be entered from OTHERS'). owner:admin has no parent.
+  if (parts[0] === 'owner' && parts.length === 2) {
+    if (parts[1] === 'admin') return [];
+    return ['group:other'];
+  }
   return [];
 }
 function closeAllDashboardSectionsExcept(kind, key) {
@@ -4906,7 +4928,7 @@ function viewChannelSoldDate(owner, iso, ev) {
   const p = SOLD_BY_OWNER ? SOLD_BY_OWNER[owner] : null;
   if (!p || !p.date) return;
   const todayIso = p.date;
-  const earliest = soldShiftDay(todayIso, -29);
+  const earliest = soldHistoryEarliest(todayIso);
   if (iso < earliest) iso = earliest;
   if (iso > todayIso) iso = todayIso;
   SOLD_CH_DATE[owner] = iso;
@@ -4922,7 +4944,7 @@ function channelSoldBoxHtml(owner) {
   const total = day ? (day.total || 0) : 0;
   const open = !channelSoldCollapsed(owner);
   const isToday = !viewIso || viewIso === todayIso;
-  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
+  const earliest = soldHistoryEarliest(todayIso || new Date().toISOString().slice(0, 10));
   const canPrev = !!viewIso && viewIso > earliest;
   const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
   // v6.2.21 (item 2): the S drops ("TODAY'S SOLD KEY", like the
@@ -5017,7 +5039,7 @@ function viewTotalSoldDate(iso, ev) {
   if (ev) ev.stopPropagation();
   const todayIso = SOLD ? SOLD.date : '';
   if (!iso || !todayIso) return;
-  const earliest = soldShiftDay(todayIso, -29);
+  const earliest = soldHistoryEarliest(todayIso);
   if (iso < earliest) iso = earliest;
   if (iso > todayIso) iso = todayIso;
   SOLD_TOTAL_DATE = iso;
@@ -5028,7 +5050,7 @@ function totalSoldBoxHtml() {
   const todayIso = SOLD ? SOLD.date : '';
   const viewIso = SOLD_TOTAL_DATE || todayIso;
   const isToday = !viewIso || viewIso === todayIso;
-  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
+  const earliest = soldHistoryEarliest(todayIso || new Date().toISOString().slice(0, 10));
   const canPrev = !!viewIso && viewIso > earliest;
   const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
   let grandKeys = 0, grandMo = 0;
@@ -5133,7 +5155,7 @@ function viewSoldDate(iso, ev) {
   if (ev) ev.stopPropagation();
   const todayIso = SOLD ? SOLD.date : '';
   if (!iso || !todayIso) return;
-  const earliest = soldShiftDay(todayIso, -29);
+  const earliest = soldHistoryEarliest(todayIso);
   if (iso < earliest) iso = earliest;
   if (iso > todayIso) iso = todayIso;
   SOLD_DATE = iso;
