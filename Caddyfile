@@ -1,5 +1,12 @@
 # Caddyfile for KHP Panel v1 — reverse proxy + automatic HTTPS.
 # DOMAIN_PLACEHOLDER is replaced by the real domain by install.sh.
+# v6.2.29 (W1, item 2): `encode gzip` — static assets + API JSON were
+# served UNCOMPRESSED (app.js 398,314 B + style.css 120,136 B, no
+# Content-Encoding); gzip cuts the fresh-load transfer ~73%.
+# Flask also gzips in app.py (_gzip_response), so direct-gunicorn
+# serving is covered too; the two never double-compress (Flask skips
+# a response that already carries Content-Encoding).
 DOMAIN_PLACEHOLDER {
+    encode gzip
     reverse_proxy 127.0.0.1:5000
 }
