@@ -2145,7 +2145,7 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .today-bar { background: #111827; color: #fff; border-radius: 16px;
   padding: 0; margin-bottom: 12px; overflow: hidden; }
 .today-bar-head { display: flex; align-items: center; gap: 8px;
-  width: 100%; background: #BFFF00; color: #111827; border: 0; padding: 14px 16px 12px; margin: 0;
+  width: 100%; background: #BFFF00; color: #111827; border: 0; padding: 14px 16px; margin: 0;
   font: inherit; text-align: left; cursor: pointer; }
 .today-bar-main { flex: 1 1 auto; min-width: 0; display: flex;
   flex-direction: column; gap: 2px; }
@@ -2154,7 +2154,23 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .today-bar-sub { font-size: 14px; font-weight: 800; color: #111827;
   white-space: nowrap; }
 .today-bar-chev { flex: none; font-size: 16px; font-weight: 800; color: #111827; }
-.today-bar-detail { padding: 10px 16px 12px; }
+/* v6.2.38 (item A): the detail has NO horizontal padding — the
+   inner BOXES (date table, owner rows, TOTAL, drill card) span the
+   bar's full width, i.e. the same left/right edges as the stat
+   boxes (the old 16px padding inset them 16px each side vs
+   everything else). The bar's overflow:hidden + 16px radius clips
+   the inner boxes' corners to the bar shape. Text ROWS inside the
+   detail (not boxes) keep 16px of air via the rule below. */
+.today-bar-detail { padding: 10px 0 12px; }
+/* v6.2.38 (item A, companion): text rows inside the detail —
+   the admin drill-in's "Summary" label + tvy rows and the
+   "Last 30 days" label + day rows — are NOT boxes, so they keep
+   the old 16px horizontal padding. The day nav is centred and
+   needs none; .sold-more / .summary-empty live inside the drill
+   card (own padding). */
+.today-bar-detail .sold-label,
+.today-bar-detail .tvy-detail-row,
+.today-bar-detail .summary-day { padding-left: 16px; padding-right: 16px; }
 .today-bar .tvy-detail-row span:first-child { color: #fff; }
 .today-bar .money-total { border-top-color: #fff; }
 .tvy-detail-row { display: flex; justify-content: space-between; gap: 8px;
@@ -2325,13 +2341,11 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .summary-nav { background: none; border: 0; color: #fff; font-size: 22px;
   font-weight: 800; line-height: 1; padding: 2px 8px; cursor: pointer; }
 .summary-nav.off { opacity: .35; cursor: default; }
-/* Drill-in: back arrow + owner title, buyer rows "1. Name — Time —
-   1M — SG ›" (time = the key's created time), Summary + Last 30 days. */
-.summary-drill-head { display: flex; align-items: center; gap: 8px;
-  padding: 2px 0 10px; }
-.summary-back { background: none; border: 0; color: #fff; font-size: 26px;
-  font-weight: 800; line-height: 1; padding: 0 6px 0 0; cursor: pointer; }
-.summary-drill-title { font-size: 17px; font-weight: 800; }
+/* Drill-in: buyer rows "1. Name — Time — 1M — SG ›" (time = the
+   key's created time), Summary + Last 30 days. v6.2.38 (item B1):
+   the lime header strip (.summary-drill-head + .summary-back +
+   .summary-drill-title) is GONE — the back action + day nav live
+   in the TOTAL box now (see the v6.2.38 block below). */
 .summary-buyers { display: flex; flex-direction: column; gap: 8px; }
 /* v6.2.35 (item 4): FIXED tracks for time / plan / country — the
    old `auto auto auto` sized each row's columns by THAT row's text,
@@ -2387,10 +2401,11 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   .summary-row { grid-template-columns: 38px 76px 64px minmax(0, 1fr); gap: 4px;
     font-size: 14px; padding: 10px 6px; }
   /* v6.2.37 (W2, item 5): slim header at phone width — title
-     17px -> 15px, sub stays 13px, head padding 14px 16px 12px ->
-     10px 16px 9px. Desktop values (18px / 14px, 14px 16px 12px)
-     are UNCHANGED. */
-  .today-bar-head { padding: 10px 16px 9px; }
+     17px -> 15px, sub stays 13px. v6.2.38 (item C3): head padding
+     is 14px 16px (same as the MINE box, .group-h) so the two-line
+     head is the MINE box's height — the old 10px 16px 9px made it
+     shorter. Desktop values (18px / 14px, 14px 16px) are UNCHANGED. */
+  .today-bar-head { padding: 14px 16px; }
   .today-bar-title { font-size: 15px; }
   .today-bar-sub { font-size: 13px; }
   .summary-total-keys { font-size: 16px; }
@@ -2522,14 +2537,41 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .card.client.search-highlight .bar { background: rgba(255, 255, 255, .35); }
 .card.client.search-highlight .bar > i { background: #fff; }
 /* ---- v6.2.30 (W3, items 4/9: drill-in lime style + reseller taps) ---- */
-/* (item 4) Drill-in lime header strip: LIME #BFFF00 fill, DARK
-   #111827 text — back arrow + title on one lime strip, same look
-   as the lime TODAY'S SUMMARY bar header. These rules sit last so
-   they win over the v6.2.29 drill-in rules (white text on violet). */
-.summary-drill-head { background: #BFFF00; color: #111827;
-  border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
-.summary-drill-head .summary-back { color: #111827; }
-.summary-drill-head .summary-drill-title { color: #111827; }
+/* ---- v6.2.38 (items B2 + D2) ---- */
+/* (B2) Drill-in TOTAL box head: the day nav (‹ DEC 3 ›) in GOLD
+   #FDE047 (same gold as the money) + the day's "N keys • M mo" in
+   white. Below the nav: the "< Back" pill (LIME #BFFF00, dark text)
+   + the money (gold, right) on one row. The word TOTAL is gone. */
+.summary-drill-daynav { display: flex; align-items: center; gap: 10px;
+  color: #FDE047; font-size: 17px; font-weight: 800; white-space: nowrap; }
+.summary-drill-navbtn { background: none; border: 0; color: #FDE047;
+  font-size: 22px; font-weight: 800; line-height: 1; padding: 2px 6px; cursor: pointer; }
+.summary-drill-navbtn.off { opacity: .35; cursor: default; }
+.summary-drill-daynav-date { white-space: nowrap; }
+.summary-drill-backrow { display: flex; align-items: center;
+  justify-content: space-between; gap: 10px; margin-top: 10px; }
+.summary-drill-backpill { background: #BFFF00; color: #111827; border: 0;
+  border-radius: 999px; padding: 8px 16px; font-size: 15px; font-weight: 800;
+  cursor: pointer; white-space: nowrap; }
+.summary-drill-backrow .summary-drill-money { margin-top: 0; }
+/* v6.2.38 (item B2, phone): the TOTAL head row ("‹ DEC 4 ›" +
+   "121 keys • 209 mo") overflowed by ~12px at 360px at 17px —
+   the head shrinks a step at phone width so the row stays on ONE
+   line at the 360px floor (worst realistic: "‹ DEC 10 ›" +
+   "233 keys • 268 mo" ≈ 292px vs 297px available). The Back row
+   and chips are unaffected. */
+@media (max-width: 560px) {
+  .summary-drill-daynav { font-size: 16px; gap: 8px; }
+  .summary-drill-navbtn { font-size: 20px; padding: 2px 4px; }
+  .summary-drill-total-nums { font-size: 16px; }
+}
+/* (D2) The "Change" label takes the colour of its values (red when
+   the change is down, green when up, white when zero). Two-class
+   selectors (0,2,0) beat the plain .summary-date-label (0,1,0),
+   which is defined later in this file than .tvy-change-*. */
+.summary-date-label.tvy-change-up { color: #4ADE80; }
+.summary-date-label.tvy-change-down { color: #EF4444; }
+.summary-date-label.tvy-change-zero { color: #fff; }
 /* (item 4) Drill-in TOTAL block at the TOP: same green block as
    the main bar TOTAL (dark green #166534 fill, bright green
    #4ADE80 title, white keys/mo), breakdown as separate chips —
@@ -2539,15 +2581,15 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
 .summary-drill-total-head { display: flex; justify-content: space-between;
   align-items: baseline; gap: 10px; }
-.summary-drill-total-title { font-size: 17px; font-weight: 800;
-  letter-spacing: .02em; }
 .summary-drill-total-nums { font-size: 17px; font-weight: 800;
   color: #fff; white-space: nowrap; }
-/* v6.2.31 (W3, item 4): reseller drill-in money line — gold #FDE047,
-   right-aligned under the TOTAL head, above the chips (sample:
-   "140,000 Ks"). The reseller branch renders this div, and (v6.2.33,
-   item 3) the admin drill-in renders it too on a past day — the
-   drilled owner's money only; on TODAY the admin drill-in has none. */
+/* v6.2.31 (W3, item 4) + v6.2.38 (item B2): the drill-in money —
+   gold #FDE047. v6.2.38 moved it onto the Back row (right side,
+   next to the "< Back" pill); the rule below is the text style
+   only (the row's margin-top: 0 override lives in the v6.2.38
+   block). The reseller branch renders it, and (v6.2.33, item 3)
+   the admin drill-in renders it too on a past day — the drilled
+   owner's money only; on TODAY the admin drill-in has none. */
 .summary-drill-money { text-align: right; color: #FDE047;
   font-size: 18px; font-weight: 800; margin-top: 6px;
   white-space: nowrap; }
