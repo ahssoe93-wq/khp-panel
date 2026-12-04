@@ -2319,7 +2319,9 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    23.1px -> 28px, each with ~5px margin. Text is LEFT-aligned in
    its fixed track, so every row's time/plan/country starts at the
    same x; a wider value truncates (ellipsis) instead of shifting
-   the column. Same grid at all widths. */
+   the column. Desktop keeps these tracks; phone (<=560px) uses a
+   narrower grid + smaller secondary fonts (v6.2.36, see the media
+   query below) — the desktop tracks above are unchanged. */
 .summary-buyer { display: grid;
   grid-template-columns: 28px minmax(0, 1fr) 84px 30px 28px 14px;
   align-items: baseline; gap: 10px;
@@ -2357,7 +2359,33 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   .today-bar-sub { font-size: 13px; }
   .summary-total-keys { font-size: 16px; }
   .summary-total-chip { font-size: 13px; padding: 8px 2px; }
-  .summary-buyer { gap: 8px; padding: 10px; font-size: 14px; }
+  .summary-buyer { grid-template-columns: 24px minmax(0, 1fr) 66px 24px 22px 10px;
+    gap: 4px; padding: 10px 6px; font-size: 14px; }
+  /* v6.2.36: phone grid — the v6.2.35 tracks truncated names on a
+     real phone (name column was 29px at 360px, not 77px: the
+     v6.2.35 arithmetic missed the 32px .today-bar-detail padding
+     the drill card sits inside — main 32 + detail 32 + card border
+     3 + body padding + row padding + gaps). Measured with DejaVu
+     Bold (the repo's measuring font, widest case), 360px floor:
+     grid = 360-32-32-3-12-12 = 269; gaps 5x4 = 20; fixed tracks
+     24+66+24+22+10 = 146; name = 103px vs "NangThu2m" 95.0px at
+     14px (8.0px slack; 55px slack at 407px). Tracks at measured
+     minima: num "12." 21.2px at 12px -> 24; time "12:00 AM"
+     63.6px at 12px -> 66; plan "6M" 22.0px at 13px -> 24;
+     country "SG" 20.0px at 13px -> 22; chev "›" 5.8px -> 10.
+     Time/plan/country/number fonts shrink; the NAME stays 14px
+     and is never truncated. Columns stay fixed tracks, left
+     aligned, so time/plan/country still start at the same x. */
+  .summary-num { font-size: 12px; }
+  .summary-buyer-time { font-size: 12px; }
+  .summary-buyer-dur { font-size: 13px; }
+  .summary-buyer-country { font-size: 13px; }
+  /* v6.2.36: buyers body 10px -> 6px at phone width. The base
+     rule (.summary-drill-card .summary-buyers) sits LATER in this
+     file, so this override carries the extra .today-bar-detail
+     ancestor to win on specificity — the drill card always renders
+     inside .today-bar-detail (admin + reseller paths, app.js). */
+  .today-bar-detail .summary-drill-card .summary-buyers { padding: 6px; }
 }
 
 /* ---- v6.2.35 (W2, item 2) ---- */
