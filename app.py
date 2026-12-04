@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.36"
+APP_VERSION = "6.2.37"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4309,7 +4309,10 @@ OVERVIEW_PREVIEW_ROWS = 5
 #       its own today payload + history {days, index, total30}.
 #     today_money: today only (unchanged shape); its keys/months are
 #       read off the same day payloads as the drill-in (item 8).
-#     today_vs_yesterday: {today, yesterday} ints (unchanged).
+#     today_vs_yesterday: {today, yesterday, today_months,
+#       yesterday_months} ints. v6.2.37 (item 1): the months sold
+#       on each day ride the same object (same sources as the
+#       key counts).
 #     by_owner / total expiring/low_gb/expired lists: v6.2.34
 #       (W1, item 3) — SLIMMED to the FIRST 5 rows of each list
 #       (the preview the dashboard shows); the TRUE totals
@@ -4334,10 +4337,12 @@ OVERVIEW_PREVIEW_ROWS = 5
 #     null for a reseller. Day must be within [today-29, today].
 #     The numbers are the same ones the old full payload carried
 #     for that day (same scan, same sold_payload). v6.2.30 (item 5):
-#     also carries today_vs_yesterday {today, yesterday} relative
-#     to the REQUESTED day — both read off the same history-day
-#     totals as the day view, so a past day's Yesterday is the
-#     previous day's total (never 0 while history exists). The
+#     also carries today_vs_yesterday {today, yesterday,
+#     today_months, yesterday_months} relative to the REQUESTED
+#     day — both read off the same history-day totals as the day
+#     view, so a past day's Yesterday is the previous day's total
+#     (never 0 while history exists). The months are read off the
+#     same day payloads' summaries (v6.2.37, item 1). The
 #     main payload's today_vs_yesterday is untouched. v6.2.31
 #     (item 5): for a RESELLER caller it also carries day_money
 #     {date, money} — the caller's own money (Ks) for the viewed
@@ -4502,16 +4507,42 @@ def _day_totals(payload, day, today):
     return total
 
 
+def _day_months(payload, day, today):
+    """v6.2.37 (item 1): the months sold on one date, read off the
+    SAME day payloads _day_totals reads — the caller's own day
+    payload summary plus, for the admin, every reseller's day
+    payload summary (summary buckets are months x count, so the
+    months are sum(months * count)). A reseller sees only their
+    own months (their sold_by_owner is None). A pre-floor day's
+    payload is empty, so its months are 0 — never reconstructed
+    (v6.2.32 rule)."""
+    total = sum(s["months"] * s["count"]
+                for s in (_day_payload_from_full(payload, day, today)
+                          .get("summary") or []))
+    sbo = payload.get("sold_by_owner")
+    if sbo:
+        for d in sbo.values():
+            total += sum(s["months"] * s["count"]
+                         for s in (_owner_day_payload(d, day, today)
+                                   .get("summary") or []))
+    return total
+
+
 def _day_tvy(payload, day, today):
     """v6.2.30 (item 5): today_vs_yesterday for a ?day= view — the
     viewed day's total and the previous day's total, both read off
     the same history-day totals the day view itself renders, so
     the two numbers can never disagree. A day with no
     previous-day history reports 0, never blank (a date before
-    the 30-day window simply has no history day)."""
+    the 30-day window simply has no history day). v6.2.37
+    (item 1): also carries today_months / yesterday_months —
+    the months sold on the viewed day and the previous day, read
+    off the same day payloads (see _day_months)."""
     prev = day - timedelta(days=1)
     return {"today": _day_totals(payload, day, today),
-            "yesterday": _day_totals(payload, prev, today)}
+            "yesterday": _day_totals(payload, prev, today),
+            "today_months": _day_months(payload, day, today),
+            "yesterday_months": _day_months(payload, prev, today)}
 
 
 def _day_money(day_payload, owner):
@@ -5213,13 +5244,19 @@ def _compute_overview_payload():
     # (no new scan, no sold-logic change — sold_by_owner_rows is the
     # already-attributed set: swaps / test keys / <15-day excluded).
     # today_vs_yesterday: today vs yesterday key counts by Yangon
-    # date. Admin sees the GRAND total across all owners; a reseller
+    # date, plus the months sold on each day (v6.2.37, item 1).
+    # Admin sees the GRAND total across all owners; a reseller
     # sees only their own servers (their sold rows are already
     # scoped that way by the scan).
     _yesterday = today - timedelta(days=1)
 
     def _count_on(rows, day):
         return sum(1 for b in rows
+                   if datetime.fromtimestamp(
+                       b["created_at"], MM).date() == day)
+
+    def _months_on(rows, day):
+        return sum(b["months"] for b in rows
                    if datetime.fromtimestamp(
                        b["created_at"], MM).date() == day)
 
@@ -5230,7 +5267,9 @@ def _compute_overview_payload():
         _all_sold_rows = sold_by_owner_rows.get(me, [])
     today_vs_yesterday = {
         "today": _count_on(_all_sold_rows, today),
-        "yesterday": _count_on(_all_sold_rows, _yesterday)}
+        "yesterday": _count_on(_all_sold_rows, _yesterday),
+        "today_months": _months_on(_all_sold_rows, today),
+        "yesterday_months": _months_on(_all_sold_rows, _yesterday)}
     # Resellers online (q, admin only): presence clock, same 5-min
     # window as the thread Online pill (PRESENCE_ONLINE_SECS).
     resellers_online = None
