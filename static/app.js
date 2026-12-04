@@ -1879,6 +1879,20 @@ function renderAdminDashRows() {
   const isToday = viewIso === todayIso;
   const data = summaryData(viewIso);
   if (!IS_ADMIN) { renderResellerDashRows(el, data, viewIso, isToday); return; }
+  // v6.2.39 (item A): ▲▼ day arrows on the head's right edge replace
+  // the single ▼/▲ expand chevron. ▲ = newer day, ▼ = older day; one
+  // tap moves the viewed day (viewSummaryDate stops propagation, so
+  // the head toggle never fires). A disabled arrow swallows the tap
+  // (stopPropagation, no toggle). Built once, reused by all four
+  // head variants below (both loading shells, collapsed, open).
+  const navState = summaryDayNavState(viewIso);
+  const dayNavHtml = '<span class="today-bar-daynav">' +
+    '<span class="today-bar-daybtn' + (navState.canNext ? '' : ' off') + '"' +
+      (navState.canNext ? ' onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', 1), event)"' : ' onclick="event.stopPropagation();"') +
+      ' aria-label="Next day">▲</span>' +
+    '<span class="today-bar-daybtn' + (navState.canPrev ? '' : ' off') + '"' +
+      (navState.canPrev ? ' onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', -1), event)"' : ' onclick="event.stopPropagation();"') +
+      ' aria-label="Previous day">▼</span></span>';
   if (!data.hasData) {
     // Genuinely never had data (fresh load, slow overview still
     // scanning) -> a Lime loading shell in the same spot, same
@@ -1889,13 +1903,13 @@ function renderAdminDashRows() {
         '<span class="today-bar-main">' +
         '<span class="today-bar-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
         '<span class="today-bar-sub">Loading…</span></span>' +
-        '<span class="today-bar-chev">▼</span></div></div>';
+        dayNavHtml + '</div></div>';
     } else if (data.loading) {
       el.innerHTML = '<div class="today-bar"><div class="today-bar-head">' +
         '<span class="today-bar-main">' +
         '<span class="today-bar-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
         '<span class="today-bar-sub">Loading ' + esc(fmtSoldDate(viewIso)) + '…</span></span>' +
-        '<span class="today-bar-chev">▲</span></div></div>';
+        dayNavHtml + '</div></div>';
     }
     return;
   }
@@ -1909,14 +1923,16 @@ function renderAdminDashRows() {
   if (!open) {
     // v6.2.38 (item C2): collapsed shows title + sub-line from the
     // start (keys • mo • money, like the open header) — the numbers
-    // are visible at a glance, no tap needed. Chevron stays ▼.
+    // are visible at a glance, no tap needed. v6.2.39 (item A4): each
+    // sub-line segment rides its own nowrap span, so a wrap (when
+    // the values outgrow the line) breaks only at a "•" boundary.
     html += '<button type="button" class="today-bar-head" id="today-bar-head"' +
       ' onclick="toggleTodayBar()" aria-expanded="false">' +
       '<span class="today-bar-main">' +
       '<span class="today-bar-title">' + dateTitle + '</span>' +
-      '<span class="today-bar-sub">' + data.totalKeys + ' keys • ' + data.totalMonths + ' mo' +
+      '<span class="today-bar-sub"><span class="today-bar-seg">' + data.totalKeys + ' keys</span> • <span class="today-bar-seg">' + data.totalMonths + ' mo</span>' +
       (data.totalMoney !== null ? ' • <span class="today-bar-money">' + fmtKs(data.totalMoney) + '</span>' : '') + '</span></span>' +
-      '<span class="today-bar-chev">▼</span></button>';
+      dayNavHtml + '</button>';
   } else {
     // v6.2.37 (item 4): header = date title + "N keys • M mo"
     // (+ money) only (2 lines, lime). The date lives in the title
@@ -1925,9 +1941,9 @@ function renderAdminDashRows() {
       ' onclick="toggleTodayBar()" aria-expanded="true">' +
       '<span class="today-bar-main">' +
       '<span class="today-bar-title">' + dateTitle + '</span>' +
-      '<span class="today-bar-sub">' + data.totalKeys + ' keys • ' + data.totalMonths + ' mo' +
+      '<span class="today-bar-sub"><span class="today-bar-seg">' + data.totalKeys + ' keys</span> • <span class="today-bar-seg">' + data.totalMonths + ' mo</span>' +
       (data.totalMoney !== null ? ' • <span class="today-bar-money">' + fmtKs(data.totalMoney) + '</span>' : '') + '</span></span>' +
-      '<span class="today-bar-chev">▲</span></button>';
+      dayNavHtml + '</button>';
   }
   if (open) {
     html += '<div class="today-bar-detail">';
