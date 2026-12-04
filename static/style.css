@@ -2136,12 +2136,12 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 /* v6.2.27 (item 9a) / v6.2.30 (items 1/2/6): the merged TODAY'S SUMMARY
    bar — v6.2.30 is LIME, not violet: a lime #BFFF00 header strip
    (dark #111827 text) over a dark #111827 body. Header line 1
-   "TODAY'S SUMMARY", line 2 "TODAY • N keys • M Ks" (no Yesterday
-   sub-line — the Today/Yesterday/Change rows below already carry
-   it). Tap toggles the detail rows below (same numbers, broken out,
-   then the per-owner rows + TOTAL). Starts collapsed.
+   "{DATE} SUMMARY", line 2 "N keys • M mo • M Ks". Tap toggles
+   the detail rows below (same numbers, broken out, then the
+   per-owner rows + TOTAL). Starts collapsed.
    The old dark tvy box and amber money box are gone; the
-   .tvy-detail-row / .money-row classes are reused inside it. */
+   .tvy-detail-row / .money-row classes are reused inside the
+   drill-in. */
 .today-bar { background: #111827; color: #fff; border-radius: 16px;
   padding: 0; margin-bottom: 12px; overflow: hidden; }
 .today-bar-head { display: flex; align-items: center; gap: 8px;
@@ -2262,22 +2262,45 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .tvy-change-up { color: #4ADE80; white-space: nowrap; }
 .tvy-change-down { color: #EF4444; white-space: nowrap; }
 .tvy-change-zero { color: #fff; white-space: nowrap; }
-/* One line per owner, name → keys → mo → money, JUSTIFIED with
-   equal gaps (grid columns, not left-grouped + money at the far
-   edge). Clear vertical spacing between rows — rows never stick
+/* v6.2.37 (W2, item 5): the date table replaces the Today /
+   Yesterday / Change tvy rows — ONE subtly lighter box (#2D3748)
+   with 3 rows, columns date | keys | mo. Rows 1–2 values cyan;
+   the Change row reuses .tvy-change-* (each column its own arrow
+   + colour). All spans nowrap. FIX (v6.2.37 post-W3): table padding
+   10px 12px -> 10px 8px — "▼ -116 mo" renders 85px but the mo track
+   was only 80px @360 (5px overflow); the narrower padding gives the
+   mo track 88px @360 (3px slack). */
+.summary-date-table { background: #2D3748; border-radius: 10px;
+  padding: 10px 8px; margin-bottom: 10px; }
+.summary-date-row { display: grid;
+  grid-template-columns: 76px 100px minmax(0, 1fr);
+  gap: 8px; align-items: baseline; padding: 4px 0;
+  font-size: 15px; font-weight: 700; }
+.summary-date-row span { white-space: nowrap; }
+.summary-date-label { color: #fff; }
+.summary-date-keys { color: #22D3EE; }
+.summary-date-mo { color: #22D3EE; }
+/* One line per owner, name → keys → mo → money, in FIXED grid
+   tracks (v6.2.37) so every row's columns start at the same x.
+   Clear vertical spacing between rows — rows never stick
    together. Tappable: opens that owner's drill-in. v6.2.30
-   (items 1/2): each row is a dark card #1E293B; the money column
-   is auto width + nowrap so the full "294,000 Ks" fits, and the
-   keys/mo spans never wrap either. Money is GOLD #FDE047 (sample). */
+   (items 1/2): each row is a dark card #1E293B; v6.2.37 (W2,
+   item 5): fixed tracks (name 48px, keys 80px, mo 68px, money
+   the flexible 4th track, left-aligned) so every row's columns
+   start at the same x, and the keys/mo spans never wrap either.
+   Money is GOLD #FDE047 (sample). */
 .summary-rows { margin-top: 6px; display: flex; flex-direction: column; gap: 8px; }
-.summary-row { display: grid; grid-template-columns: 48px minmax(0, 1fr) auto auto;
+.summary-row { display: grid; grid-template-columns: 48px 80px 68px minmax(0, 1fr);
   align-items: baseline; gap: 8px; padding: 10px 12px; cursor: pointer;
   background: #1E293B; border-radius: 10px;
   color: #fff; font-size: 15px; font-weight: 700; }
 .summary-name { font-weight: 800; white-space: nowrap; }
 .summary-keys { text-align: left; white-space: nowrap; }
 .summary-mo { text-align: left; white-space: nowrap; }
-.summary-money { text-align: right; font-weight: 800; color: #FDE047;
+/* v6.2.37 (W2, item 5): money is the 4th FIXED track, left-aligned
+   at its track start (no longer right-aligned at the row edge),
+   gold #FDE047, 15px bold, nowrap. */
+.summary-money { text-align: left; font-size: 15px; font-weight: 800; color: #FDE047;
   white-space: nowrap; }
 /* TOTAL green block (v6.2.30 item 3): headline row TOTAL (left,
    bright green) + "N keys • N mo" (right, white), then the
@@ -2351,11 +2374,24 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    (the rule above, .today-bar .tvy-detail-row span:first-child). */
 @media (max-width: 560px) {
   /* 360px phone: the owner row's four parts must stay on ONE line.
-     The name column shrinks and the money column stays auto width
-     so "294,000 Ks" never wraps. */
-  .summary-row { grid-template-columns: 40px minmax(0, 1fr) auto auto; gap: 6px;
-    font-size: 14px; padding: 10px; }
-  .today-bar-title { font-size: 17px; }
+     v6.2.37 (W2, item 5): fixed tracks — name 40px, keys 80px,
+     mo 68px, money the flexible 4th track, left-aligned.
+     FIX (v6.2.37 post-W3): money overflowed at 360px — the money
+     track was only 70px but "108,000 Ks"/"135,000 Ks" render 91px
+     @15px DejaVu Bold (dropping money to 14px does NOT fix it: 89px).
+     Money stays 15px; track width is reclaimed instead — row padding
+     10px -> 10px 6px, gap 6px -> 4px, tracks 40/80/68 -> 38/76/64,
+     so the money track is 94px @360 (91px text + 3px slack).
+     The narrower tracks still fit the real renders: "177 keys" 72px
+     @14px vs 76px, "180 mo" 60px vs 64px, "SBH" 32px vs 38px. */
+  .summary-row { grid-template-columns: 38px 76px 64px minmax(0, 1fr); gap: 4px;
+    font-size: 14px; padding: 10px 6px; }
+  /* v6.2.37 (W2, item 5): slim header at phone width — title
+     17px -> 15px, sub stays 13px, head padding 14px 16px 12px ->
+     10px 16px 9px. Desktop values (18px / 14px, 14px 16px 12px)
+     are UNCHANGED. */
+  .today-bar-head { padding: 10px 16px 9px; }
+  .today-bar-title { font-size: 15px; }
   .today-bar-sub { font-size: 13px; }
   .summary-total-keys { font-size: 16px; }
   .summary-total-chip { font-size: 13px; padding: 8px 2px; }
@@ -2580,8 +2616,6 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 @media (max-width: 400px) {
   .summary-drill-chip { font-size: 12px; }
 }
-/* (item 9) Reseller tap targets on the main bar — the Today row
-   and the TOTAL block are tappable ONLY for a reseller (the
-   onclick is only rendered when !IS_ADMIN); admin keeps no tap
-   on Today. Pointer cursor shows they open the buyers list. */
-.summary-tappable { cursor: pointer; }
+/* v6.2.37 (W2, item 3): the .summary-tappable class is gone with
+   the old Today row / TOTAL tap wiring in summaryMainHtml — the
+   reseller tap now lives on the reseller box itself. */
