@@ -2151,9 +2151,22 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   flex-direction: column; gap: 2px; }
 .today-bar-title { font-size: 18px; font-weight: 800; letter-spacing: .02em;
   color: #111827; white-space: nowrap; }
-.today-bar-sub { font-size: 14px; font-weight: 800; color: #111827;
-  white-space: nowrap; }
-.today-bar-chev { flex: none; font-size: 16px; font-weight: 800; color: #111827; }
+/* v6.2.39 (item B): sub-line is 15px — same as the MINE/OTHERS
+   "N servers" line (.group-h .meta .n), so the two boxes match.
+   (item A4): NO white-space: nowrap here any more — when the values
+   outgrow the line (narrow phone, or money past 1,000,000 Ks) the
+   sub-line wraps to a second line and the box grows taller instead
+   of running under the ▲▼ arrows. Each segment keeps nowrap
+   (.today-bar-seg below), so wraps break only at a "•" boundary. */
+.today-bar-sub { font-size: 15px; font-weight: 800; color: #111827; }
+/* v6.2.39 (item A): ▲▼ day arrows replace the single ▼/▲ expand
+   chevron — stacked on the head's right edge. The pair must stay no
+   taller than the two-line main so the head keeps the MINE box's
+   height. .off dims a dead end (today for ▲, earliest day for ▼). */
+.today-bar-daynav { flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.today-bar-daybtn { font-size: 14px; font-weight: 800; color: #111827; line-height: 1; padding: 3px 5px; cursor: pointer; }
+.today-bar-daybtn.off { opacity: .35; cursor: default; }
+.today-bar-seg { white-space: nowrap; }
 /* v6.2.38 (item A): the detail has NO horizontal padding — the
    inner BOXES (date table, owner rows, TOTAL, drill card) span the
    bar's full width, i.e. the same left/right edges as the stat
@@ -2401,13 +2414,18 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   .summary-row { grid-template-columns: 38px 76px 64px minmax(0, 1fr); gap: 4px;
     font-size: 14px; padding: 10px 6px; }
   /* v6.2.37 (W2, item 5): slim header at phone width — title
-     17px -> 15px, sub stays 13px. v6.2.38 (item C3): head padding
-     is 14px 16px (same as the MINE box, .group-h) so the two-line
-     head is the MINE box's height — the old 10px 16px 9px made it
-     shorter. Desktop values (18px / 14px, 14px 16px) are UNCHANGED. */
-  .today-bar-head { padding: 14px 16px; }
+     17px -> 15px. v6.2.38 (item C3): head padding is 14px 16px
+     (same as the MINE box, .group-h) so the two-line head is the
+     MINE box's height — the old 10px 16px 9px made it shorter.
+     v6.2.39 (item B): sub is 15px at phone width too (was 13px) —
+     same as the MINE "N servers" line. The 15px sub made the
+     two-line main 2.9px taller than v6.2.38 (head 73.5 vs MINE
+     71.14), so the phone head padding is 13px top/bottom to bring
+     the head back to the MINE box's height (71.5 vs 71.14).
+     Desktop values (18px / 15px, 14px 16px) are UNCHANGED. */
+  .today-bar-head { padding: 13px 16px; }
   .today-bar-title { font-size: 15px; }
-  .today-bar-sub { font-size: 13px; }
+  .today-bar-sub { font-size: 15px; }
   .summary-total-keys { font-size: 16px; }
   .summary-total-chip { font-size: 13px; padding: 8px 2px; }
   .summary-buyer { grid-template-columns: 24px minmax(0, 1fr) 66px 24px 22px 10px;
