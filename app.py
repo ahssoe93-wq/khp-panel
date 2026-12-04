@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.39"
+APP_VERSION = "6.2.40"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -627,6 +627,25 @@ def _ensure_v6225_w4_tables(db):
                       PRIMARY KEY (server_id, username))""")
 
 
+def _ensure_ledger_protocol_cols(db):
+    """v6.2.40 (item 4): sold_ledger / sold_stage carry the sale's
+    protocol + VLESS GB, so past-day money is priced from the
+    reseller's OWN per-protocol preset. Self-heal ALTER (same pattern
+    as panel_keys.source): fresh DBs get the columns from the CREATE
+    TABLEs; existing DBs gain them here. Rows frozen before v6.2.40
+    keep protocol '' / gb NULL and price by the old months-only rule
+    until the one-time backfill fills them (see
+    _backfill_ledger_protocol)."""
+    for _tbl in ("sold_ledger", "sold_stage"):
+        _cols = [r[1] for r in db.execute(
+            "PRAGMA table_info(%s)" % _tbl)]
+        if "protocol" not in _cols:
+            db.execute("ALTER TABLE %s ADD COLUMN protocol "
+                       "TEXT NOT NULL DEFAULT ''" % _tbl)
+        if "gb" not in _cols:
+            db.execute("ALTER TABLE %s ADD COLUMN gb REAL" % _tbl)
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -765,6 +784,8 @@ def ensure_schema():
                               country TEXT NOT NULL,
                               server_name TEXT NOT NULL DEFAULT '',
                               created_at INTEGER NOT NULL,
+                              protocol TEXT NOT NULL DEFAULT '',
+                              gb REAL,
                               PRIMARY KEY (sale_date, server_id, name))""")
             db.execute("""CREATE TABLE IF NOT EXISTS sold_stage (
                               sale_date TEXT NOT NULL,
@@ -775,7 +796,10 @@ def ensure_schema():
                               country TEXT NOT NULL,
                               server_name TEXT NOT NULL DEFAULT '',
                               created_at INTEGER NOT NULL,
+                              protocol TEXT NOT NULL DEFAULT '',
+                              gb REAL,
                               PRIMARY KEY (sale_date, server_id, name))""")
+            _ensure_ledger_protocol_cols(db)
             db.execute("""CREATE TABLE IF NOT EXISTS deleted_servers (
                               server_id INTEGER NOT NULL,
                               identity TEXT NOT NULL,
@@ -1114,6 +1138,8 @@ def init_db():
                       country TEXT NOT NULL,
                       server_name TEXT NOT NULL DEFAULT '',
                       created_at INTEGER NOT NULL,
+                      protocol TEXT NOT NULL DEFAULT '',
+                      gb REAL,
                       PRIMARY KEY (sale_date, server_id, name))""")
     db.execute("""CREATE TABLE IF NOT EXISTS sold_stage (
                       sale_date TEXT NOT NULL,
@@ -1124,7 +1150,10 @@ def init_db():
                       country TEXT NOT NULL,
                       server_name TEXT NOT NULL DEFAULT '',
                       created_at INTEGER NOT NULL,
+                      protocol TEXT NOT NULL DEFAULT '',
+                      gb REAL,
                       PRIMARY KEY (sale_date, server_id, name))""")
+    _ensure_ledger_protocol_cols(db)
     db.execute("""CREATE TABLE IF NOT EXISTS deleted_servers (
                       server_id INTEGER NOT NULL,
                       identity TEXT NOT NULL,
@@ -1739,21 +1768,34 @@ def ensure_created_stamps(server_id, live_names):
 SOLD_HISTORY_START = date(2026, 11, 28)
 
 
-def sold_payload(buyers, today):
+def sold_payload(buyers, today, owner=None):
     """TODAY'S SOLD KEY payload for /api/key-overview: the detailed
     buyers list (newest sale first), the per-duration summary (only
     durations actually sold today, ascending), and the TRUE total —
     the buyers list itself is capped at 200 rows so one busy day
-    cannot bloat the dashboard payload."""
+    cannot bloat the dashboard payload. v6.2.40 (item 4): when the
+    caller passes the owner, the payload also carries "money" — the
+    day's total Ks priced per sold row from that owner's OWN
+    per-protocol presets (see _price_for_row), summed over ALL buyers
+    (uncapped — the buyers list caps at 200, money must not). The
+    summary stays months x count (chips unchanged); money rides
+    beside it for _day_money. Callers without an owner (the empty
+    fallbacks in _day_payload_from_full / _owner_day_payload) get no
+    money key and _day_money falls back to the summary computation."""
     ordered = sorted(buyers, key=lambda b: (-b["created_at"], b["name"]))
     summary = {}
     for b in ordered:
         summary[b["months"]] = summary.get(b["months"], 0) + 1
-    return {"date": today.isoformat(),
-            "buyers": ordered[:200],
-            "summary": [{"months": m, "count": summary[m]}
-                        for m in sorted(summary)],
-            "total": len(ordered)}
+    out = {"date": today.isoformat(),
+           "buyers": ordered[:200],
+           "summary": [{"months": m, "count": summary[m]}
+                       for m in sorted(summary)],
+           "total": len(ordered)}
+    if owner is not None:
+        _presets = get_user_presets(owner)
+        out["money"] = sum(_price_for_row(owner, b, _presets)
+                           for b in ordered)
+    return out
 
 
 # ---------------------------------------------------------------- v6.2.15 (item 4): closing-total ledger
@@ -1784,9 +1826,10 @@ def stage_and_freeze_sold(sold_rows, today):
             db.execute(
                 "INSERT OR IGNORE INTO sold_ledger "
                 "(sale_date, owner, server_id, name, months, country, "
-                "server_name, created_at) "
+                "server_name, created_at, protocol, gb) "
                 "SELECT sale_date, owner, server_id, name, months, "
-                "country, server_name, created_at FROM sold_stage "
+                "country, server_name, created_at, protocol, gb "
+                "FROM sold_stage "
                 "WHERE sale_date=?", (d,))
             db.execute("DELETE FROM sold_stage WHERE sale_date=?", (d,))
         me = current_user()["username"]
@@ -1796,9 +1839,11 @@ def stage_and_freeze_sold(sold_rows, today):
             db.execute(
                 "INSERT OR IGNORE INTO sold_stage "
                 "(sale_date, owner, server_id, name, months, country, "
-                "server_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "server_name, created_at, protocol, gb) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (today_iso, me, b["server_id"], b["key"], b["months"],
-                 b["country"], b.get("server", ""), b["created_at"]))
+                 b["country"], b.get("server", ""), b["created_at"],
+                 b.get("protocol") or "", b.get("gb")))
         db.commit()
 
 
@@ -1811,7 +1856,7 @@ def ledger_rows_for(owner, start_date, end_date):
     to the live scan."""
     rows = get_db().execute(
         "SELECT sale_date, server_id, name, months, country, "
-        "server_name, created_at FROM sold_ledger "
+        "server_name, created_at, protocol, gb FROM sold_ledger "
         "WHERE owner=? AND sale_date>=? AND sale_date<? "
         "ORDER BY sale_date DESC, created_at DESC",
         (owner, start_date.isoformat(), end_date.isoformat())).fetchall()
@@ -1822,8 +1867,52 @@ def ledger_rows_for(owner, start_date, end_date):
             "name": strip_key_date(r["name"]),
             "months": r["months"], "country": r["country"],
             "server": r["server_name"], "server_id": r["server_id"],
-            "key": r["name"], "created_at": r["created_at"]})
+            "key": r["name"], "created_at": r["created_at"],
+            "protocol": r["protocol"] or "",
+            "gb": r["gb"]})
     return by_date
+
+
+def _backfill_ledger_protocol(scan_by_server, scan_by_name=None):
+    """v6.2.40 (item 4): ONE-TIME backfill of protocol/gb for ledger
+    rows frozen before v6.2.40 (protocol '' / NULL) — without it, the
+    Dec 3 MK money stays wrong (two 100GB VLESS keys priced at the
+    5,000 Outline 1M rate instead of their 4,000 VLESS tier). Admin
+    scans only (the caller sees every server); guarded by the meta
+    flag ledger_protocol_backfilled, so it runs once even though some
+    rows stay unfilled. Fills ONLY from the already-fetched scan
+    lists passed in — no new server fetch, no re-scan. A row is
+    looked up on its recorded server first; when the key moved away,
+    the global name map is the fallback (the live copy on the
+    destination server carries the same protocol — a VLESS key stays
+    VLESS after a move; a same-named unrelated key elsewhere is the
+    only misattribution risk, and it only affects one historical
+    row's price). Rows whose keys are gone from every server stay
+    blank (months-only pricing). NEVER touches name, months,
+    created_at or sale_date — only the two new columns. Returns the
+    number of rows filled."""
+    if meta_get("ledger_protocol_backfilled"):
+        return 0
+    db = get_db()
+    rows = db.execute(
+        "SELECT sale_date, server_id, name FROM sold_ledger "
+        "WHERE protocol IS NULL OR protocol=''").fetchall()
+    filled = 0
+    for r in rows:
+        rec = (scan_by_server or {}).get(r["server_id"], {}).get(r["name"])
+        if not rec and scan_by_name:
+            rec = scan_by_name.get(r["name"])
+        if not rec:
+            continue
+        proto, gb = rec
+        db.execute(
+            "UPDATE sold_ledger SET protocol=?, gb=? "
+            "WHERE sale_date=? AND server_id=? AND name=?",
+            (proto, gb, r["sale_date"], r["server_id"], r["name"]))
+        filled += 1
+    meta_set("ledger_protocol_backfilled", "1")
+    db.commit()
+    return filled
 
 
 def user_hash(password, salt=None):
@@ -2122,6 +2211,34 @@ def _price_for_months(username, months):
         if t["months"] == months:
             return t["price"]
     return 0
+
+
+def _price_for_row(username, row, presets=None):
+    """v6.2.40 (item 4): the price of ONE sold row from the owner's
+    OWN presets, per-protocol. A VLESS row whose (months, GB) matches
+    a VLESS tier exactly takes that tier's price (MK's 1M 100GB =
+    4,000, not the 5,000 Outline 1M). Anything else — an Outline /
+    Marzban / dual row, a VLESS row with a custom GB no tier matches,
+    a row with no protocol recorded (pre-v6.2.40 ledger rows) — falls
+    back to the months-only _price_for_months (Outline months, then
+    VLESS months, then 0). A months value with no tier anywhere stays
+    0: never borrow another owner's price. `presets` lets a caller
+    pass the already-fetched tiers instead of re-reading them per row."""
+    row = row or {}
+    if row.get("protocol") == "vless" and row.get("gb") is not None:
+        tiers = (presets or get_user_presets(username)).get("vless", [])
+        for t in tiers:
+            if t["months"] == row.get("months") and t["gb"] == row["gb"]:
+                return t["price"]
+    if presets is not None:
+        for t in presets.get("outline", []):
+            if t["months"] == row.get("months"):
+                return t["price"]
+        for t in presets.get("vless", []):
+            if t["months"] == row.get("months"):
+                return t["price"]
+        return 0
+    return _price_for_months(username, row.get("months"))
 
 
 # ---------------------------------------------------------------- v6.2.25 (W3): TOTP / audit / login history / sessions
@@ -4553,7 +4670,15 @@ def _day_money(day_payload, owner):
     summing _price_for_months over the raw rows, frozen ledger rows
     included: the money always agrees with the keys/months shown.
     A day with no sales -> 0, never blank. Admin callers never get
-    this field (their ?day= response keeps the v6.2.30 shape)."""
+    this field (their ?day= response keeps the v6.2.30 shape).
+    v6.2.40 (item 4): a day payload built by _compute_overview_payload
+    carries "money" — the sum of _price_for_row over its raw rows
+    (per-owner AND per-protocol, uncapped). Prefer it: it prices
+    VLESS rows from the VLESS tiers. Payloads without it (old cached
+    responses, empty fallbacks) fall back to the summary computation
+    below, unchanged."""
+    if isinstance((day_payload or {}).get("money"), int):
+        return day_payload["money"]
     return sum(_price_for_months(owner, s["months"]) * s["count"]
                for s in (day_payload or {}).get("summary") or [])
 
@@ -4635,7 +4760,13 @@ def api_key_overview():
                 if main[1].get("sold_by_owner"):
                     resp["sold_by_owner"] = {
                         o: {"date": d["date"], "buyers": d["buyers"],
-                            "summary": d["summary"], "total": d["total"]}
+                            "summary": d["summary"], "total": d["total"],
+                            # v6.2.40 (item 4): the day payload's money
+                            # rides along, so _admin_day_money prices
+                            # today per-protocol too (d may predate the
+                            # field — .get keeps old cached payloads
+                            # working via the summary fallback).
+                            "money": d.get("money")}
                         for o, d in main[1]["sold_by_owner"].items()}
                 # v6.2.31 (item 5): the caller's money for the viewed
                 # day, off the SAME day payload the box renders
@@ -4768,6 +4899,23 @@ def api_key_overview_lists():
     total = (bucket.get("totals") or {}).get(total_key, 0)
     return jsonify({"ok": True, "which": which, "owner": owner,
                     "rows": rows, "total": total})
+
+
+def _sold_proto_gb(server_type, client):
+    """v6.2.40 (item 4): a live client's (protocol, gb) for sold-row
+    pricing. 3X-UI merged records carry protocol "outline" / "vless" /
+    "both" (see merge_xui_clients); a pure-VLESS row stores its GB
+    (limit // 1 GiB) so the VLESS tier can match exactly. Marzban
+    rows are Shadowsocks — protocol "outline", gb None (priced by the
+    Outline months tier, the existing convention). A dual ("both")
+    row prices as Outline, so its gb stays None."""
+    proto = (client.get("protocol") or "outline") \
+        if server_type == "xui" else "outline"
+    gb = None
+    if proto == "vless":
+        limit = client.get("limit") or 0
+        gb = int(limit // 1073741824) if limit else None
+    return proto, gb
 
 
 def _compute_overview_payload():
@@ -4907,6 +5055,23 @@ def _compute_overview_payload():
         for full, res in zip(backend_firsts,
                              pool.map(scan, backend_firsts)):
             scan_results[backend_key(full)] = res
+    # v6.2.40 (item 4): (protocol, gb) for every live client, from the
+    # already-fetched scan lists — NO extra server fetch. By server
+    # (for the ledger backfill) and by name, first-wins (for move-out
+    # re-adds: the key lives on its destination server now, so the
+    # origin's re-add takes the protocol from the live copy).
+    _scan_by_server = {}
+    _scan_by_name = {}
+    for _bk, (_cl, _on, _ok) in scan_results.items():
+        if not _ok:
+            continue
+        _type = _bk[0]
+        for _s in backend_groups.get(_bk, []):
+            _per = _scan_by_server.setdefault(_s["id"], {})
+            for _c in _cl:
+                _p, _g = _sold_proto_gb(_type, _c)
+                _per[_c["name"]] = (_p, _g)
+                _scan_by_name.setdefault(_c["name"], (_p, _g))
     any_failed = False
     for full, (clients, online, ok) in (
             (s, scan_results[backend_key(s)]) for s in servers):
@@ -5046,6 +5211,11 @@ def _compute_overview_payload():
                     continue
                 if (exp - created) < 15 * 86400:
                     continue
+                # v6.2.40 (item 4): protocol + GB ride the row so the
+                # day's money prices from the owner's OWN per-protocol
+                # preset (see _price_for_row) — a VLESS row carries
+                # its GB, an Outline / Marzban row carries none.
+                _proto, _gb = _sold_proto_gb(full["type"], c)
                 sold_by_owner_rows.setdefault(
                     full["owner"], []).append({
                     "name": strip_key_date(c["name"]),
@@ -5057,7 +5227,9 @@ def _compute_overview_payload():
                     # the FULL (unstripped) key name.
                     "server_id": full["id"],
                     "key": c["name"],
-                    "created_at": created})
+                    "created_at": created,
+                    "protocol": _proto,
+                    "gb": _gb})
             # v6.2.22 (W2): a sale that moved AWAY still counts on
             # its original server/day — the key is gone from this
             # server's live list, so the scan above can no longer
@@ -5087,6 +5259,12 @@ def _compute_overview_payload():
                 if (mdate > today or (today - mdate).days > 29
                         or mdate < SOLD_HISTORY_START):
                     continue
+                # v6.2.40 (item 4): the moved key lives on its
+                # destination server now — take its protocol/GB from
+                # the live copy in _scan_by_name (best effort; a
+                # missing entry prices by the months-only fallback).
+                _rproto, _rgb = _scan_by_name.get(
+                    m["key_name"], ("", None))
                 sold_by_owner_rows.setdefault(
                     full["owner"], []).append({
                     "name": strip_key_date(m["key_name"]),
@@ -5095,7 +5273,9 @@ def _compute_overview_payload():
                     "server": full["name"],
                     "server_id": full["id"],
                     "key": m["key_name"],
-                    "created_at": m["orig_created_at"]})
+                    "created_at": m["orig_created_at"],
+                    "protocol": _rproto,
+                    "gb": _rgb})
     # v6.2.19 (item 4): the caller's own sold rows — exactly the
     # v6.2.9/10/15 set (own servers only), so staging, history and
     # the ledger below are unchanged.
@@ -5141,6 +5321,17 @@ def _compute_overview_payload():
              if datetime.fromtimestamp(b["created_at"], MM).date()
              == today],
             today)
+    # v6.2.40 (item 4): one-time protocol/gb backfill for pre-v6.2.40
+    # ledger rows — admin scans only, from the already-fetched lists
+    # (see _backfill_ledger_protocol). Deliberately NOT gated on a
+    # complete scan: the backfill only writes facts it verified from
+    # servers that answered, so a down server (its rows simply stay
+    # unfilled) must not block the fill for the servers that did —
+    # otherwise one dead server would stall the correction forever.
+    # Runs BEFORE the history below reads the ledger, so the first
+    # admin scan after deploy already shows the corrected money.
+    if current_user()["role"] == "admin":
+        _backfill_ledger_protocol(_scan_by_server, _scan_by_name)
     # v6.2.10 (item 2): bucket the 30-day sales by Yangon date —
     # newest day first, only days with sales; the 30-day total is the
     # TRUE count across those days (each day's payload caps its buyer
@@ -5166,7 +5357,7 @@ def _compute_overview_payload():
         # history (or total30, which sums only these kept days).
         if d < SOLD_HISTORY_START:
             continue
-        day_payload = sold_payload(sold_by_date[d], d)
+        day_payload = sold_payload(sold_by_date[d], d, me)
         history_days.append(day_payload)
         total30 += day_payload["total"]
     # v6.2.19 (item 4): per-reseller TODAY'S SOLD KEY — admin only.
@@ -5194,7 +5385,7 @@ def _compute_overview_payload():
                               b["created_at"], MM).date() == today]
             d = {"owner": owner,
                  "display": owner_display.get(owner, owner)}
-            d.update(sold_payload(today_rows, today))
+            d.update(sold_payload(today_rows, today, owner))
             owner_by_date = {}
             for b in rows:
                 owner_by_date.setdefault(
@@ -5213,7 +5404,7 @@ def _compute_overview_payload():
                 # (or owner_total30).
                 if od < SOLD_HISTORY_START:
                     continue
-                od_payload = sold_payload(owner_by_date[od], od)
+                od_payload = sold_payload(owner_by_date[od], od, owner)
                 owner_days.append(od_payload)
                 owner_total30 += od_payload["total"]
             d["history"] = {"days": owner_days,
@@ -5234,42 +5425,25 @@ def _compute_overview_payload():
     # coincidental. Money still sums from the raw rows (uncapped —
     # the buyers list caps at 200, money must not).
     _today_payloads = {me: sold_payload(sold_by_date.get(today, []),
-                                        today)}
+                                        today, me)}
     if sold_by_owner:
         for _o, _d in sold_by_owner.items():
             _today_payloads[_o] = {
                 "date": _d["date"], "buyers": _d["buyers"],
                 "summary": _d["summary"], "total": _d["total"]}
-    # v6.2.25 (W4, q/m): dashboard additions from the same sold rows
-    # (no new scan, no sold-logic change — sold_by_owner_rows is the
-    # already-attributed set: swaps / test keys / <15-day excluded).
-    # today_vs_yesterday: today vs yesterday key counts by Yangon
-    # date, plus the months sold on each day (v6.2.37, item 1).
-    # Admin sees the GRAND total across all owners; a reseller
-    # sees only their own servers (their sold rows are already
-    # scoped that way by the scan).
+    # v6.2.40 (item 1): ONE source of truth — today_vs_yesterday is
+    # NO LONGER counted live from sold_by_owner_rows here. The live
+    # recount drifted both ways (Dec 3 read 156 keys / 267 mo at
+    # 20:44 and 141 / 245 twenty minutes later, while the frozen
+    # ledger reads 134 / 235 all day — moves, renewals, late sales
+    # and a down server all move it). It is computed AFTER the
+    # payload dict below, from the SAME day payloads the ?day= view
+    # reads (_day_totals / _day_months — frozen ledger rows winning
+    # for past days), so the Dec 4 view's DEC 3 row and the Dec 3
+    # view can never disagree again. Today is unchanged: today's day
+    # payload IS the live `sold` payload. See the assignment just
+    # before `return payload, any_failed`.
     _yesterday = today - timedelta(days=1)
-
-    def _count_on(rows, day):
-        return sum(1 for b in rows
-                   if datetime.fromtimestamp(
-                       b["created_at"], MM).date() == day)
-
-    def _months_on(rows, day):
-        return sum(b["months"] for b in rows
-                   if datetime.fromtimestamp(
-                       b["created_at"], MM).date() == day)
-
-    if current_user()["role"] == "admin":
-        _all_sold_rows = [b for _rows in sold_by_owner_rows.values()
-                          for b in _rows]
-    else:
-        _all_sold_rows = sold_by_owner_rows.get(me, [])
-    today_vs_yesterday = {
-        "today": _count_on(_all_sold_rows, today),
-        "yesterday": _count_on(_all_sold_rows, _yesterday),
-        "today_months": _months_on(_all_sold_rows, today),
-        "yesterday_months": _months_on(_all_sold_rows, _yesterday)}
     # Resellers online (q, admin only): presence clock, same 5-min
     # window as the thread Online pill (PRESENCE_ONLINE_SECS).
     resellers_online = None
@@ -5320,8 +5494,10 @@ def _compute_overview_payload():
             _keys = _dp["total"] if _dp else 0
             _months = sum(s["months"] * s["count"]
                           for s in (_dp["summary"] if _dp else []))
-            _money = sum(_price_for_months(_owner, b["months"])
-                         for b in _trows)
+            # v6.2.40 (item 4): money prices each live row from the
+            # owner's OWN per-protocol preset (see _price_for_row) —
+            # a VLESS row takes its VLESS tier, never the Outline one.
+            _money = sum(_price_for_row(_owner, b) for b in _trows)
             _gm_keys += _keys
             _gm_months += _months
             _gm_money += _money
@@ -5349,7 +5525,7 @@ def _compute_overview_payload():
         _trows = [b for b in sold_by_owner_rows.get(me, [])
                   if datetime.fromtimestamp(
                       b["created_at"], MM).date() == today]
-        _money = sum(_price_for_months(me, b["months"]) for b in _trows)
+        _money = sum(_price_for_row(me, b) for b in _trows)
         today_money = {"date": today.isoformat(),
                        "rows": [{"owner": me,
                                  "short": owner_display.get(me, me),
@@ -5382,8 +5558,22 @@ def _compute_overview_payload():
                "over90": ({"count": over90_count, "keys": over90_keys}
                           if current_user()["role"] == "admin" else None),
                "resellers_online": resellers_online,
-               "today_vs_yesterday": today_vs_yesterday,
                "today_money": today_money}
+    # v6.2.40 (item 1): today_vs_yesterday off the SAME day payloads
+    # the ?day= view reads — _day_totals / _day_months, the exact
+    # functions behind _day_tvy. For today the day payload is the
+    # live `sold` payload, so today is unchanged; for yesterday the
+    # payload is the frozen ledger (live rows dropped for that date),
+    # so yesterday is the midnight record — FINAL (အသေ), the same at
+    # any hour, and identical in the day view and the dashboard bar.
+    # No new scan, no new query: the day payloads are already built
+    # above. Admin sums every owner; a reseller reads only their own
+    # day payload (their sold_by_owner is None).
+    payload["today_vs_yesterday"] = {
+        "today": _day_totals(payload, today, today),
+        "yesterday": _day_totals(payload, _yesterday, today),
+        "today_months": _day_months(payload, today, today),
+        "yesterday_months": _day_months(payload, _yesterday, today)}
     # v6.2.12: stale-on-failure (see STALE_MAX_OVERVIEW above) is
     # applied by the ROUTE (api_key_overview), not here — the helper
     # only reports whether any backend failed, so the day fetch can
