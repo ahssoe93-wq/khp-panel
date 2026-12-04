@@ -1168,14 +1168,13 @@ function toggleOver90() {
 /* v6.2.27 (item 9): the merged TODAY bar + the moved STATS rows.
    - The merged bar (renderAdminDashRows) is ONE Lime #BFFF00 /
      dark #111827 bar (v6.2.30 items 1/2/6/7: lime header, dark body;
-     the violet #8B5CF6 bar is gone) holding Today & Yesterday AND
-     TODAY'S INCOME: header line 1 is "TODAY'S SUMMARY", line 2 is
-     "TODAY • N keys • M Ks" (no Yesterday sub-line); a tap
-     opens BOTH details stacked (the today/yesterday rows, then the
-     per-reseller income rows + TOTAL). The Resellers online row and
-     the 90% strip no longer live on the dashboard — they render in
-     Settings > STATS (renderStatsRows) from the same /api/key-overview
-     payload.
+     the violet #8B5CF6 bar is gone) holding the day comparison AND
+     TODAY'S INCOME: header line 1 is "{DATE} SUMMARY", line 2 is
+     "N keys • M mo • M Ks"; a tap opens BOTH details stacked (the
+     date table, then the per-reseller income rows + TOTAL). The
+     Resellers online row and the 90% strip no longer live on the
+     dashboard — they render in Settings > STATS (renderStatsRows)
+     from the same /api/key-overview payload.
    - Collapse state is per device + user (localStorage, default
      collapsed), like the sold-key box. The merged bar is open only
      when BOTH old keys are '0'; the Main Back landing (item 4, W4)
@@ -1211,22 +1210,24 @@ function toggleMoneyBox() { toggleTodayBar(); }
    ONE lime bar for EVERY caller — the admin sees every owner, a
    reseller sees ONLY their own sales (the payloads are already
    caller-scoped server-side; a reseller never receives another
-   owner's numbers). Collapsed: title only, "TODAY'S SUMMARY" + ▼ —
-   no numbers, no money outside. Expanded (main view): Today /
-   Yesterday / Change rows, one line per owner (name → keys → mo →
-   money, justified with equal gaps), the TOTAL green block (dark
+   owner's numbers). Collapsed: title only, "{DATE} SUMMARY" + ▼ —
+   no numbers, no money outside. Expanded (main view): the date
+   table (viewed date / previous date / Change, columns date |
+   keys | mo), one line per owner (name → keys → mo → money,
+   justified with equal gaps), the TOTAL green block (dark
    green #166534 fill, bright green #4ADE80 text, with the combined
    "1M x63 • 2M x16 …" breakdown) and the ‹ Dec 3 › day navigation.
    v6.2.30 (W2): lime header #BFFF00 + dark text #111827, dark body
    #111827, owner rows as dark cards #1E293B with gold money, money
    never wraps (nowrap + auto-width money column), no Yesterday
-   sub-line under the header, Today/Yesterday values cyan #22D3EE
-   and Change up-green / down-red / zero-white, TOTAL as a headline
-   row + separate #15803D chips, and NO owner row at all for a
-   reseller (item 8 — their numbers already live in the header and
-   TOTAL). The Today row (id summary-today-row) and TOTAL block
-   (id summary-total-block) carry stable ids so W3 can wire the
-   reseller taps (item 9); the admin Today tap does nothing.
+   sub-line under the header, the date table's rows 1–2 values cyan
+   #22D3EE and the Change row's per-column arrows up-green /
+   down-red / zero-white, TOTAL as a headline row + separate
+   #15803D chips, and NO owner row at all for a reseller (item 8 —
+   their numbers already live in the header and TOTAL). The TOTAL
+   block (id summary-total-block) carries a stable id; the reseller
+   tap wiring lives on the reseller box itself
+   (openOwnSummaryBuyers), not here.
    Owner-row money in GOLD (#FDE047); main rows white.
    Owner labels: WWW → "WW",
    X → "XX" (SUMMARY_SHORT). Tapping an owner row drills into THAT
@@ -1280,7 +1281,8 @@ function summaryDataFromPayload(p, viewIso) {
   // p: {sold, sold_by_owner, today_money, today_vs_yesterday,
   //     sold_history, day_money_by_owner, day_money_total}
   const d = {date: viewIso, hasData: false, isToday: viewIso === summaryTodayIso(),
-    tvyToday: 0, tvyYesterday: 0, rows: [], totalKeys: 0, totalMonths: 0,
+    tvyToday: 0, tvyYesterday: 0, tvyMonthsToday: null, tvyMonthsYesterday: null,
+    rows: [], totalKeys: 0, totalMonths: 0,
     totalMoney: null, breakdown: '', sold: p.sold || null,
     soldByOwner: p.sold_by_owner || null, soldHistory: p.sold_history || null};
   if (!p.sold && !p.today_money && !p.sold_by_owner && !p.today_vs_yesterday) return d;
@@ -1350,6 +1352,13 @@ function summaryDataFromPayload(p, viewIso) {
   if (p.today_vs_yesterday) {
     d.tvyToday = p.today_vs_yesterday.today || 0;
     d.tvyYesterday = p.today_vs_yesterday.yesterday || 0;
+    // v6.2.37 (W2, item 2): previous-day months ride the tvy
+    // object (W1, item 1) — a number when present, null when the
+    // payload predates it (old cached response / snapshot).
+    if (typeof p.today_vs_yesterday.today_months === 'number')
+      d.tvyMonthsToday = p.today_vs_yesterday.today_months;
+    if (typeof p.today_vs_yesterday.yesterday_months === 'number')
+      d.tvyMonthsYesterday = p.today_vs_yesterday.yesterday_months;
   } else {
     // No comparison in the payload (on-demand past day): today is
     // the viewed day's total, yesterday is the previous day in the
@@ -1359,6 +1368,23 @@ function summaryDataFromPayload(p, viewIso) {
     const hist = d.soldHistory ? (d.soldHistory.days || []) : [];
     const pd = hist.find(x => x.date === prev);
     d.tvyYesterday = pd ? (pd.total || 0) : 0;
+  }
+  // v6.2.37 (W2, item 2): months fallback for payloads without
+  // tvy months (old cached responses / restored snapshots).
+  // Viewed-day months = this day's own totalMonths; previous-day
+  // months = the history entry for the previous date — an index
+  // row carries `months` directly, a full day payload carries it
+  // via its summary buckets. Absent -> null, never a guess.
+  if (d.tvyMonthsToday === null) d.tvyMonthsToday = d.totalMonths;
+  if (d.tvyMonthsYesterday === null) {
+    const prev = soldShiftDay(viewIso, -1);
+    const hist = d.soldHistory || {};
+    const dayEnt = (hist.days || []).find(x => x.date === prev);
+    const idxEnt = (hist.index || []).find(x => x.date === prev);
+    if (dayEnt && typeof dayEnt.months === 'number') d.tvyMonthsYesterday = dayEnt.months;
+    else if (dayEnt && dayEnt.summary) d.tvyMonthsYesterday = soldMonthsOf(dayEnt.summary);
+    else if (idxEnt && typeof idxEnt.months === 'number') d.tvyMonthsYesterday = idxEnt.months;
+    else d.tvyMonthsYesterday = null;
   }
   d.breakdown = summaryCombinedSplit(d);
   return d;
@@ -1373,7 +1399,8 @@ function summaryData(viewIso) {
   const c = SUMMARY_DAY_CACHE[viewIso];
   if (!c) {
     return {date: viewIso, hasData: false, isToday: false, loading: SUMMARY_DAY_LOADING === viewIso,
-      tvyToday: 0, tvyYesterday: 0, rows: [], totalKeys: 0, totalMonths: 0,
+      tvyToday: 0, tvyYesterday: 0, tvyMonthsToday: null, tvyMonthsYesterday: null,
+      rows: [], totalKeys: 0, totalMonths: 0,
       totalMoney: null, breakdown: '', sold: null, soldByOwner: null, soldHistory: null};
   }
   return summaryDataFromPayload(c, viewIso);
@@ -1402,24 +1429,42 @@ function summaryDayNavHtml(viewIso) {
     '<button type="button" class="summary-nav' + (canNext ? '' : ' off') +
     '" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">›</button></div>';
 }
-function summaryMainHtml(data, viewIso, isToday, arrow) {
+function summaryMainHtml(data, viewIso, isToday) {
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
-  const todayLabel = isToday ? 'Today' : fmtSoldDate(viewIso);
-  // v6.2.30 (item 7): Today/Yesterday values ONE colour (cyan,
-  // .tvy-val); Change two colours — up green, down red, zero white.
-  const d = data.tvyToday - data.tvyYesterday;
-  const changeCls = d > 0 ? 'tvy-change-up' : (d < 0 ? 'tvy-change-down' : 'tvy-change-zero');
-  // id summary-today-row: stable hook for W3 (item 9, reseller tap
-  // opens their own buyers). No handler here — the admin Today tap
-  // does nothing, and W3 wires the reseller tap.
-  // v6.2.30 (W3, item 9): a RESELLER taps Today or TOTAL to open
-  // their OWN buyers (openOwnSummaryBuyers, their own owner only).
-  // Admin: no tap wiring here — admin Today does nothing (unchanged)
-  // and only an owner-row tap drills in.
-  const ownTap = IS_ADMIN ? '' : ' summary-tappable" onclick="openOwnSummaryBuyers(event)';
-  let h = '<div id="summary-today-row" class="tvy-detail-row' + ownTap + '"><span>' + esc(todayLabel) + '</span><span class="tvy-val">' + data.tvyToday + ' keys</span></div>' +
-    '<div class="tvy-detail-row"><span>Yesterday</span><span class="tvy-val">' + data.tvyYesterday + ' keys</span></div>' +
-    '<div class="tvy-detail-row"><span>Change</span><span class="' + changeCls + '">' + arrow + '</span></div>';
+  // v6.2.37 (W2, item 3): the Today / Yesterday / Change tvy rows
+  // are gone — ONE date table instead: viewed date / previous date
+  // / Change, columns date | keys | mo. Rows 1–2 values cyan; the
+  // Change row gives EACH column its own arrow + sign + colour
+  // (the two deltas can differ in sign); a null mo value renders
+  // the mo delta as "—", never a guessed number. The old
+  // id="summary-today-row" hook and the reseller ownTap branch are
+  // gone with the tvy rows — summaryMainHtml is admin-only (the
+  // reseller path never calls it; the reseller box wires its own
+  // tap via openOwnSummaryBuyers), so nothing else referenced them.
+  const prevIso = soldShiftDay(viewIso, -1);
+  const changeCell = (delta, unit) => {
+    if (delta === null || delta === undefined)
+      return '<span class="tvy-change-zero">—</span>';
+    if (delta > 0) return '<span class="tvy-change-up">▲ +' + delta + ' ' + unit + '</span>';
+    if (delta < 0) return '<span class="tvy-change-down">▼ ' + delta + ' ' + unit + '</span>';
+    return '<span class="tvy-change-zero">— 0 ' + unit + '</span>';
+  };
+  const moCell = v => (v === null || v === undefined)
+    ? '<span class="summary-date-mo">—</span>'
+    : '<span class="summary-date-mo">' + v + ' mo</span>';
+  const keysDelta = data.tvyToday - data.tvyYesterday;
+  const moDelta = (data.tvyMonthsToday === null || data.tvyMonthsToday === undefined ||
+    data.tvyMonthsYesterday === null || data.tvyMonthsYesterday === undefined)
+    ? null : data.tvyMonthsToday - data.tvyMonthsYesterday;
+  let h = '<div class="summary-date-table">' +
+    '<div class="summary-date-row"><span class="summary-date-label">' + esc(fmtSoldDate(viewIso).toUpperCase()) + '</span>' +
+    '<span class="summary-date-keys">' + data.tvyToday + ' keys</span>' +
+    moCell(data.tvyMonthsToday) + '</div>' +
+    '<div class="summary-date-row"><span class="summary-date-label">' + esc(fmtSoldDate(prevIso).toUpperCase()) + '</span>' +
+    '<span class="summary-date-keys">' + data.tvyYesterday + ' keys</span>' +
+    moCell(data.tvyMonthsYesterday) + '</div>' +
+    '<div class="summary-date-row"><span class="summary-date-label">Change</span>' +
+    changeCell(keysDelta, 'keys') + changeCell(moDelta, 'mo') + '</div></div>';
   // v6.2.30 (item 8): a reseller sees ONLY their own sales, so the
   // single owner row is removed — header + tvy rows + TOTAL + day
   // nav only. Admin keeps every owner row, tap → drill-in.
@@ -1427,16 +1472,16 @@ function summaryMainHtml(data, viewIso, isToday, arrow) {
     h += '<div class="summary-rows">' + data.rows.map(r =>
       '<div class="summary-row" onclick="openSummaryOwner(\'' + esc(r.owner).replace(/'/g, "\\'") + '\', event)">' +
       '<span class="summary-name">' + esc(r.short) + '</span>' +
-      '<span class="summary-keys">' + r.keys + ' keys •</span>' +
+      '<span class="summary-keys">' + r.keys + ' keys</span>' +
       '<span class="summary-mo">' + r.months + ' mo</span>' +
       '<span class="summary-money">' + (r.money !== null ? fmtKs(r.money) : '') + '</span></div>').join('') + '</div>';
   }
   // v6.2.30 (item 3): TOTAL headline row (TOTAL + "N keys • N mo",
   // white) + the breakdown as separate chips, split on '•'. Zero
   // chips when the breakdown is empty — never an empty pill row.
-  // id summary-total-block: stable hook for W3 (item 9, reseller tap).
+  // id summary-total-block: stable hook (kept from v6.2.30).
   const chips = (data.breakdown || '').split('•').map(s => s.trim()).filter(s => s);
-  h += '<div id="summary-total-block" class="summary-total' + ownTap + '">' +
+  h += '<div id="summary-total-block" class="summary-total">' +
     '<div class="summary-total-head"><span class="summary-total-title">TOTAL</span>' +
     '<span class="summary-total-keys">' + data.totalKeys + ' keys • ' + data.totalMonths + ' mo</span></div>' +
     (chips.length ? '<div class="summary-total-chips">' +
@@ -1830,13 +1875,13 @@ function renderAdminDashRows() {
     if (!OVERVIEW_LOADED && !data.loading) {
       el.innerHTML = '<div class="today-bar"><div class="today-bar-head">' +
         '<span class="today-bar-main">' +
-        '<span class="today-bar-title">TODAY\'S SUMMARY</span>' +
+        '<span class="today-bar-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
         '<span class="today-bar-sub">Loading…</span></span>' +
         '<span class="today-bar-chev">▼</span></div></div>';
     } else if (data.loading) {
       el.innerHTML = '<div class="today-bar"><div class="today-bar-head">' +
         '<span class="today-bar-main">' +
-        '<span class="today-bar-title">TODAY\'S SUMMARY</span>' +
+        '<span class="today-bar-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
         '<span class="today-bar-sub">Loading ' + esc(fmtSoldDate(viewIso)) + '…</span></span>' +
         '<span class="today-bar-chev">▲</span></div></div>';
     }
@@ -1844,34 +1889,34 @@ function renderAdminDashRows() {
   }
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   const open = !todayBarCollapsed();
-  const d = data.tvyToday - data.tvyYesterday;
-  const arrow = d > 0 ? '▲ +' + d : (d < 0 ? '▼ ' + d : '— 0');
+  // v6.2.37 (W2, item 4): the head title is the viewed DATE
+  // ("DEC 4 SUMMARY"), never the old fixed title; the sub-line is
+  // keys • mo (+ money), with no TODAY word and no date word.
+  const dateTitle = esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY';
   let html = '<div class="today-bar">';
   if (!open) {
     // Collapsed: title ONLY — no numbers, no money outside.
     html += '<button type="button" class="today-bar-head" id="today-bar-head"' +
       ' onclick="toggleTodayBar()" aria-expanded="false">' +
       '<span class="today-bar-main">' +
-      '<span class="today-bar-title">TODAY\'S SUMMARY</span></span>' +
+      '<span class="today-bar-title">' + dateTitle + '</span></span>' +
       '<span class="today-bar-chev">▼</span></button>';
   } else {
-    // v6.2.30 (items 2/6): header = title + "TODAY • N keys • M Ks"
-    // only (2 lines, lime). The Yesterday sub-line is REMOVED — the
-    // Today/Yesterday/Change rows below already carry it. For a past
-    // day the second line carries that day's date instead of TODAY.
+    // v6.2.37 (item 4): header = date title + "N keys • M mo"
+    // (+ money) only (2 lines, lime). The date lives in the title
+    // only — the sub-line carries no TODAY word and no date word.
     html += '<button type="button" class="today-bar-head" id="today-bar-head"' +
       ' onclick="toggleTodayBar()" aria-expanded="true">' +
       '<span class="today-bar-main">' +
-      '<span class="today-bar-title">TODAY\'S SUMMARY</span>' +
-      '<span class="today-bar-sub">' + (isToday ? 'TODAY' : esc(fmtSoldDate(viewIso)).toUpperCase()) +
-      ' • ' + data.totalKeys + ' keys' +
+      '<span class="today-bar-title">' + dateTitle + '</span>' +
+      '<span class="today-bar-sub">' + data.totalKeys + ' keys • ' + data.totalMonths + ' mo' +
       (data.totalMoney !== null ? ' • <span class="today-bar-money">' + fmtKs(data.totalMoney) + '</span>' : '') + '</span></span>' +
       '<span class="today-bar-chev">▲</span></button>';
   }
   if (open) {
     html += '<div class="today-bar-detail">';
     if (SUMMARY_OWNER) html += summaryDrillInHtml(data, viewIso, isToday);
-    else html += summaryMainHtml(data, viewIso, isToday, arrow);
+    else html += summaryMainHtml(data, viewIso, isToday);
     html += '</div>';
   }
   html += '</div>';
