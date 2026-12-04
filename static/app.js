@@ -1417,11 +1417,20 @@ function soldHistoryEarliest(todayIso) {
   const sliding = soldShiftDay(todayIso, -29);
   return sliding > SOLD_HISTORY_START ? sliding : SOLD_HISTORY_START;
 }
-function summaryDayNavHtml(viewIso) {
+function summaryDayNavState(viewIso) {
+  // v6.2.38 (item B2): shared by summaryDayNavHtml and the drill-in
+  // TOTAL box's day nav — one place decides the boundaries, so the
+  // two navs can never disagree.
   const todayIso = summaryTodayIso();
   const earliest = soldHistoryEarliest(todayIso);
-  const canPrev = !!viewIso && viewIso > earliest;
-  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  return {
+    canPrev: !!viewIso && viewIso > earliest,
+    canNext: !!viewIso && !!todayIso && viewIso < todayIso,
+  };
+}
+function summaryDayNavHtml(viewIso) {
+  const state = summaryDayNavState(viewIso);
+  const canPrev = state.canPrev, canNext = state.canNext;
   return '<div class="summary-daynav">' +
     '<button type="button" class="summary-nav' + (canPrev ? '' : ' off') +
     '" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">‹</button>' +
@@ -1456,6 +1465,13 @@ function summaryMainHtml(data, viewIso, isToday) {
   const moDelta = (data.tvyMonthsToday === null || data.tvyMonthsToday === undefined ||
     data.tvyMonthsYesterday === null || data.tvyMonthsYesterday === undefined)
     ? null : data.tvyMonthsToday - data.tvyMonthsYesterday;
+  // v6.2.38 (item D2): the "Change" label takes the colour of its
+  // values — keys delta decides; if keys is 0, mo decides; both 0
+  // (or mo unknown) -> zero (white, as now).
+  const changeSign = keysDelta > 0 || (keysDelta === 0 && moDelta !== null && moDelta > 0) ? 1
+    : (keysDelta < 0 || (keysDelta === 0 && moDelta !== null && moDelta < 0) ? -1 : 0);
+  const changeLabelCls = changeSign > 0 ? 'tvy-change-up'
+    : (changeSign < 0 ? 'tvy-change-down' : 'tvy-change-zero');
   let h = '<div class="summary-date-table">' +
     '<div class="summary-date-row"><span class="summary-date-label">' + esc(fmtSoldDate(viewIso).toUpperCase()) + '</span>' +
     '<span class="summary-date-keys">' + data.tvyToday + ' keys</span>' +
@@ -1463,7 +1479,7 @@ function summaryMainHtml(data, viewIso, isToday) {
     '<div class="summary-date-row"><span class="summary-date-label">' + esc(fmtSoldDate(prevIso).toUpperCase()) + '</span>' +
     '<span class="summary-date-keys">' + data.tvyYesterday + ' keys</span>' +
     moCell(data.tvyMonthsYesterday) + '</div>' +
-    '<div class="summary-date-row"><span class="summary-date-label">Change</span>' +
+    '<div class="summary-date-row"><span class="summary-date-label ' + changeLabelCls + '">Change</span>' +
     changeCell(keysDelta, 'keys') + changeCell(moDelta, 'mo') + '</div></div>';
   // v6.2.30 (item 8): a reseller sees ONLY their own sales, so the
   // single owner row is removed — header + tvy rows + TOTAL + day
@@ -1480,9 +1496,12 @@ function summaryMainHtml(data, viewIso, isToday) {
   // white) + the breakdown as separate chips, split on '•'. Zero
   // chips when the breakdown is empty — never an empty pill row.
   // id summary-total-block: stable hook (kept from v6.2.30).
+  // v6.2.38 (item D1): the green block's label is the viewed DATE
+  // ("DEC 4"), not the word TOTAL — same class, same box, same
+  // "N keys • N mo" + chips.
   const chips = (data.breakdown || '').split('•').map(s => s.trim()).filter(s => s);
   h += '<div id="summary-total-block" class="summary-total">' +
-    '<div class="summary-total-head"><span class="summary-total-title">TOTAL</span>' +
+    '<div class="summary-total-head"><span class="summary-total-title">' + esc(fmtSoldDate(viewIso).toUpperCase()) + '</span>' +
     '<span class="summary-total-keys">' + data.totalKeys + ' keys • ' + data.totalMonths + ' mo</span></div>' +
     (chips.length ? '<div class="summary-total-chips">' +
       chips.map(c => '<span class="summary-total-chip">' + esc(c) + '</span>').join('') + '</div>' : '') + '</div>';
@@ -1520,7 +1539,6 @@ function summaryOwnerChipsHtml(summary) {
 }
 function summaryDrillInHtml(data, viewIso, isToday) {
   const owner = SUMMARY_OWNER;
-  const short = summaryShort(owner);
   const pay = summaryDayPayloadFor(data, owner);
   const buyers = pay ? (pay.buyers || []) : [];
   // Chronological: the FIRST buyer of the day is #1, the LATEST
@@ -1531,41 +1549,40 @@ function summaryDrillInHtml(data, viewIso, isToday) {
   const summary = pay ? (pay.summary || []) : [];
   const total = pay ? (pay.total || 0) : 0;
   const mo = soldMonthsOf(summary);
-  // v6.2.30 (W3, item 4): lime header strip. Admin: "‹ KHP — Today's
-  // buyers" (owner prefix). Reseller: "‹ Today's buyers" — NO owner
-  // prefix, it is their own list.
-  const buyersLabel = isToday ? "Today's buyers" : fmtSoldDate(viewIso) + ' buyers';
-  const title = IS_ADMIN ? esc(short) + ' — ' + buyersLabel : buyersLabel;
-  let h = '<div class="summary-drill-head">' +
-    '<button type="button" class="summary-back" onclick="closeSummaryOwner(event)" aria-label="Back to summary">‹</button>' +
-    '<span class="summary-drill-title">' + title + '</span></div>';
-  // v6.2.30 (W3, item 4): TOTAL chips block at the TOP of the
-  // drill-in (same chips style as the main bar): TOTAL + "31 keys •
-  // 73 mo", chips "1M x9" / "2M x2" / "3M x20".
-  // v6.2.31 (W3, item 4): a RESELLER's drill-in adds the money line
-  // (gold, right-aligned, under TOTAL) — the same source as the
-  // reseller box, mirrored inline from resellerSoldMoney so this
-  // function stays self-contained for the extraction harnesses:
-  // today rides data.totalMoney off the today_money single row; a
-  // past day rides the ?day= response's `day_money` field (W1,
-  // item 5), a number or an object carrying total_money / money.
-  // Null = no source yet (W1 not landed) -> the line is omitted,
-  // never a guessed number; a no-history day carries day_money 0
-  // -> "0 Ks", never blank. Admin keeps v6.2.30 behaviour on
-  // TODAY (no money line); on a PAST day the admin drill-in
-  // shows the drilled owner's money (v6.2.33, item 3 — see the
-  // block after the reseller branch), and the Summary block
-  // below stays as it is.
+  // v6.2.38 (item B1): the lime "Today's buyers" header box is GONE
+  // — no head strip at all. The back action lives in the TOTAL box
+  // below (the "< Back" pill); the day nav lives there too.
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   // v6.2.35 (item 3): TOTAL + buyers are ONE continuous card —
   // the wrapper opens here and closes after the buyers / "+ more"
   // line (or the empty state) below. Last 30 days + day nav stay
   // OUTSIDE the card, unchanged.
-  h += '<div class="summary-drill-card"><div class="summary-drill-total"><div class="summary-drill-total-head">' +
-    '<span class="summary-drill-total-title">TOTAL</span>' +
+  // v6.2.38 (item B2): the TOTAL box head is the day nav (top-left,
+  // GOLD) + the day's "N keys • M mo" (top-right, white) — the word
+  // TOTAL is gone. Below the nav: the "< Back" pill (lime) + the
+  // money (gold, right) on one row. Chips below, unchanged.
+  const navState = summaryDayNavState(viewIso);
+  const drillNavBtn = (dir, off) =>
+    '<button type="button" class="summary-drill-navbtn' + (off ? ' off' : '') +
+    '" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', ' + dir + '), event)" aria-label="' +
+    (dir < 0 ? 'Previous day' : 'Next day') + '">' + (dir < 0 ? '‹' : '›') + '</button>';
+  let h = '<div class="summary-drill-card"><div class="summary-drill-total"><div class="summary-drill-total-head">' +
+    '<span class="summary-drill-daynav">' + drillNavBtn(-1, !navState.canPrev) +
+    '<span class="summary-drill-daynav-date">' + esc(fmtSoldDate(viewIso).toUpperCase()) + '</span>' +
+    drillNavBtn(1, !navState.canNext) + '</span>' +
     '<span class="summary-drill-total-nums">' + total + ' keys • ' + mo + ' mo</span></div>';
+  // Money — SAME sources and conditions as v6.2.31/33, only
+  // repositioned onto the Back row: a RESELLER's drill-in shows
+  // their money (today: data.totalMoney off the today_money single
+  // row; a past day: the ?day= response's `day_money` field, a
+  // number or an object carrying total_money / money — null = no
+  // source yet, the money is omitted, never a guessed number; a
+  // no-history day carries day_money 0 -> "0 Ks", never blank).
+  // Admin on a PAST day shows the DRILLED OWNER's day money
+  // (from day_money_by_owner, already on data.rows — never the
+  // all-owner total). Admin on TODAY: no money, unchanged.
+  let drillMoney = null;
   if (!IS_ADMIN) {
-    let drillMoney = null;
     if (!isToday) {
       const c = SUMMARY_DAY_CACHE[viewIso];
       const dm = c ? c.day_money : undefined;
@@ -1577,21 +1594,16 @@ function summaryDrillInHtml(data, viewIso, isToday) {
       }
     }
     if (drillMoney === null || drillMoney === undefined) drillMoney = data.totalMoney;
-    if (drillMoney !== null && drillMoney !== undefined) {
-      h += '<div class="summary-drill-money">' + fmtKs(drillMoney) + '</div>';
-    }
   }
-  // v6.2.33 (W2, item 3): admin drill-in on a PAST day shows
-  // the DRILLED OWNER's day money — from day_money_by_owner,
-  // already on data.rows — never the all-owner total. Today
-  // unchanged: the admin drill-in has no money line.
   if (IS_ADMIN && !isToday) {
     const row = (data.rows || []).find(r => r.owner === owner);
-    const drillMoney = row ? row.money : null;
-    if (drillMoney !== null && drillMoney !== undefined) {
-      h += '<div class="summary-drill-money">' + fmtKs(drillMoney) + '</div>';
-    }
+    drillMoney = row ? row.money : null;
   }
+  h += '<div class="summary-drill-backrow">' +
+    '<button type="button" class="summary-drill-backpill" onclick="closeSummaryOwner(event)" aria-label="Back to summary">‹ Back</button>' +
+    (drillMoney !== null && drillMoney !== undefined
+      ? '<span class="summary-drill-money">' + fmtKs(drillMoney) + '</span>' : '') +
+    '</div>';
   h += summaryOwnerChipsHtml(summary) + '</div>';
   if (!buyers.length) {
     h += '<div class="summary-empty">' + (isToday ? 'Nothing sold yet today.'
@@ -1895,11 +1907,15 @@ function renderAdminDashRows() {
   const dateTitle = esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY';
   let html = '<div class="today-bar">';
   if (!open) {
-    // Collapsed: title ONLY — no numbers, no money outside.
+    // v6.2.38 (item C2): collapsed shows title + sub-line from the
+    // start (keys • mo • money, like the open header) — the numbers
+    // are visible at a glance, no tap needed. Chevron stays ▼.
     html += '<button type="button" class="today-bar-head" id="today-bar-head"' +
       ' onclick="toggleTodayBar()" aria-expanded="false">' +
       '<span class="today-bar-main">' +
-      '<span class="today-bar-title">' + dateTitle + '</span></span>' +
+      '<span class="today-bar-title">' + dateTitle + '</span>' +
+      '<span class="today-bar-sub">' + data.totalKeys + ' keys • ' + data.totalMonths + ' mo' +
+      (data.totalMoney !== null ? ' • <span class="today-bar-money">' + fmtKs(data.totalMoney) + '</span>' : '') + '</span></span>' +
       '<span class="today-bar-chev">▼</span></button>';
   } else {
     // v6.2.37 (item 4): header = date title + "N keys • M mo"
@@ -1921,6 +1937,22 @@ function renderAdminDashRows() {
   }
   html += '</div>';
   el.innerHTML = html;
+}
+/* v6.2.38 (item C1): admin only — FIND A KEY sits ABOVE the
+   summary bar. Template order is summary-then-find (resellers keep
+   it); for the admin the find box + its results move up. Guarded by
+   element existence so tab swaps / snapshots that lack the
+   dashboard never throw. Moving a node keeps its inline handlers
+   (no re-bind needed). Idempotent: already-ordered = no-op. */
+function adminReorderDashboard() {
+  if (BODY_ROLE !== 'admin') return;
+  const rows = document.getElementById('dash-admin-rows');
+  const box = document.getElementById('find-key-box');
+  const res = document.getElementById('search-results');
+  if (!rows || !box || !box.parentNode || !rows.parentNode) return;
+  if (box.parentNode !== rows.parentNode) return;
+  rows.parentNode.insertBefore(box, rows);
+  if (res && res.parentNode === rows.parentNode) rows.parentNode.insertBefore(res, rows);
 }
 /* (m) TODAY'S INCOME — v6.2.27 (item 9a): the income rows now live
    inside the merged Lime TODAY bar (renderAdminDashRows above),
@@ -7887,11 +7919,13 @@ function initDashboardSmart() {
       renderServers();
     }
     initDashboardQuiet();
+    adminReorderDashboard(); // v6.2.38 (item C1): admin FIND A KEY above the summary bar
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
     if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
   } else {
     initDashboard();
+    adminReorderDashboard(); // v6.2.38 (item C1)
   }
 }
 /* v6.1.1: one helper owns the nav ring — the active tab is the one
@@ -7924,6 +7958,7 @@ function swapMain(url, data, push) {
   // "unchanged" cache is stale here and must be reset.
   lastServersHtml = null;
   main.innerHTML = data.html;
+  adminReorderDashboard(); // v6.2.38 (item C1): admin FIND A KEY above the summary bar
   if (data.populated) { // restore what the user had typed before the switch
     const q = document.getElementById('q');
     if (q && data.q) q.value = data.q;
