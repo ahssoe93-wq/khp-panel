@@ -2144,12 +2144,22 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    drill-in. */
 .today-bar { background: #111827; color: #fff; border-radius: 16px;
   padding: 0; margin-bottom: 12px; overflow: hidden; }
+/* v6.2.41 (item 2): head padding is 9px top/bottom (was 14px) — the
+   20px title's line is 29px (DejaVu Bold line-height ~1.45, NOT 1.2),
+   so 9+29+2+21.75+9 = 70.75px ≈ MINE 71.14px at EVERY width (MINE is
+   viewport-independent, measured 71.14 at 360/390/407/800/1280px).
+   The old 14px padding made the desktop head 80.75px — already taller
+   than MINE in v6.2.38/39 (title 18px), just never measured. */
 .today-bar-head { display: flex; align-items: center; gap: 8px;
-  width: 100%; background: #BFFF00; color: #111827; border: 0; padding: 14px 16px; margin: 0;
+  width: 100%; background: #BFFF00; color: #111827; border: 0; padding: 9px 16px; margin: 0;
   font: inherit; text-align: left; cursor: pointer; }
 .today-bar-main { flex: 1 1 auto; min-width: 0; display: flex;
   flex-direction: column; gap: 2px; }
-.today-bar-title { font-size: 18px; font-weight: 800; letter-spacing: .02em;
+/* v6.2.41 (item 1): title is 20px — the SAME size as the MINE/OTHERS
+   box title (.group-h b, 20px). The user ordered the SUMMARY letters
+   the same size as MINE's (18:58 rule covered the sub-line; the title
+   was still 18px base / 15px phone). */
+.today-bar-title { font-size: 20px; font-weight: 800; letter-spacing: .02em;
   color: #111827; white-space: nowrap; }
 /* v6.2.39 (item B): sub-line is 15px — same as the MINE/OTHERS
    "N servers" line (.group-h .meta .n), so the two boxes match.
@@ -2422,9 +2432,16 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
      two-line main 2.9px taller than v6.2.38 (head 73.5 vs MINE
      71.14), so the phone head padding is 13px top/bottom to bring
      the head back to the MINE box's height (71.5 vs 71.14).
-     Desktop values (18px / 15px, 14px 16px) are UNCHANGED. */
-  .today-bar-head { padding: 13px 16px; }
-  .today-bar-title { font-size: 15px; }
+     Desktop values (20px title / 15px sub, 9px 16px head padding) are
+     UNCHANGED by this rule — the phone rule below sets the title to
+     20px too. v6.2.41 (item 2): the 20px title adds ~5px of line
+     height vs v6.2.39, so the phone head padding is 9px top/bottom
+     (was 13px) to keep the head at the MINE box's height (70.75 vs
+     71.14). The base padding is 9px too, so desktop matches as well. */
+  .today-bar-head { padding: 9px 16px; }
+  /* v6.2.41 (item 1): title is 20px at phone width too — same as the
+     MINE box title (.group-h b, 20px). */
+  .today-bar-title { font-size: 20px; }
   .today-bar-sub { font-size: 15px; }
   .summary-total-keys { font-size: 16px; }
   .summary-total-chip { font-size: 13px; padding: 8px 2px; }
