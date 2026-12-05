@@ -6694,14 +6694,23 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
     if (!skipRender) renderServers();
   }
 }
-/* v6.1.6: per-user presets — the logged-in user's own tiers
+/* v6.1.6: per-user presets — the SERVER OWNER's tiers
    (months + GB + price), per protocol. The Add Key / Bulk Create
    month buttons are rendered from here; the static buttons in
-   server.html are only the pre-JS fallback. */
+   server.html are only the pre-JS fallback. v6.2.45: an admin on a
+   reseller's server loads THAT owner's tiers (via the admin-only
+   /api/users/<owner>/presets), so the buttons show — and send — the
+   reseller's GB/price, not the admin's. On your own server the
+   /api/presets path is unchanged. */
 let MY_PRESETS = null;
 async function loadMyPresets() {
   try {
-    const j = await api('/api/presets');
+    const owner = (typeof SERVER_OWNER !== 'undefined' && SERVER_OWNER)
+      ? SERVER_OWNER : null;
+    const url = (IS_ADMIN && owner && owner !== BODY_USER)
+      ? '/api/users/' + encodeURIComponent(owner) + '/presets'
+      : '/api/presets';
+    const j = await api(url);
     MY_PRESETS = j.presets;
   } catch (e) { MY_PRESETS = null; }
   renderPresetButtons('add-months', currentAddProto());
