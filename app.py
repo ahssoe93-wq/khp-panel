@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.44"
+APP_VERSION = "6.2.45"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -3521,17 +3521,19 @@ def api_add_key(server_id):
         months = 0
     if not 1 <= months <= 12:
         return jsonify({"ok": False, "error": "months must be 1..12"}), 400
-    # v6.1.6: the GB comes from the caller's own preset tier for this
-    # protocol; a GB matching no tier is a custom GB. months with no
-    # tier and no GB (e.g. MK's three 1M VLESS tiers, months alone)
-    # cannot resolve and must pick a tier / enter a GB.
-    gb, is_preset = resolve_preset_gb(current_user()["username"],
+    # v6.1.6 (v6.2.45): the GB comes from the SERVER OWNER's preset
+    # tier for this protocol — an admin creating a key on a reseller's
+    # server must get the reseller's GB, not the admin's own tier. A
+    # GB matching no tier is a custom GB. Months with no tier and no
+    # GB (e.g. MK's three 1M VLESS tiers, months alone) cannot resolve
+    # and must pick a tier / enter a GB.
+    gb, is_preset = resolve_preset_gb(server.get("owner") or "admin",
                                       "outline", months, custom_gb)
     if gb is None:
         return jsonify({"ok": False,
-                        "error": "months is not one of your presets — "
-                                 "pick a preset tier or enter a custom "
-                                 "GB"}), 400
+                        "error": "months is not one of the server "
+                                 "owner's presets — pick a preset tier "
+                                 "or enter a custom GB"}), 400
     total_bytes = (GB_BYTES[int(gb)] if float(gb).is_integer()
                    and int(gb) in GB_BYTES else int(gb * 1073741824))
     # explicit full name override (testing / advanced); otherwise build from
@@ -5991,15 +5993,17 @@ def api_add_vless_key(server_id):
         months = 0
     if not 1 <= months <= 12:
         return jsonify({"ok": False, "error": "months must be 1..12"}), 400
-    # v6.1.6: GB from the caller's own VLESS preset tier (see
-    # resolve_preset_gb); a GB matching no tier is a custom GB.
-    gb, is_preset = resolve_preset_gb(current_user()["username"],
+    # v6.1.6 (v6.2.45): GB from the SERVER OWNER's VLESS preset tier
+    # (see resolve_preset_gb) — not the caller's own tier, so an admin
+    # creating on a reseller's server gets the reseller's GB; a GB
+    # matching no tier is a custom GB.
+    gb, is_preset = resolve_preset_gb(server.get("owner") or "admin",
                                       "vless", months, custom_gb)
     if gb is None:
         return jsonify({"ok": False,
-                        "error": "months is not one of your presets — "
-                                 "pick a preset tier or enter a custom "
-                                 "GB"}), 400
+                        "error": "months is not one of the server "
+                                 "owner's presets — pick a preset tier "
+                                 "or enter a custom GB"}), 400
     total_bytes = (GB_BYTES[int(gb)] if float(gb).is_integer()
                    and int(gb) in GB_BYTES else int(gb * 1073741824))
     full_name = (data.get("client_name") or "").strip()
@@ -6055,10 +6059,10 @@ def api_add_vless_key(server_id):
 @login_required
 def api_bulk_add_key(server_id):
     """Create N keys at once: {base}-{i}___DD_MM_YYYY, i = 1..N.
-    The GB comes from the caller's own preset tier for the chosen
-    protocol and months (v6.1.6); custom gb / expiry_date override
-    the preset. protocol "vless" (3X-UI only) gives each key the
-    same-UUID-on-all-VLESS-inbounds treatment as a single VLESS
+    The GB comes from the SERVER OWNER's preset tier for the chosen
+    protocol and months (v6.1.6, v6.2.45); custom gb / expiry_date
+    override the preset. protocol "vless" (3X-UI only) gives each key
+    the same-UUID-on-all-VLESS-inbounds treatment as a single VLESS
     create. Creates stop at the first failure and the response lists
     what was already made."""
     server, err = _owned_server(server_id)
@@ -6113,14 +6117,15 @@ def api_bulk_add_key(server_id):
         months = 0
     if not 1 <= months <= 12:
         return jsonify({"ok": False, "error": "months must be 1..12"}), 400
-    # v6.1.6: GB from the caller's own preset tier for this protocol.
-    gb, is_preset = resolve_preset_gb(current_user()["username"],
+    # v6.1.6 (v6.2.45): GB from the SERVER OWNER's preset tier for
+    # this protocol — not the caller's own tier.
+    gb, is_preset = resolve_preset_gb(server.get("owner") or "admin",
                                       protocol, months, custom_gb)
     if gb is None:
         return jsonify({"ok": False,
-                        "error": "months is not one of your presets — "
-                                 "pick a preset tier or enter a custom "
-                                 "GB"}), 400
+                        "error": "months is not one of the server "
+                                 "owner's presets — pick a preset tier "
+                                 "or enter a custom GB"}), 400
     total_bytes = (GB_BYTES[int(gb)] if float(gb).is_integer()
                    and int(gb) in GB_BYTES else int(gb * 1073741824))
     if custom_date:
