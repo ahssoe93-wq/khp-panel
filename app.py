@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.47"
+APP_VERSION = "6.2.48"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2141,26 +2141,15 @@ def set_user_note(username, server_id, note):
     db.commit()
 
 
-# Auto-lock (x): per-user idle timeout, minutes. Stored in meta as
-# 'idle_timeout_<username>' — no new table, survives DB backups
-# like every other meta value. Default 30, choices 0 (Off) / 15 / 30
-# / 60 — 0 means never lock (v6.2.28 W1, item 4, his 20:49 order).
-IDLE_TIMEOUT_CHOICES = (0, 15, 30, 60)
-IDLE_TIMEOUT_DEFAULT = 30
-
-
-def get_idle_timeout_minutes(username):
-    try:
-        raw = meta_get("idle_timeout_%s" % username)
-        val = int(raw) if raw is not None else IDLE_TIMEOUT_DEFAULT
-    except (TypeError, ValueError):
-        val = IDLE_TIMEOUT_DEFAULT
-    return val if val in IDLE_TIMEOUT_CHOICES else IDLE_TIMEOUT_DEFAULT
-
-
-def set_idle_timeout_minutes(username, minutes):
-    meta_set("idle_timeout_%s" % username, str(int(minutes)))
-
+# v6.2.48: auto-lock is REMOVED entirely (user order 2026-12-06).
+# The per-user idle timeout (get/set_idle_timeout_minutes,
+# IDLE_TIMEOUT_CHOICES, the /api/me/auto-lock endpoint and the
+# server-side idle enforcement in login_required) is gone: the
+# 15-minute idle logout was killing the dashboard's 60s
+# auto-refresh, so reseller keys piled up unseen for hours and
+# landed on the wrong day. Sessions now stay logged in until an
+# explicit logout (or a revoked/unknown token); the session
+# token + session_last_seen bookkeeping below is untouched.
 
 # KHP notice (r) + v6.2.26 (W5, item 18): per-user notices with a
 # recipient picker. The admin notice lives in meta "khp_notice";
@@ -2707,52 +2696,10 @@ def login_required(fn):
                     session["session_last_seen"] = now
         except Exception:  # noqa: BLE001 — a session-store failure
             pass           # must never lock a logged-in user out
-        # v6.2.25 (W4, x): AUTO-LOCK — server-side enforcement on
-        # every request, so the client idle timer is never the only
-        # guard. last_activity is stamped on page loads, non-GET API
-        # calls (real user actions), AND any request carrying the
-        # X-KHP-Active: 1 signal (v6.2.28 W1, item 1 — see below).
-        # The 60s dashboard refresh and the 3s message poll are GETs
-        # and carry NO signal, so they must NOT keep an idle session
-        # alive forever. An expired session is cleared at once — 401
-        # for APIs, login page for pages.
-        # v6.2.28 (W1, item 1): the old rule stamped ONLY page loads
-        # + non-GET calls — but normal panel use (tapping, viewing,
-        # searching, opening Messages) is ALL GETs, so a user actively
-        # USING the panel was locked out for "inactivity" after the
-        # timeout (the 2026-12-02 8:32→8:35 TODAY-bar / SOLD vanishing
-        # and the 8:42 Messages "login required"). The client now
-        # sends X-KHP-Active: 1 on the first fetch after a real tap /
-        # key / touch (see noteUserActivity in app.js) — that stamps
-        # here. Timer-driven GETs never send it, so a walked-away tab
-        # still locks on time. The signal can never resurrect an
-        # already-expired session: the expiry check above runs first,
-        # and a cleared session 401s before this line is reached.
-        try:
-            _timeout = get_idle_timeout_minutes(
-                session.get("username") or "admin")
-        except Exception:  # noqa: BLE001 — a DB hiccup must never
-            _timeout = IDLE_TIMEOUT_DEFAULT  # lock a live session out
-        _now = int(time.time())
-        _last = session.get("last_activity")
-        # v6.2.28 (W1, item 4): timeout 0 = Off — skip the idle
-        # check entirely, never clear the session for inactivity.
-        if _timeout > 0 and _last:
-            try:
-                _idle = _now - int(_last)
-            except (TypeError, ValueError):
-                _idle = 0
-            if _idle > _timeout * 60:
-                session.clear()
-                if request.path.startswith("/api/"):
-                    return jsonify({"ok": False,
-                                    "error": "session expired — "
-                                             "logged out for inactivity"}), 401
-                return redirect(url_for("login"))
-        _active_signal = request.headers.get("X-KHP-Active") == "1"
-        if _active_signal or not (request.path.startswith("/api/") and
-                                  request.method == "GET"):
-            session["last_activity"] = _now
+        # v6.2.48: auto-lock is REMOVED — no idle enforcement here
+        # any more. Sessions end only on explicit logout or a
+        # revoked/unknown token (checked above). The 60s dashboard
+        # refresh is a plain GET and must keep working forever.
         # v6.2.17 (item 3): authenticated API activity stamps the
         # caller's last_seen (throttled to ~1 write/min per user
         # inside _touch_presence). Pages are excluded — only API
@@ -2787,7 +2734,6 @@ def _set_session(user):
     session["username"] = user["username"]
     session["role"] = user["role"]
     session["display_name"] = user["display_name"] or user["username"]
-    session["last_activity"] = int(time.time())
 
 
 @app.before_request
@@ -7557,13 +7503,10 @@ def _clear_typing(db, key, username):
 @login_required
 def api_me():
     u = current_user()
+    # v6.2.48: auto-lock is removed — no idle_timeout_minutes here.
     return jsonify({"ok": True, "username": u["username"],
                     "role": u["role"],
-                    "display_name": _display_of(u["username"]),
-                    # v6.2.25 (W4, x): the caller's auto-lock minutes
-                    # (default 30) — the client idle timer reads it.
-                    "idle_timeout_minutes":
-                        get_idle_timeout_minutes(u["username"])})
+                    "display_name": _display_of(u["username"])})
 
 
 @app.route("/api/me/display-name", methods=["PUT"])
@@ -7692,24 +7635,10 @@ def api_my_server_notes_put():
     return jsonify({"ok": True, "server_id": sid, "note": note})
 
 
-@app.route("/api/me/auto-lock", methods=["PUT"])
-@login_required
-def api_my_auto_lock():
-    """Auto-lock (x): the caller's idle timeout in minutes — one of
-    0 (Off — never lock) / 15 / 30 / 60. Default 30. Takes effect on
-    the next request (the server enforces it) and on the next client
-    timer arm."""
-    data = request.get_json(force=True, silent=True) or {}
-    try:
-        minutes = int(data.get("minutes"))
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "minutes needed"}), 400
-    if minutes not in IDLE_TIMEOUT_CHOICES:
-        return jsonify({"ok": False,
-                        "error": "minutes must be 0, 15, 30 or 60"}), 400
-    set_idle_timeout_minutes(current_user()["username"], minutes)
-    return jsonify({"ok": True, "idle_timeout_minutes": minutes})
-
+# v6.2.48: the PUT /api/me/auto-lock endpoint is REMOVED with
+# auto-lock (user order 2026-12-06) — the route is gone, so the
+# old client call now 404s instead of changing a setting that no
+# longer exists.
 
 @app.route("/api/notice")
 @login_required
