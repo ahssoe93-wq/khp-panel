@@ -12,31 +12,14 @@ function debounce(fn, ms) {
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
 async function api(path, opts) {
-  // v6.2.28 (W1, item 1): AUTO-LOCK activity signal. A real tap /
-  // key / touch since the last stamped fetch rides as
-  // X-KHP-Active: 1 — the server stamps last_activity for it (see
-  // login_required in app.py). Timer-driven GETs (60s dashboard
-  // refresh, message polls) carry NO signal, so a walked-away tab
-  // still locks on time. The flag clears only once the server has
-  // SEEN the signal (a response arrived); a network failure leaves
-  // it set for the next fetch. The generation guard keeps a tap made
-  // while a fetch is in flight from being lost when that fetch
-  // resolves. (try/catch guards: api() is defined before the signal
-  // state below, and old extraction harnesses may call it without
-  // those bindings — a missing binding must never break a fetch.)
-  let activeGen = 0;
-  try { activeGen = USER_ACTIVE_PENDING ? ACTIVITY_GEN : 0; } catch (e) { activeGen = 0; }
+  // v6.2.48: auto-lock is removed — no X-KHP-Active activity
+  // signal any more. Every fetch is a plain fetch; a 401 still
+  // means the session died (revoked token / server restart) and
+  // shows the re-login bar via onSessionExpired().
   let r;
   try {
-    const o = opts ? Object.assign({}, opts) : {};
-    if (activeGen) {
-      o.headers = Object.assign({}, o.headers || {}, {'X-KHP-Active': '1'});
-    }
-    r = await fetch(path, o);
+    r = await fetch(path, opts || {});
   } catch (e) { throw e; }
-  try {
-    if (activeGen && ACTIVITY_GEN === activeGen) USER_ACTIVE_PENDING = false;
-  } catch (e) {}
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     if (r.status === 401) { try { onSessionExpired(); } catch (e) {} }
@@ -295,18 +278,14 @@ let OV_TODAY_MONEY = null;
 // recipients. The admin notice is first when visible; reseller
 // notices follow, newest first.
 let NOTICES = [];
-// v6.2.25 (W4, x): auto-lock — minutes from /api/me (default 30).
-let IDLE_MINUTES = 30, IDLE_TIMER = null, IDLE_BOUND = false;
-// v6.2.28 (W1, item 1): AUTO-LOCK activity signal — see
-// noteUserActivity() by armIdleTimer. USER_ACTIVE_PENDING is set by
-// a real tap/key/touch and consumed by the next fetch (api() sends
-// X-KHP-Active: 1 with it); ACTIVITY_GEN keeps a tap made while a
-// fetch is in flight from being lost. ACTIVITY_PING_TIMER is the
-// one-shot fallback ping for pages with no periodic fetch (server
-// page). SESSION_EXPIRED is set once on the first 401 — the
-// dashboard keeps its last-known data and shows the re-login bar.
-let USER_ACTIVE_PENDING = false, ACTIVITY_GEN = 0, ACTIVITY_PING_TIMER = null;
-let ACTIVITY_PING_MS = 30000; // one ping per tap-burst at most
+// v6.2.48: auto-lock is REMOVED entirely (user order 2026-12-06).
+// The idle timer (IDLE_MINUTES / IDLE_TIMER / IDLE_BOUND,
+// armIdleTimer, ensureAutoLock, setAutoLockPill, saveAutoLock) and
+// the v6.2.28 activity signal (noteUserActivity, X-KHP-Active) are
+// gone. The dashboard stays logged in and its 60s auto-refresh
+// keeps running while the page is open. SESSION_EXPIRED is set
+// once on the first 401 — the dashboard keeps its last-known data
+// and shows the re-login bar.
 let SESSION_EXPIRED = false;
 // v6.2.25 (W4, k): the canonical channel name as the server
 // rendered it, so clearing a per-user channel label restores it.
@@ -565,7 +544,6 @@ async function loadDashboard(force) {
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
-    const lockP = ensureAutoLock().catch(() => null); // v6.2.25 (W4, x)
     const sj = await api('/api/servers');
     SERVERS = sj.servers;
     IS_ADMIN = sj.role === 'admin';
@@ -602,13 +580,12 @@ async function loadDashboard(force) {
     // them to the stale list while the fetch was in flight).
     await salesP;
     applySalesToServers();
-    // v6.2.25 (W4, k/r/x): labels landed in parallel — the server
+    // v6.2.25 (W4, k/r): labels landed in parallel — the server
     // rows re-render with the caller's own names now that MY_LABELS
     // is filled (the early render above used canonical names).
     // (v6.2.26 item 5: the per-user notes (w) are gone.)
     await labelsP;
     await noticeP;
-    await lockP;
     renderNotice();
     // v6.2.22 (W2): the moved-keys set landed in parallel too —
     // apply it and re-render so the MOVED KEYS bars get their
@@ -638,13 +615,12 @@ async function loadDashboard(force) {
    touch the DOM when the HTML actually changed. */
 async function refreshDashboardQuiet() {
   if (!document.getElementById('server-list')) return; // not on dashboard
-  // v6.2.25 (W4, k/x): the snapshot-restore path never runs
-  // loadDashboard, so labels + the auto-lock timer arm here too.
+  // v6.2.25 (W4, k): the snapshot-restore path never runs
+  // loadDashboard, so labels load here too.
   // v6.2.34 (W2, item 2): labels are AWAITED below and land before
   // the single end-of-tick render (was: a second renderServers in
   // a .then when the labels landed).
   const labelsP = loadMyLabelsAndNotes().catch(() => null);
-  ensureAutoLock().catch(() => {});
   try {
     const healthP = api('/api/health').catch(() => null);
     const ovP = fetchOverviewWithRetry();
@@ -2111,59 +2087,9 @@ function renderTodayMoneyBox() {
    in reseller Settings (templates/reseller_settings.html,
    sendContactKHP()) is untouched — the Messages thread with KHP
    stays. */
-/* (x) AUTO-LOCK — client-side idle timer. Real user activity only
-   (tap / key / touch) resets it; the 60s dashboard refresh and the
-   message poll do NOT, or an open dashboard would never lock. The
-   server enforces the same timeout on the next request, so the
-   timer is never the only guard. */
-function armIdleTimer() {
-  if (IDLE_TIMER) { clearTimeout(IDLE_TIMER); IDLE_TIMER = null; }
-  // v6.2.28 (W1, item 4): 0 = Off — never lock, so no timer at all.
-  // (The tap listeners below still bind when the timer is armed
-  // again later, e.g. after the user re-enables auto-lock.)
-  if (!IDLE_MINUTES) return;
-  const mins = IDLE_MINUTES;
-  IDLE_TIMER = setTimeout(function () {
-    // v6.2.29 (W2, item 9): an auto-lock logout is still a logout —
-    // the next login starts all-closed.
-    try { resetDashboardCollapseState(); } catch (e) {}
-    try { location.href = '/logout'; } catch (e) { /* already gone */ }
-  }, mins * 60 * 1000);
-  if (!IDLE_BOUND) {
-    IDLE_BOUND = true;
-    ['click', 'keydown', 'touchstart'].forEach(ev =>
-      document.addEventListener(ev, function () {
-        if (IDLE_TIMER) { clearTimeout(IDLE_TIMER); IDLE_TIMER = null; }
-        armIdleTimer();
-        noteUserActivity(); // v6.2.28 (W1): the tap also arms the server stamp
-      }, {passive: true}));
-  }
-}
-/* v6.2.28 (W1, item 1): AUTO-LOCK activity signal. A tap / key /
-   touch means the user is USING the panel — the next fetch carries
-   X-KHP-Active: 1 so the server stamps last_activity (the old rule
-   stamped only page loads + POSTs, so active GET-only use locked
-   the user out after the timeout — the 2026-12-02 8:32→8:35
-   TODAY-bar / SOLD vanishing and the 8:42 Messages "login
-   required"). The flag is consumed by the next fetch (see api());
-   pages with no periodic fetch (server page) get one lightweight
-   /api/me ping 30s after the tap if no fetch consumed the flag
-   first. One ping per tap-burst at most — a walked-away tab never
-   pings, its timer GETs carry no signal, and it still locks. */
-function noteUserActivity() {
-  if (SESSION_EXPIRED) return;
-  USER_ACTIVE_PENDING = true;
-  ACTIVITY_GEN++;
-  scheduleActivityPing();
-}
-function scheduleActivityPing() {
-  if (ACTIVITY_PING_TIMER) return;
-  ACTIVITY_PING_TIMER = setTimeout(function () {
-    ACTIVITY_PING_TIMER = null;
-    if (!USER_ACTIVE_PENDING || SESSION_EXPIRED) return;
-    api('/api/me').catch(() => {}); // stamps the server; consumes the flag
-  }, ACTIVITY_PING_MS);
-}
+/* v6.2.48: auto-lock is REMOVED entirely (user order 2026-12-06).
+   armIdleTimer, noteUserActivity and scheduleActivityPing are gone
+   with it — no idle logout, no X-KHP-Active activity signal. */
 /* v6.2.28 (W1): the session died server-side (401) — never blank
    the dashboard over it. Stop the timers hammering a dead session
    and show a sticky re-login bar; the last-known bar + badges stay
@@ -2178,7 +2104,7 @@ function onSessionExpired() {
     if (document && document.body && !document.getElementById('session-expired-bar')) {
       const d = document.createElement('div');
       d.id = 'session-expired-bar';
-      d.innerHTML = '<span>Session expired — logged out for inactivity.</span>' +
+      d.innerHTML = '<span>Session expired.</span>' +
         '<button type="button" class="btn" onclick="location.href=\'/login\'">Log in again</button>';
       d.style.cssText = 'position:sticky;top:0;z-index:9999;background:#dc2626;color:#fff;' +
         'padding:10px 12px;font-weight:700;display:flex;gap:10px;align-items:center;' +
@@ -2187,38 +2113,9 @@ function onSessionExpired() {
     }
   } catch (e) {}
 }
-async function ensureAutoLock() {
-  try {
-    const j = await api('/api/me');
-    // v6.2.28 (W1, item 4): 0 = Off is a real value — a plain
-    // truthiness check would drop it and leave the 30 default.
-    if (typeof j.idle_timeout_minutes === 'number') IDLE_MINUTES = j.idle_timeout_minutes;
-  } catch (e) { /* keep the 30-minute default */ }
-  armIdleTimer();
-  const pills = document.querySelectorAll('.auto-lock-pill');
-  pills.forEach(p => p.classList.toggle(
-    'sel', parseInt(p.dataset.minutes, 10) === IDLE_MINUTES));
-}
-function setAutoLockPill(minutes) {
-  IDLE_MINUTES = minutes;
-  document.querySelectorAll('.auto-lock-pill').forEach(p =>
-    p.classList.toggle('sel', parseInt(p.dataset.minutes, 10) === minutes));
-}
-async function saveAutoLock() {
-  const msg = document.getElementById('autolock-msg');
-  try {
-    const j = await api('/api/me/auto-lock', {
-      method: 'PUT', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({minutes: IDLE_MINUTES})});
-    // v6.2.28 (W1, item 4): 0 = Off is a real value — `||` would drop it.
-    if (typeof j.idle_timeout_minutes === 'number') IDLE_MINUTES = j.idle_timeout_minutes;
-    armIdleTimer();
-    if (msg) msg.textContent = IDLE_MINUTES === 0
-      ? 'Auto-lock saved: Off — never logs out automatically.'
-      : 'Auto-lock saved: ' + IDLE_MINUTES + ' minutes.';
-    toast('Auto-lock saved');
-  } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
-}
+/* v6.2.48: ensureAutoLock / setAutoLockPill / saveAutoLock are
+   REMOVED with auto-lock (user order 2026-12-06) — there is no
+   idle timeout left to read, pick or save. */
 /* v6.2.26 (W5, item 18): the notice recipient picker — the
    writer's can_message contacts (from /api/messages/peers) + an
    All row. All ticks every contact; unticking one unticks All.
@@ -3049,14 +2946,15 @@ async function renderMsgThreads() {
     // The sig is cleared with the error, so the next successful
     // refresh always re-renders — even when the data is unchanged.
     MSG_THREADS_SIG = '';
-    // v6.2.28 (W1, item 1): a 401 here is the auto-lock ("login
-    // required" / "session expired") — the user never logged out,
-    // so offer re-login instead of a dead error. Any other failure
-    // keeps the old message (and the last good list stays visible
-    // until this point — innerHTML is only touched now).
+    // v6.2.48: a 401 here means the session died server-side
+    // ("login required" / "session expired") — the user never
+    // logged out, so offer re-login instead of a dead error. Any
+    // other failure keeps the old message (and the last good list
+    // stays visible until this point — innerHTML is only touched
+    // now).
     const authErr = /login required|session expired|session revoked/i.test(lastErr.message || '');
     list.innerHTML = authErr
-      ? '<div class="msg-empty">Session expired — logged out for inactivity.<br><button type="button" class="btn block" onclick="location.href=\'/login\'">Log in again</button></div>'
+      ? '<div class="msg-empty">Session expired.<br><button type="button" class="btn block" onclick="location.href=\'/login\'">Log in again</button></div>'
       : '<div class="msg-empty">Could not load messages: ' + esc(lastErr.message) + '</div>';
     return;
   }
@@ -4320,8 +4218,6 @@ async function initResellerSettings() {
   } catch (e) { /* name stays blank on a failed load */ }
   // v6.2.25 (W4, k): the per-user server-names editor.
   loadMyServerNames();
-  // v6.2.25 (W4, x): auto-lock pills show the caller's minutes.
-  ensureAutoLock().catch(() => {});
   const wrap = document.getElementById('rs-presets');
   if (wrap) {
     try {
@@ -5249,8 +5145,8 @@ function collapseAllDashboardSections() {
    was open at logout, after login everything starts closed — the
    collapse keys in localStorage AND the expanded set in the
    sessionStorage snapshot (khp_nav_cache_v3) are reset, so no open
-   state survives logout. Called from the Logout link (base.html),
-   the auto-lock logout, and the login page itself (see the
+   state survives logout. Called from the Logout link (base.html)
+   and the login page itself (see the
    login-page block at the end of this file). */
 function resetDashboardCollapseState() {
   try { collapseAllDashboardSections(); } catch (e) {}
@@ -6792,9 +6688,9 @@ async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   bindClientListTap(); // v6.2.25 (item d1), v6.2.27: double-tap refresh
   loadMyPresets();
-  // v6.2.25 (W4, k/x): the caller's own server label replaces
+  // v6.2.25 (W4, k): the caller's own server label replaces
   // the page header name in THEIR panel only (admin keeps the
-  // canonical name); the auto-lock timer arms on this page too.
+  // canonical name).
   // (v6.2.26 item 5: the per-user note card is gone — no
   // loadServerNote() any more; the endpoint stays, dormant.)
   loadMyLabelsAndNotes().then(() => {
@@ -6804,7 +6700,6 @@ async function loadServerPage() {
       if (first) first.textContent = MY_LABELS.servers[SERVER_ID];
     }
   }).catch(() => {});
-  ensureAutoLock().catch(() => {});
   // v6.2.22 (W3, K1): NO /api/health scan on the server page any
   // more — it scanned ALL servers (up to ~8s cold) on every visit
   // just for this page's header, and held a second gunicorn worker
@@ -8264,7 +8159,7 @@ armBackGuard(); // first guard entry, on top of the loaded page
 /* v6.2.10 (item 6): Settings opens on BUTTONS first — six menu
    buttons, one section at a time; the Back arrow on every section
    returns to the menu. */
-const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'auto-lock', 'update', 'stats']; // v6.2.25 (W3 security; W4 r/x: notice + auto-lock; W5 p: update); v6.2.27 (item 9b): stats
+const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'update', 'stats']; // v6.2.25 (W3 security; W4 r: notice; W5 p: update); v6.2.27 (item 9b): stats; v6.2.48: 'auto-lock' removed with auto-lock
 function showSettingsMenu() {
   SET_SECTIONS.forEach(n => {
     const s = document.getElementById('set-sec-' + n);
@@ -8403,10 +8298,10 @@ function settingsListHtml(servers) {
   }).join('');
 }
 async function loadSettings() {
-  // v6.2.25 (W4, r/x): the admin notice editor + auto-lock pills
-  // load with the Settings page (both are admin-only sections).
+  // v6.2.25 (W4, r): the admin notice editor loads with the
+  // Settings page (admin-only section). v6.2.48: auto-lock is
+  // removed, so no auto-lock pills load here any more.
   loadNoticeAdmin();
-  ensureAutoLock().catch(() => {});
   try {
     const j = await api('/api/servers');
     // v4.3: if the server list itself changed (add/remove), the cached
