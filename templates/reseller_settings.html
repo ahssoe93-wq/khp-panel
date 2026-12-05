@@ -71,9 +71,10 @@
   <div class="muted small" id="rs-presets-msg" style="margin-top:8px"></div>
 </div>
 
-{# v6.2.25 (W4, l/x) — BEGIN W4 BLOCK: Contact KHP split in two
+{# v6.2.25 (W4, l) — BEGIN W4 BLOCK: Contact KHP split in two
    (1. Panel thread, as before; 2. Telegram deep link straight to
-   @KHP_CUS_GIFT) + the per-user auto-lock setting. #}
+   @KHP_CUS_GIFT). v6.2.48: the per-user auto-lock card that lived
+   here is REMOVED with auto-lock. #}
 <div class="card" style="margin-bottom:14px">
   <h3 style="margin-bottom:4px">Contact KHP</h3>
   <p class="muted small" style="color:var(--emerald-ink);font-weight:800">1. Panel</p>
@@ -87,21 +88,7 @@
   <p class="muted small" style="color:#38bdf8;font-weight:800">2. Telegram</p>
   <a class="btn block" href="https://t.me/KHP_CUS_GIFT" target="_blank" rel="noopener" style="text-align:center;text-decoration:none">@KHP_CUS_GIFT - t.me/KHP_CUS_GIFT</a>
 </div>
-
-<div class="card">
-  <h3 style="margin-bottom:4px">Auto-lock</h3>
-  <p class="muted small">Log out automatically after this long with no tap or key press. Choose Off to never log out automatically.</p>
-  <div class="chips" id="autolock-pills">
-    <button type="button" class="chip-btn auto-lock-pill" data-minutes="0" onclick="setAutoLockPill(0)">Off</button>
-    <button type="button" class="chip-btn auto-lock-pill" data-minutes="15" onclick="setAutoLockPill(15)">15 minutes</button>
-    <button type="button" class="chip-btn auto-lock-pill" data-minutes="30" onclick="setAutoLockPill(30)">30 minutes</button>
-    <button type="button" class="chip-btn auto-lock-pill" data-minutes="60" onclick="setAutoLockPill(60)">60 minutes</button>
-  </div>
-  <div style="height:10px"></div>
-  <button class="btn block" onclick="saveAutoLock()">Save auto-lock</button>
-  <div class="muted small" id="autolock-msg" style="margin-top:8px"></div>
-</div>
-{# v6.2.25 (W4, l/x) — END W4 BLOCK #}
+{# v6.2.25 (W4, l) — END W4 BLOCK #}
 
 {# v6.2.35 (item 1): the reseller "Login history" card is GONE —
    resellers must not see it at all. (Admin Settings keeps its own
