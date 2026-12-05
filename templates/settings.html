@@ -17,11 +17,11 @@
     <button type="button" class="set-menu-btn set-m-backup" onclick="openSettingsSection('backup')">BACKUP AND CLEAN UP <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-import" onclick="openSettingsSection('import')">IMPORT SERVER IN BULK <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-security" onclick="openSettingsSection('security')">SECURITY <span>›</span></button>
-    {# v6.2.25 (W4, r/x) — BEGIN W4 BLOCK: KHP notice + auto-lock.
-       W3's TFA block (if added here) stays separate; these two
-       sections are independent of it. #}
+    {# v6.2.25 (W4, r) — BEGIN W4 BLOCK: KHP notice.
+       W3's TFA block (if added here) stays separate; this
+       section is independent of it. v6.2.48: the auto-lock
+       button + section are REMOVED with auto-lock. #}
     <button type="button" class="set-menu-btn set-m-notice" onclick="openSettingsSection('notice')">KHP NOTICE <span>›</span></button>
-    <button type="button" class="set-menu-btn set-m-autolock" onclick="openSettingsSection('auto-lock')">AUTO-LOCK <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-update" onclick="openSettingsSection('update')">PANEL UPDATE <span>›</span></button>
     {# v6.2.27 (item 9b): STATS — Resellers online + Keys over 90%
        used, moved off the dashboard. #}
@@ -127,9 +127,10 @@
   </div>
 </div>
 
-{# v6.2.25 (W4, r/x) — BEGIN W4 BLOCK: admin KHP notice + auto-lock
-   sections. Deliberately separate blocks from W3's TFA settings so
-   the coordinator can merge both. #}
+{# v6.2.25 (W4, r) — BEGIN W4 BLOCK: admin KHP notice
+   section. Deliberately separate from W3's TFA settings so
+   the coordinator can merge both. v6.2.48: the auto-lock
+   section that lived here is REMOVED with auto-lock. #}
 <div id="set-sec-notice" class="set-sec" style="display:none">
   <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
   <h2 class="sec">KHP notice</h2>
@@ -149,24 +150,7 @@
     <div class="muted small" id="notice-msg" style="margin-top:8px"></div>
   </div>
 </div>
-
-<div id="set-sec-auto-lock" class="set-sec" style="display:none">
-  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
-  <h2 class="sec">Auto-lock</h2>
-  <div class="card">
-    <p class="muted small">Log out automatically after this long with no tap or key press. The server enforces it too, so closing the tab early is not needed. Choose Off to never log out automatically.</p>
-    <div class="chips" id="autolock-pills">
-      <button type="button" class="chip-btn auto-lock-pill" data-minutes="0" onclick="setAutoLockPill(0)">Off</button>
-      <button type="button" class="chip-btn auto-lock-pill" data-minutes="15" onclick="setAutoLockPill(15)">15 minutes</button>
-      <button type="button" class="chip-btn auto-lock-pill" data-minutes="30" onclick="setAutoLockPill(30)">30 minutes</button>
-      <button type="button" class="chip-btn auto-lock-pill" data-minutes="60" onclick="setAutoLockPill(60)">60 minutes</button>
-    </div>
-    <div style="height:12px"></div>
-    <button class="btn block" onclick="saveAutoLock()">Save auto-lock</button>
-    <div class="muted small" id="autolock-msg" style="margin-top:8px"></div>
-  </div>
-</div>
-{# v6.2.25 (W4, r/x) — END W4 BLOCK #}
+{# v6.2.25 (W4, r) — END W4 BLOCK #}
 
 {# v6.2.29 (item 3): the Panel Update section lived inside
    {% block title %} since v6.2.25, so it rendered inside <head>
