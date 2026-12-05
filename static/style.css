@@ -415,6 +415,15 @@ h2.sec:first-child { margin-top: 0; }
   max-height: 85vh; overflow-y: auto;
 }
 .modal h3 { font-size: 20px; margin-bottom: 8px; }
+/* v6.2.47 (item 3): the "Add key — <server>" header is GREEN like
+   the "Create key" button below it — var(--emerald-ink), the
+   panel's emerald TEXT green: #00ff81 in dark mode (exactly the
+   Create key button's fill) and #00a050 in light mode (the v6.1.18
+   readability rule — #00ff81 text on a white modal is unreadable).
+   #add-modal only — the Bulk Create header is untouched — and the
+   template is shared, so this covers the Add Key form on EVERY
+   server. */
+#add-modal .modal h3 { color: var(--emerald-ink); }
 .linkbox {
   background: var(--surface2);
   border: 1px solid var(--border);
@@ -2007,7 +2016,12 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    the return-memory landing) instead of a full reload. */
 .back-refresh-row { display: flex; gap: 8px; margin-bottom: 12px; }
 .back-refresh-row .back-btn { flex: 1 1 auto; min-width: 0;
-  background: #F59E0B; color: #0F172A; border: 0; text-align: center;
+  /* v6.2.47 (item 4): SAME BLUE as "‹ Back to Home" above
+     (#2563EB, white text — .back-link .main-back-btn, v6.2.26).
+     The orange #F59E0B (v6.2.26 item 6, his pick then) is gone:
+     he ordered the two Back buttons the same blue. Padding,
+     radius and flex are unchanged. */
+  background: #2563EB; color: #fff; border: 0; text-align: center;
   text-decoration: none; padding: 10px 6px; font-size: 15px;
   font-weight: 800; border-radius: 10px; }
 .back-refresh-row .refresh-btn { flex: none; background: transparent;
@@ -2174,7 +2188,12 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    taller than the two-line main so the head keeps the MINE box's
    height. .off dims a dead end (today for ▲, earliest day for ▼). */
 .today-bar-daynav { flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; }
-.today-bar-daybtn { font-size: 14px; font-weight: 800; color: #111827; line-height: 1; padding: 3px 5px; cursor: pointer; }
+/* v6.2.47 (item 1): the ▲▼ day arrows are 18px — the SAME size as
+   the MINE section's ▼ arrow button (.group-h .chev.chev-l1, 18px).
+   Only the glyph grows (was 14px); the pair is still two 24px
+   buttons + 2px gap = 50px, inside the head's 52.75px content, so
+   the head keeps the MINE box's height and nothing moves. */
+.today-bar-daybtn { font-size: 18px; font-weight: 800; color: #111827; line-height: 1; padding: 3px 5px; cursor: pointer; }
 .today-bar-daybtn.off { opacity: .35; cursor: default; }
 .today-bar-seg { white-space: nowrap; }
 /* v6.2.38 (item A): the detail has NO horizontal padding — the
@@ -2309,13 +2328,29 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    10px 12px -> 10px 8px — "▼ -116 mo" renders 85px but the mo track
    was only 80px @360 (5px overflow); the narrower padding gives the
    mo track 88px @360 (3px slack). */
+/* v6.2.47 (item 6): the comparison card spreads its columns across
+   the full width — three EQUAL tracks, label left, keys centred,
+   mo right-aligned at the box's right edge (the approved sample:
+   label at the left edge, keys at the middle, mo at the right edge,
+   so the rows fill the box instead of leaving empty space on the
+   right). The old fixed tracks (76px label / 100px keys) left the
+   mo column starting mid-box. Equal thirds keep every row's
+   columns aligned; the Change row's cells ride the same tracks
+   (nth-child rules below cover both the value spans and the
+   .tvy-change-* cells). Worst case at 360px (inner ~296px, ~98px
+   per track): "▼ -116 mo" ~85px and "▲ +123 keys" ~110px — a
+   3-digit keys delta can paint a few px past its track, as it
+   already could in the old 100px track; the mo track never
+   collides with it (opposite ends). */
 .summary-date-table { background: #2D3748; border-radius: 10px;
   padding: 10px 8px; margin-bottom: 10px; }
 .summary-date-row { display: grid;
-  grid-template-columns: 76px 100px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px; align-items: baseline; padding: 4px 0;
   font-size: 15px; font-weight: 700; }
 .summary-date-row span { white-space: nowrap; }
+.summary-date-row > :nth-child(2) { text-align: center; }
+.summary-date-row > :nth-child(3) { text-align: right; }
 .summary-date-label { color: #fff; }
 .summary-date-keys { color: #22D3EE; }
 .summary-date-mo { color: #22D3EE; }
@@ -2368,11 +2403,14 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .summary-total-chip { flex: 1 1 0; min-width: 0; background: #15803D; color: #fff;
   border-radius: 8px; padding: 8px 4px; text-align: center;
   font-size: 14px; font-weight: 800; white-space: nowrap; }
-/* Day navigation ‹ Dec 3 › — inside the bar, main view and drill-in. */
+/* Day navigation ‹ Dec 3 › — inside the bar, main view and drill-in.
+   v6.2.47 (item 1): the ‹ › arrows are 18px — the SAME size as the
+   MINE section's ▼ arrow button (.group-h .chev.chev-l1, 18px).
+   Position unchanged, only the glyph size. */
 .summary-daynav { display: flex; align-items: center; justify-content: center;
   gap: 20px; padding: 10px 0 2px; color: #fff; }
 .summary-daynav-date { font-size: 17px; font-weight: 800; }
-.summary-nav { background: none; border: 0; color: #fff; font-size: 22px;
+.summary-nav { background: none; border: 0; color: #fff; font-size: 18px;
   font-weight: 800; line-height: 1; padding: 2px 8px; cursor: pointer; }
 .summary-nav.off { opacity: .35; cursor: default; }
 /* Drill-in: buyer rows "1. Name — Time — 1M — SG ›" (time = the
@@ -2600,14 +2638,18 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .reseller-sold-arrow { width: 26px; height: 26px; justify-self: center;
   display: flex; align-items: center; justify-content: center;
   background: #111827; border: 0; border-radius: 50%; color: #fff;
-  font-size: 16px; font-weight: 800; line-height: 1; padding: 0; cursor: pointer; }
+  /* v6.2.47 (item 1): the ‹ › glyph is 18px — the SAME size as the
+     MINE section's ▼ arrow button (.group-h .chev.chev-l1, 18px).
+     The dark circle stays 26px (24px at phone width) and the
+     arrows stay exactly where they are; only the glyph grows. */
+  font-size: 18px; font-weight: 800; line-height: 1; padding: 0; cursor: pointer; }
 .reseller-sold-arrow.off { opacity: .35; cursor: default; }
 @media (max-width: 560px) {
   /* 360px phone: title stays 16px (was 14px), pills 13px, arrows
      24px — the head row stays on ONE line (see fit math above). */
   .reseller-sold-box { padding: 10px 10px 12px; column-gap: 4px; }
   .reseller-sold-title { font-size: 16px; }
-  .reseller-sold-arrow { width: 24px; height: 24px; font-size: 15px; }
+  .reseller-sold-arrow { width: 24px; height: 24px; font-size: 18px; }
   .reseller-sold-keys, .reseller-sold-mo { font-size: 13px; padding: 4px 8px; }
   .reseller-sold-money { font-size: 19px; }
   .reseller-sold-change { font-size: 15px; }
@@ -2660,12 +2702,21 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    + the money (gold, right) on one row. The word TOTAL is gone. */
 .summary-drill-daynav { display: flex; align-items: center; gap: 10px;
   color: #FDE047; font-size: 17px; font-weight: 800; white-space: nowrap; }
+/* v6.2.47 (item 1): the ‹ › arrows are 18px — the SAME size as the
+   MINE section's ▼ arrow button (.group-h .chev.chev-l1, 18px).
+   Position unchanged, only the glyph size. */
 .summary-drill-navbtn { background: none; border: 0; color: #FDE047;
-  font-size: 22px; font-weight: 800; line-height: 1; padding: 2px 6px; cursor: pointer; }
+  font-size: 18px; font-weight: 800; line-height: 1; padding: 2px 6px; cursor: pointer; }
 .summary-drill-navbtn.off { opacity: .35; cursor: default; }
 .summary-drill-daynav-date { white-space: nowrap; }
 .summary-drill-backrow { display: flex; align-items: center;
   justify-content: space-between; gap: 10px; margin-top: 10px; }
+/* v6.2.47 (item 2): the EMPTY MIDDLE of the Back row — the span
+   between the "< Back" pill and the money — taps like "< Back".
+   flex: 1 absorbs the free space, so the pill stays left and the
+   money stays right; the row's layout is identical, only the
+   empty area becomes a Back tap target. */
+.summary-drill-backmid { flex: 1 1 auto; min-width: 0; align-self: stretch; cursor: pointer; }
 .summary-drill-backpill { background: #BFFF00; color: #111827; border: 0;
   border-radius: 999px; padding: 8px 16px; font-size: 15px; font-weight: 800;
   cursor: pointer; white-space: nowrap; }
@@ -2678,7 +2729,7 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    and chips are unaffected. */
 @media (max-width: 560px) {
   .summary-drill-daynav { font-size: 16px; gap: 8px; }
-  .summary-drill-navbtn { font-size: 20px; padding: 2px 4px; }
+  .summary-drill-navbtn { font-size: 18px; padding: 2px 4px; }
   .summary-drill-total-nums { font-size: 16px; }
 }
 /* (D2) The "Change" label takes the colour of its values (red when
