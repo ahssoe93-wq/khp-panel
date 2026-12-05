@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.45"
+APP_VERSION = "6.2.46"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -183,33 +183,67 @@ def server_identity(server):
                                server.get("admin_user", ""), pw)
 
 
+# v6.2.46: the user's Dec 4 tag rule, re-checked against the live backup
+# (2026-12-05). ONE canonical place that decides which seller a key name
+# proves — the sold scan, the stage cleanup and the first-seen filter all
+# read it, so the three paths can never disagree again.
+#   SBH anywhere in the name -> sbh04
+#   "WWW" anywhere (any case) or a "ထိW" suffix -> www93
+#   "X-" prefix, or an "end" suffix ON TH-XI ONLY -> xxx09
+#   anything else -> None (untagged; the panel genuinely can't tell)
+# Two traps the live data proved (see SPEC-v6246):
+#   * a bare trailing "w" is NOT a WWW tag — "MaMaSaw", "ZawZaw", "Saw",
+#     "KhineZaw", "PSW" are STH/MK keys. Only "www" (three w's, any case)
+#     or "ထိW" counts. ("PinGoSlayWithww" has "ww", not "www" — untagged.)
+#   * an "end" suffix is a Marzban date marker ("Name-D.M.YYYYend") that
+#     STH/MT use on their OWN servers too — it only marks X on TH-XI.
+#     ("X__5_1_2027" is the admin's customer named X — the hyphen matters.)
+# Precedence when a name matches two tags: SBH, then WWW, then X.
+def tag_owner_for_name(name, th_xi=False):
+    n = name or ""
+    if "SBH" in n:
+        return "sbh04"
+    u = n.upper()
+    if "WWW" in u or n.endswith("ထိW") or n.endswith("ထိw"):
+        return "www93"
+    if n.startswith("X-"):
+        return "xxx09"
+    if th_xi and u.endswith("END"):
+        return "xxx09"
+    return None
+
+
+def _is_th_xi_entry(server):
+    """True when this server entry is on the TH-XI shared backend
+    (http://th-xi.giize.com:8001, Marzban) — the only backend where a
+    bare 'end' date suffix marks an X key (v6.2.46)."""
+    return ((server or {}).get("type") == "marzban"
+            and "th-xi.giize.com" in ((server or {}).get("base_url") or ""))
+
+
 # v6.2.15 (item 1): key-name prefixes that prove which seller a key
 # belongs to — from the live naming on the shared servers. Other
 # resellers have no reliable prefix, so their orphaned rows stay put
 # until an admin entry re-adds the backend (admin takes everything).
-def name_matches_owner(name, owner):
+def name_matches_owner(name, owner, th_xi=False):
     if owner == "admin":
         return True
-    if owner == "xxx09":
-        return (name or "").startswith("X-")
-    if owner == "sbh04":
-        return (name or "").startswith("SBH")
-    if owner == "www93":
-        return "WWW" in (name or "") or (name or "").endswith("ထိW")
-    return False
+    return tag_owner_for_name(name, th_xi=th_xi) == owner
 
 
-def owner_name_filter_sql(owner):
+def owner_name_filter_sql(owner, th_xi=False):
     """(fragment, params) for a WHERE clause matching this owner's
     keys, or (None, ()) for admin (everything)."""
     if owner == "admin":
         return None, ()
     if owner == "xxx09":
+        if th_xi:
+            return ("(name LIKE 'X-%' OR name LIKE '%end')", ())
         return "name LIKE 'X-%'", ()
     if owner == "sbh04":
-        return "name LIKE 'SBH%'", ()
+        return "name LIKE '%SBH%'", ()
     if owner == "www93":
-        return "(name LIKE '%WWW%' OR name LIKE '%ထိW')", ()
+        return ("(name LIKE '%WWW%' OR name LIKE '%ထိW')", ())
     return "1=0", ()
 
 
@@ -221,7 +255,11 @@ def adopt_orphaned_rows(db, new_server_id, owner, identity):
     (INSERT OR IGNORE); the DELETE only removes rows that now exist
     under the new entry, so other owners' rows stay orphaned for
     their own adoption. Returns (keys_moved, seen_moved)."""
-    filt, params = owner_name_filter_sql(owner)
+    try:
+        _th_xi = _is_th_xi_entry(get_server(new_server_id) or {})
+    except Exception:  # noqa: BLE001
+        _th_xi = False
+    filt, params = owner_name_filter_sql(owner, th_xi=_th_xi)
     moved_keys = moved_seen = 0
     tombstones = [r[0] for r in db.execute(
         "SELECT server_id FROM deleted_servers WHERE identity=?",
@@ -433,7 +471,8 @@ def auto_add_peer_entries(server_id):
         detected = set()
         for n in names:
             for owner in ("xxx09", "sbh04", "www93"):
-                if name_matches_owner(n, owner):
+                if name_matches_owner(n, owner,
+                                      th_xi=_is_th_xi_entry(server)):
                     detected.add(owner)
         for owner in sorted(detected):
             if owner == server["owner"] or owner in covered:
@@ -1677,9 +1716,14 @@ def ensure_first_seen(server_id, live_names):
     if _owner != "admin":
         _resellers = ("xxx09", "sbh04", "www93", "sth28", "mk10",
                       "mt95")
+        try:
+            _th_xi = _is_th_xi_entry(get_server(server_id) or {})
+        except Exception:  # noqa: BLE001
+            _th_xi = False
         live = {n for n in live
-                if name_matches_owner(n, _owner) or not any(
-                    name_matches_owner(n, o) for o in _resellers
+                if name_matches_owner(n, _owner, th_xi=_th_xi) or not any(
+                    name_matches_owner(n, o, th_xi=_th_xi)
+                    for o in _resellers
                     if o != _owner)}
     # v6.2.9: first_seen is ONLY for keys this panel did NOT create —
     # panel-created keys are tracked in panel_keys (incl. swaps, which
@@ -1802,6 +1846,40 @@ def sold_payload(buyers, today, owner=None):
 _SOLD_LEDGER_LOCK = threading.Lock()
 
 
+def clean_misattributed_stage_rows(db=None):
+    """v6.2.46: delete sold_stage rows whose key-name tag proves a
+    different owner than the row's owner (e.g. a WWW-tagged key staged
+    under admin/sbh04/xxx09 — the Dec 5 leak: LoveLay 4x, KwayKway 3x).
+    Runs BEFORE the freeze inside stage_and_freeze_sold, on every
+    complete overview scan, so a leaked day is repaired before midnight
+    books it into the ledger. Idempotent: once the fixed scan re-stages
+    correctly there is nothing left to delete. Only deletes rows the
+    tag rule PROVES wrong (a reseller tag != row owner); untagged rows
+    are never touched — the panel can't tell whose they are — and
+    sold_ledger is never touched (a frozen day is FINAL). The right
+    owner's row, when staged, stays; when it isn't staged yet, the
+    23:58 recount re-stages it before the freeze. Returns the number
+    of rows deleted. Does NOT commit — the caller owns the transaction.
+    """
+    db = db or get_db()
+    th_ids = {r[0] for r in db.execute(
+        "SELECT id FROM servers WHERE type='marzban' "
+        "AND base_url LIKE '%th-xi.giize.com%'").fetchall()}
+    doomed = []
+    for r in db.execute(
+            "SELECT sale_date, owner, server_id, name FROM sold_stage"):
+        t = tag_owner_for_name(r["name"],
+                               th_xi=r["server_id"] in th_ids)
+        if t and t != r["owner"]:
+            doomed.append((r["sale_date"], r["owner"],
+                           r["server_id"], r["name"]))
+    for d, o, sid, n in doomed:
+        db.execute(
+            "DELETE FROM sold_stage WHERE sale_date=? AND owner=? "
+            "AND server_id=? AND name=?", (d, o, sid, n))
+    return len(doomed)
+
+
 def stage_and_freeze_sold(sold_rows, today):
     """Freeze each day's sold list at midnight as it stands live in
     the panel — the user's closing total (ပိတ်စာရင်း, 2026-11-30
@@ -1820,6 +1898,9 @@ def stage_and_freeze_sold(sold_rows, today):
     with _SOLD_LEDGER_LOCK:
         db = get_db()
         today_iso = today.isoformat()
+        # v6.2.46: repair any misattributed staged rows BEFORE the
+        # freeze below books them into the ledger.
+        clean_misattributed_stage_rows(db)
         for (d,) in db.execute(
                 "SELECT DISTINCT sale_date FROM sold_stage "
                 "WHERE sale_date < ?", (today_iso,)).fetchall():
@@ -5000,6 +5081,17 @@ def _compute_overview_payload():
     # so the caller's own box / history / ledger behave exactly as
     # before.
     sold_by_owner_rows = {}
+    # v6.2.46: TAG-FIRST attribution. A tagged key is appended ONCE
+    # per backend, to its TAG owner's bucket — never once per entry.
+    # _sold_tagged_seen keys (backend, name); _backend_owner_entry
+    # maps (backend, owner) -> that owner's entry on the backend, so
+    # a row bucketed to the tag owner points at the tag owner's entry
+    # (the buyer tap jumps to a server the owner can actually open).
+    _sold_tagged_seen = set()
+    _backend_owner_entry = {}
+    for _s in servers:
+        _backend_owner_entry.setdefault(
+            (backend_key(_s), _s["owner"]), _s)
 
     def scan(full):
         # v6.2.12: this runs once per BACKEND (see backends below),
@@ -5217,17 +5309,37 @@ def _compute_overview_payload():
                 # day's money prices from the owner's OWN per-protocol
                 # preset (see _price_for_row) — a VLESS row carries
                 # its GB, an Outline / Marzban row carries none.
+                # v6.2.46: TAG FIRST. A name carrying a seller's tag
+                # belongs to that seller ONLY — once per backend, in
+                # the tag owner's bucket, even when the panel created
+                # it on another entry (an 'add' row never overrides
+                # a tag). Untagged names keep the entry owner: the
+                # panel genuinely can't tell whose they are, so they
+                # still count per entry, as before.
                 _proto, _gb = _sold_proto_gb(full["type"], c)
+                _tag_owner = tag_owner_for_name(
+                    c["name"], th_xi=_is_th_xi_entry(full))
+                if _tag_owner is not None:
+                    _bk = backend_key(full)
+                    if (_bk, c["name"]) in _sold_tagged_seen:
+                        continue
+                    _sold_tagged_seen.add((_bk, c["name"]))
+                    _bucket_owner = _tag_owner
+                    _row_entry = _backend_owner_entry.get(
+                        (_bk, _tag_owner)) or full
+                else:
+                    _bucket_owner = full["owner"]
+                    _row_entry = full
                 sold_by_owner_rows.setdefault(
-                    full["owner"], []).append({
+                    _bucket_owner, []).append({
                     "name": strip_key_date(c["name"]),
                     "months": months,
                     "country": full["country"],
-                    "server": full["name"],
+                    "server": _row_entry["name"],
                     # v6.2.10 (item 3): tapping a buyer jumps to
                     # their key — the box needs the server id and
                     # the FULL (unstripped) key name.
-                    "server_id": full["id"],
+                    "server_id": _row_entry["id"],
                     "key": c["name"],
                     "created_at": created,
                     "protocol": _proto,
@@ -5265,10 +5377,24 @@ def _compute_overview_payload():
                 # destination server now — take its protocol/GB from
                 # the live copy in _scan_by_name (best effort; a
                 # missing entry prices by the months-only fallback).
+                # v6.2.46: TAG FIRST here too — a moved tagged key
+                # keeps counting for its tag owner (once per backend,
+                # via _sold_tagged_seen, so two entries of one shared
+                # backend can't book the same moved sale twice).
                 _rproto, _rgb = _scan_by_name.get(
                     m["key_name"], ("", None))
+                _m_tag = tag_owner_for_name(
+                    m["key_name"], th_xi=_is_th_xi_entry(full))
+                if _m_tag is not None:
+                    _m_bk = backend_key(full)
+                    if (_m_bk, m["key_name"]) in _sold_tagged_seen:
+                        continue
+                    _sold_tagged_seen.add((_m_bk, m["key_name"]))
+                    _m_bucket = _m_tag
+                else:
+                    _m_bucket = full["owner"]
                 sold_by_owner_rows.setdefault(
-                    full["owner"], []).append({
+                    _m_bucket, []).append({
                     "name": strip_key_date(m["key_name"]),
                     "months": m["months"],
                     "country": full["country"],
