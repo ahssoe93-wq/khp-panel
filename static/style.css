@@ -2319,17 +2319,20 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .summary-date-label { color: #fff; }
 .summary-date-keys { color: #22D3EE; }
 .summary-date-mo { color: #22D3EE; }
-/* One line per owner, name → keys → mo → money, in FIXED grid
-   tracks (v6.2.37) so every row's columns start at the same x.
-   Clear vertical spacing between rows — rows never stick
+/* One line per owner, name → keys → mo → money → mo Change, in
+   FIXED grid tracks (v6.2.37) so every row's columns start at the
+   same x. Clear vertical spacing between rows — rows never stick
    together. Tappable: opens that owner's drill-in. v6.2.30
    (items 1/2): each row is a dark card #1E293B; v6.2.37 (W2,
    item 5): fixed tracks (name 48px, keys 80px, mo 68px, money
    the flexible 4th track, left-aligned) so every row's columns
    start at the same x, and the keys/mo spans never wrap either.
-   Money is GOLD #FDE047 (sample). */
+   Money is GOLD #FDE047 (sample). v6.2.42: a 5th FIXED track
+   (52px) carries the mo Change at the row's right edge,
+   right-aligned — "▼ -105" renders 47.1px at 13px DejaVu Bold,
+   so 52px holds any 3-digit delta with ~5px slack. */
 .summary-rows { margin-top: 6px; display: flex; flex-direction: column; gap: 8px; }
-.summary-row { display: grid; grid-template-columns: 48px 80px 68px minmax(0, 1fr);
+.summary-row { display: grid; grid-template-columns: 48px 80px 68px minmax(0, 1fr) 52px;
   align-items: baseline; gap: 8px; padding: 10px 12px; cursor: pointer;
   background: #1E293B; border-radius: 10px;
   color: #fff; font-size: 15px; font-weight: 700; }
@@ -2341,6 +2344,14 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    gold #FDE047, 15px bold, nowrap. */
 .summary-money { text-align: left; font-size: 15px; font-weight: 800; color: #FDE047;
   white-space: nowrap; }
+/* v6.2.42: mo Change — the 5th fixed track at the row's right edge,
+   right-aligned so every row's change sits at the same x; 13px bold
+   like the sample. Up reuses the date table's green (.tvy-change-up),
+   down its red (.tvy-change-down); zero (±0) and unknown (—) are
+   muted grey #94A3B8 — never white, so "no change" never reads as
+   the date table's white zero. */
+.summary-change { font-size: 13px; font-weight: 800; text-align: right; white-space: nowrap; }
+.summary-change-zero { color: #94A3B8; }
 /* TOTAL green block (v6.2.30 item 3): headline row TOTAL (left,
    bright green) + "N keys • N mo" (right, white), then the
    breakdown as separate chips — one lighter-green #15803D pill
@@ -2420,8 +2431,21 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
      10px -> 10px 6px, gap 6px -> 4px, tracks 40/80/68 -> 38/76/64,
      so the money track is 94px @360 (91px text + 3px slack).
      The narrower tracks still fit the real renders: "177 keys" 72px
-     @14px vs 76px, "180 mo" 60px vs 64px, "SBH" 32px vs 38px. */
-  .summary-row { grid-template-columns: 38px 76px 64px minmax(0, 1fr); gap: 4px;
+     @14px vs 76px, "180 mo" 60px vs 64px, "SBH" 32px vs 38px.
+     v6.2.42: a 5th FIXED track (52px) carries the mo Change at the
+     row's right edge — one more 4px gap, so the money track is
+     70px @360 (row 328 wide − 12 row padding − 230 fixed − 16 gaps).
+     That OVERFLOWS at 360: the widest real money, "275,000 Ks",
+     renders 94.1px @15px DejaVu Bold (canvas-measured), 24px past
+     the track and into the change column. Fixed NOT here but in a
+     separate max-width: 360px block below (secondary text 13px,
+     change 12px, tracks stepped down to measured widths) — the
+     MONEY stays 15px and the row height stays 41.75px everywhere.
+     390/407 are untouched (money track 100/117px vs 94.1px text).
+     A 7-digit single-owner money (never seen — max is 275,000 Ks)
+     would overflow even at 390, so the change track stays fixed
+     and the money stays left-aligned. */
+  .summary-row { grid-template-columns: 38px 76px 64px minmax(0, 1fr) 52px; gap: 4px;
     font-size: 14px; padding: 10px 6px; }
   /* v6.2.37 (W2, item 5): slim header at phone width — title
      17px -> 15px. v6.2.38 (item C3): head padding is 14px 16px
@@ -2472,6 +2496,26 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
      ancestor to win on specificity — the drill card always renders
      inside .today-bar-detail (admin + reseller paths, app.js). */
   .today-bar-detail .summary-drill-card .summary-buyers { padding: 6px; }
+}
+
+@media (max-width: 360px) {
+  /* v6.2.42 (narrow phones only): the five columns' text totals
+     ~302px at full size (name "KHP" 32.8 + keys "177 keys" 70.0 +
+     mo "180 mo" 58.3 + money "275,000 Ks" 94.1 + change "▼ -105"
+     47.1, all DejaVu Bold canvas-measured), leaving only ~14px
+     for gaps + row padding in the 316px content box — so at 360px
+     the 15px money overflows its 70px track into the change
+     column. Below 361px ONLY the SECONDARY text steps down one
+     size (row 14px -> 13px: name 30.5, keys 65.0, mo 54.1) and the
+     change 13px -> 12px (43.4px), with the fixed tracks stepped
+     down to measured widths + ~2px slack (name 32, keys 67,
+     mo 56, change 46), gaps 4px -> 3px, row padding 6px -> 5px.
+     The MONEY stays 15px — and the row height stays 41.75px, the
+     same as v6.2.41 at every width. Money track is then 105px vs
+     94.1px text. 390px+ keeps the full-size design. */
+  .summary-row { grid-template-columns: 32px 67px 56px minmax(0, 1fr) 46px; gap: 3px;
+    font-size: 13px; padding: 10px 5px; }
+  .summary-change { font-size: 12px; }
 }
 
 /* ---- v6.2.35 (W2, item 2) ---- */
