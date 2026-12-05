@@ -142,6 +142,7 @@ function fitKeyNames() {
 window.addEventListener('resize', debounce(function () {
   fitHeaderTitle();
   fitKeyNames();
+  fitSummaryTotalChips(); // v6.2.47 (item 6): TOTAL chips re-fit
   alignResellerSoldChange(); // v6.2.44: re-align change to title edge
 }, 150));
 
@@ -1170,7 +1171,7 @@ function toggleOver90() {
    - The merged bar (renderAdminDashRows) is ONE Lime #BFFF00 /
      dark #111827 bar (v6.2.30 items 1/2/6/7: lime header, dark body;
      the violet #8B5CF6 bar is gone) holding the day comparison AND
-     TODAY'S INCOME: header line 1 is "{DATE} SUMMARY", line 2 is
+     TODAY'S INCOME: header line 1 is "{DATE} - SUMMARY", line 2 is
      "N keys • M mo • M Ks"; a tap opens BOTH details stacked (the
      date table, then the per-reseller income rows + TOTAL). The
      Resellers online row and the 90% strip no longer live on the
@@ -1211,7 +1212,7 @@ function toggleMoneyBox() { toggleTodayBar(); }
    ONE lime bar for EVERY caller — the admin sees every owner, a
    reseller sees ONLY their own sales (the payloads are already
    caller-scoped server-side; a reseller never receives another
-   owner's numbers). Collapsed: title only, "{DATE} SUMMARY" + ▼ —
+   owner's numbers). Collapsed: title only, "{DATE} - SUMMARY" + ▼ —
    no numbers, no money outside. Expanded (main view): the date
    table (viewed date / previous date / Change, columns date |
    keys | mo), one line per owner (name → keys → mo → money,
@@ -1645,8 +1646,16 @@ function summaryDrillInHtml(data, viewIso, isToday) {
     const row = (data.rows || []).find(r => r.owner === owner);
     drillMoney = row ? row.money : null;
   }
+  // v6.2.47 (item 2): the EMPTY MIDDLE of the Back row — between
+  // the "< Back" pill and the money — is its own tap target that
+  // behaves exactly like "< Back" (closeSummaryOwner). The pill
+  // and the money keep their own spots and behaviour; the middle
+  // span (flex: 1) absorbs the free space, so the row's layout is
+  // identical — only the empty area becomes tappable. Applies to
+  // both the admin and the reseller drill-in (same renderer).
   h += '<div class="summary-drill-backrow">' +
     '<button type="button" class="summary-drill-backpill" onclick="closeSummaryOwner(event)" aria-label="Back to summary">‹ Back</button>' +
+    '<span class="summary-drill-backmid" onclick="closeSummaryOwner(event)" aria-label="Back to summary"></span>' +
     (drillMoney !== null && drillMoney !== undefined
       ? '<span class="summary-drill-money">' + fmtKs(drillMoney) + '</span>' : '') +
     '</div>';
@@ -1896,7 +1905,7 @@ function alignResellerSoldChange() {
   if (dx) chg.style.transform = 'translateX(' + dx + 'px)';
 }
 function resellerSoldBoxHtml(data, viewIso, isToday) {
-  // v6.2.35 (item 2): title is ALWAYS "{DATE} SUMMARY" for every
+  // v6.2.35 (item 2): title is ALWAYS "{DATE} - SUMMARY" for every
   // day (today, past days). The middle date line is gone
   // (redundant once the title carries the date). The box root's children are SEVEN direct grid
   // children in this order — title, keys pill, months pill,
@@ -2013,13 +2022,13 @@ function renderAdminDashRows() {
     if (!OVERVIEW_LOADED && !data.loading) {
       el.innerHTML = '<div class="today-bar"><div class="today-bar-head">' +
         '<span class="today-bar-main">' +
-        '<span class="today-bar-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
+        '<span class="today-bar-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY</span>' +
         '<span class="today-bar-sub">Loading…</span></span>' +
         dayNavHtml + '</div></div>';
     } else if (data.loading) {
       el.innerHTML = '<div class="today-bar"><div class="today-bar-head">' +
         '<span class="today-bar-main">' +
-        '<span class="today-bar-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
+        '<span class="today-bar-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY</span>' +
         '<span class="today-bar-sub">Loading ' + esc(fmtSoldDate(viewIso)) + '…</span></span>' +
         dayNavHtml + '</div></div>';
     }
@@ -2028,9 +2037,11 @@ function renderAdminDashRows() {
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   const open = !todayBarCollapsed();
   // v6.2.37 (W2, item 4): the head title is the viewed DATE
-  // ("DEC 4 SUMMARY"), never the old fixed title; the sub-line is
+  // ("DEC 4 - SUMMARY"), never the old fixed title; the sub-line is
   // keys • mo (+ money), with no TODAY word and no date word.
-  const dateTitle = esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY';
+  // v6.2.47 (item 5): the hyphen — the reseller bar has carried
+  // "{DATE} - SUMMARY" since v6.2.43; the admin bar matches now.
+  const dateTitle = esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY';
   let html = '<div class="today-bar">';
   if (!open) {
     // v6.2.38 (item C2): collapsed shows title + sub-line from the
@@ -2065,6 +2076,7 @@ function renderAdminDashRows() {
   }
   html += '</div>';
   el.innerHTML = html;
+  fitSummaryTotalChips(); // v6.2.47 (item 6): TOTAL chips fit one row
 }
 /* v6.2.38 (item C1): admin only — FIND A KEY sits ABOVE the
    summary bar. Template order is summary-then-find (resellers keep
@@ -2379,6 +2391,38 @@ async function saveMyServerNames() {
     if (msg) msg.textContent = 'Server names saved. Only you see these names.';
     toast('Server names saved');
   } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
+}
+/* v6.2.47 (item 6): TOTAL duration chips auto-fit — the breakdown
+   chips ("1M x79" …) shrink their text until ALL of them fit on
+   ONE row inside the green TOTAL box, never wrapping to a second
+   row. Same step-down measurement pattern as fitKeyNames above:
+   start from the stylesheet size (14px desktop / 13px phone),
+   step down 0.5px while any chip's text overflows its chip, floor
+   9px. A day with fewer chips never overflows, so it never
+   shrinks — the size adapts to the day's numbers, never a
+   hardcoded size that only fits Dec 5. Runs after every render
+   that produces the bar (renderAdminDashRows) and on resize.
+   Hidden/collapsed bars have no chips, so this is a no-op there. */
+function fitSummaryTotalChips() {
+  var rows = document.querySelectorAll('.summary-total-chips');
+  for (var i = 0; i < rows.length; i++) {
+    var chips = rows[i].querySelectorAll('.summary-total-chip');
+    if (!chips.length) continue;
+    var k;
+    for (k = 0; k < chips.length; k++) chips[k].style.fontSize = '';
+    if (!chips[0].clientWidth) continue; // not laid out yet
+    var size = parseFloat(getComputedStyle(chips[0]).fontSize) || 14;
+    var overflowing = function () {
+      for (var j = 0; j < chips.length; j++) {
+        if (chips[j].scrollWidth > chips[j].clientWidth + 1) return true;
+      }
+      return false;
+    };
+    while (size > 9 && overflowing()) {
+      size -= 0.5;
+      for (k = 0; k < chips.length; k++) chips[k].style.fontSize = size + 'px';
+    }
+  }
 }
 function initDashboard() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
