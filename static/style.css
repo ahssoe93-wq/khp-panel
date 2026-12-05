@@ -2538,6 +2538,14 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
    and arrows, clearly separated from both, never in the arrows
    group. Title spans both flexible tracks, so it has MORE room
    than before, not less.
+   v6.2.44: the change's RIGHT edge aligns with the title TEXT's
+   right edge (back of the Y) — alignResellerSoldChange() in app.js
+   measures the rendered title and shifts the change with
+   translateX (layout untouched). The title box hugs its text
+   (justify-self: start; max-width: 100%) so the title element's
+   rect.right IS the text's right edge; visually identical, the
+   text was left-aligned already. 8px minimum gap to the money
+   wins over exact alignment on very long-money days.
    Arrow design A: SOLID dark circle (#111827) with a WHITE bold
    chevron — replaces the thin outline-circle + text-glyph arrows.
    Disabled keeps the faded look (opacity .35). Title + money stay
@@ -2562,7 +2570,8 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   column-gap: 6px; row-gap: 6px; align-items: center; }
 .reseller-sold-title { grid-area: title; min-width: 0; font-size: 16px;
   font-weight: 800; letter-spacing: .02em; color: #111827;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  justify-self: start; max-width: 100%; }
 .reseller-sold-keys { grid-area: keys; background: #111827; color: #fff;
   border-radius: 999px; padding: 4px 10px; font-size: 14px;
   font-weight: 800; white-space: nowrap; }
@@ -2573,11 +2582,14 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   color: #111827; white-space: nowrap; }
 /* v6.2.43: the reseller's OWN mo change — its own flexible track
    (grid-area change), centred in the free space between the money
-   and the arrows. Same arrows/signs as the v6.2.42 admin rows, but
-   LIME colours (see the box comment): up reuses .tvy-change-up's
-   shape only — the colour is overridden to the dark mo-pill green
-   below, because the admin light green washes out on lime; same
-   for down (darker red) and zero (darker grey). */
+   and the arrows. v6.2.44: alignResellerSoldChange() shifts it with
+   translateX so its right edge sits on the title text's right edge
+   (back of the Y); the track stays centred as the unshifted base.
+   Same arrows/signs as the v6.2.42 admin rows, but LIME colours
+   (see the box comment): up reuses .tvy-change-up's shape only —
+   the colour is overridden to the dark mo-pill green below, because
+   the admin light green washes out on lime; same for down (darker
+   red) and zero (darker grey). */
 .reseller-sold-change { grid-area: change; justify-self: center;
   font-size: 16px; font-weight: 800; white-space: nowrap; }
 .reseller-sold-change.tvy-change-up { color: #15803D; }
