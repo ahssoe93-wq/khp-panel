@@ -1438,6 +1438,28 @@ function summaryDayNavHtml(viewIso) {
     '<button type="button" class="summary-nav' + (canNext ? '' : ' off') +
     '" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">›</button></div>';
 }
+/* v6.2.42: per-owner mo Change for the summary rows — the viewed
+   day's mo minus the previous day's mo, per owner, read off the MAIN
+   payload's slim history index ({date, total, months} per day, 30
+   days): the admin's own index is SOLD_HIST.index, each reseller's
+   is SOLD_BY_OWNER[owner].history.index. Works for ANY viewed day
+   (the index covers the 30 days ending today, so a past day's
+   previous day is in it too) — no second fetch, never live data
+   for a past day. Null when the previous day is outside the history
+   (e.g. the 2026-11-28 floor day) — the row renders "—", never a
+   guessed number. */
+function summaryOwnerPrevMonths(owner, viewIso) {
+  const prevIso = soldShiftDay(viewIso, -1);
+  let idx = null;
+  if (owner === 'admin') idx = (SOLD_HIST && SOLD_HIST.index) || null;
+  else {
+    const p = SOLD_BY_OWNER ? SOLD_BY_OWNER[owner] : null;
+    idx = (p && p.history && p.history.index) || null;
+  }
+  if (!idx) return null;
+  const ent = idx.find(x => x.date === prevIso);
+  return (ent && typeof ent.months === 'number') ? ent.months : null;
+}
 function summaryMainHtml(data, viewIso, isToday) {
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   // v6.2.37 (W2, item 3): the Today / Yesterday / Change tvy rows
@@ -1484,13 +1506,26 @@ function summaryMainHtml(data, viewIso, isToday) {
   // v6.2.30 (item 8): a reseller sees ONLY their own sales, so the
   // single owner row is removed — header + tvy rows + TOTAL + day
   // nav only. Admin keeps every owner row, tap → drill-in.
+  // v6.2.42: mo Change at each row's right edge — same line as the
+  // money, right-aligned in its own fixed track (CSS .summary-change),
+  // mo ONLY, never keys. Up green / down red reuse the date table's
+  // .tvy-change-*; zero is grey "±0", unknown (no previous day in
+  // the history) is grey "—". Keys/mo stay white, money stays gold.
   if (IS_ADMIN) {
-    h += '<div class="summary-rows">' + data.rows.map(r =>
-      '<div class="summary-row" onclick="openSummaryOwner(\'' + esc(r.owner).replace(/'/g, "\\'") + '\', event)">' +
+    h += '<div class="summary-rows">' + data.rows.map(r => {
+      const prevMo = summaryOwnerPrevMonths(r.owner, viewIso);
+      const delta = (prevMo === null || prevMo === undefined) ? null : r.months - prevMo;
+      const chg = delta === null ? '<span class="summary-change summary-change-zero">—</span>'
+        : delta > 0 ? '<span class="summary-change tvy-change-up">▲ +' + delta + '</span>'
+        : delta < 0 ? '<span class="summary-change tvy-change-down">▼ ' + delta + '</span>'
+        : '<span class="summary-change summary-change-zero">±0</span>';
+      return '<div class="summary-row" onclick="openSummaryOwner(\'' + esc(r.owner).replace(/'/g, "\\'") + '\', event)">' +
       '<span class="summary-name">' + esc(r.short) + '</span>' +
       '<span class="summary-keys">' + r.keys + ' keys</span>' +
       '<span class="summary-mo">' + r.months + ' mo</span>' +
-      '<span class="summary-money">' + (r.money !== null ? fmtKs(r.money) : '') + '</span></div>').join('') + '</div>';
+      '<span class="summary-money">' + (r.money !== null ? fmtKs(r.money) : '') + '</span>' +
+      chg + '</div>';
+    }).join('') + '</div>';
   }
   // v6.2.30 (item 3): TOTAL headline row (TOTAL + "N keys • N mo",
   // white) + the breakdown as separate chips, split on '•'. Zero
