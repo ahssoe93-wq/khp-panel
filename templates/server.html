@@ -160,6 +160,7 @@
 {% block scripts %}
 <script>
 const SERVER_ID = {{ server.id }};
+const SERVER_OWNER = '{{ server.owner }}'; // v6.2.45: month buttons use the owner's presets
 const SERVER_TYPE = '{{ server.type }}';
 let ALL_CLIENTS = [];
 // v6.1.5: no ALL_VLESS any more — the list is MERGED (one row per
