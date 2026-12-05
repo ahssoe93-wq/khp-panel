@@ -2521,32 +2521,44 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 /* ---- v6.2.35 (W2, item 2) ---- */
 /* Reseller SOLD box ONLY (admin never renders it): ONE compact
    lime #BFFF00 box, dark #111827 text. DOM CONTRACT with app.js
-   (W1): the box emits SIX direct children in order — title, keys
-   pill, months pill, money, ‹ arrow, › arrow — and the box itself
-   is the grid (no .reseller-sold-head / .reseller-sold-nav wrappers
+   (W1): the box emits SEVEN direct children in order — title, keys
+   pill, months pill, money, mo change, ‹ arrow, › arrow — and the
+   box itself is the grid (no .reseller-sold-head / .reseller-sold-nav wrappers
    any more, no .reseller-sold-date line — the title carries the
    date now). Row 1: title + keys pill + months pill. Row 2: money
-   (left) + ‹ › (right). ALIGNMENT IS DYNAMIC: each arrow column is
+   (left) + mo change (middle) + ‹ › (right). ALIGNMENT IS DYNAMIC: each arrow column is
    as wide as its pill above it (column width = max(pill, arrow) =
    pill width), and the arrow centres itself in that column with
    justify-self: center — so when keys/mo become 3 digits ("125" /
    "180 M") and the pills get wider, each arrow still sits under
    its own pill's centre. No fixed pixel positions.
+   v6.2.43: the mo change rides its own flexible track between the
+   money and the arrows (grid "money change prev next", change
+   justify-self: center) — centred in the free space between money
+   and arrows, clearly separated from both, never in the arrows
+   group. Title spans both flexible tracks, so it has MORE room
+   than before, not less.
    Arrow design A: SOLID dark circle (#111827) with a WHITE bold
    chevron — replaces the thin outline-circle + text-glyph arrows.
    Disabled keeps the faded look (opacity .35). Title + money stay
    DARK (#111827) on lime — white on lime is washed out; white is
    used ONLY inside dark elements (dark arrow circles, dark keys
-   pill). Title is 16px at phone width too (= FIND A KEY size).
+   pill). The change is DARK-on-lime too (NOT the admin
+   dark-background colours — light green #4ADE80 and grey #94A3B8
+   wash out on lime): down #DC2626, up #15803D (the mo-pill
+   green), zero/unknown grey #64748B. Title is 16px at phone width too (= FIND A KEY size).
    Fit at 360px (DejaVu Bold, the wider-than-phone measuring font):
-   "DEC 3 SUMMARY" 16px = 154.2px incl. letter-spacing, pills
-   "125" + "180 M" at 13px = 43.1 + 60.6px, gaps 2x4px — 265.9px
+   "DEC 3 - SUMMARY" 16px = ~170px incl. letter-spacing, pills
+   "125" + "180 M" at 13px = 43.1 + 60.6px, gaps 3x4px — ~283px
    against 308px of box content, so the one-line head row fits
-   with ~42px to spare. */
+   with ~25px to spare. Money row: money "160,000 Ks" 19px ~110px
+   in its ~96px flexible track can paint a few px into the change
+   track — the change is centred in its track, so its text starts
+   ~20px in and never touches the money. */
 .reseller-sold-box { background: #BFFF00; color: #111827; border-radius: 16px;
   padding: 10px 14px 12px; margin-bottom: 12px; cursor: pointer;
-  display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
-  grid-template-areas: "title keys mo" "money prev next";
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto;
+  grid-template-areas: "title title keys mo" "money change prev next";
   column-gap: 6px; row-gap: 6px; align-items: center; }
 .reseller-sold-title { grid-area: title; min-width: 0; font-size: 16px;
   font-weight: 800; letter-spacing: .02em; color: #111827;
@@ -2559,6 +2571,18 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   font-weight: 800; white-space: nowrap; }
 .reseller-sold-money { grid-area: money; font-size: 20px; font-weight: 800;
   color: #111827; white-space: nowrap; }
+/* v6.2.43: the reseller's OWN mo change — its own flexible track
+   (grid-area change), centred in the free space between the money
+   and the arrows. Same arrows/signs as the v6.2.42 admin rows, but
+   LIME colours (see the box comment): up reuses .tvy-change-up's
+   shape only — the colour is overridden to the dark mo-pill green
+   below, because the admin light green washes out on lime; same
+   for down (darker red) and zero (darker grey). */
+.reseller-sold-change { grid-area: change; justify-self: center;
+  font-size: 16px; font-weight: 800; white-space: nowrap; }
+.reseller-sold-change.tvy-change-up { color: #15803D; }
+.reseller-sold-change.tvy-change-down { color: #DC2626; }
+.reseller-sold-change-zero { color: #64748B; }
 .reseller-sold-arrow:first-of-type { grid-area: prev; }
 .reseller-sold-arrow:last-of-type { grid-area: next; }
 .reseller-sold-arrow { width: 26px; height: 26px; justify-self: center;
@@ -2574,6 +2598,7 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
   .reseller-sold-arrow { width: 24px; height: 24px; font-size: 15px; }
   .reseller-sold-keys, .reseller-sold-mo { font-size: 13px; padding: 4px 8px; }
   .reseller-sold-money { font-size: 19px; }
+  .reseller-sold-change { font-size: 15px; }
 }
 
 /* ---- v6.2.29 (W3, key-card frontend: items 1/4/5/6) ---- */
