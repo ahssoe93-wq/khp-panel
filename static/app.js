@@ -1455,6 +1455,16 @@ function summaryOwnerPrevMonths(owner, viewIso) {
   else {
     const p = SOLD_BY_OWNER ? SOLD_BY_OWNER[owner] : null;
     idx = (p && p.history && p.history.index) || null;
+    // v6.2.43: a reseller caller's main payload has sold_by_owner
+    // null (their own box is already their `sold`), so the
+    // per-owner index above never exists for them — their own
+    // history IS SOLD_HIST (same slim {date, total, months} shape,
+    // same frozen sold data), so fall back to it. Only for the
+    // caller themself (BODY_USER); another owner's months are never
+    // read off the caller's history. Admin path untouched: the
+    // admin's SOLD_BY_OWNER is populated, and 'admin' takes the
+    // first branch above.
+    if (!idx && owner === BODY_USER) idx = (SOLD_HIST && SOLD_HIST.index) || null;
   }
   if (!idx) return null;
   const ent = idx.find(x => x.date === prevIso);
@@ -1793,7 +1803,7 @@ async function fetchSummaryDay(iso) {
    bar for resellers only. Admin never reaches this code (see the
    branch at the top of renderAdminDashRows): the admin bar,
    summaryMainHtml and summaryDrillInHtml are untouched.
-   Box (v6.2.35, item 2): row 1 = "{DATE} SUMMARY" title + keys
+   Box (v6.2.35, item 2): row 1 = "{DATE} - SUMMARY" title + keys
    dark pill + months green pill; row 2 = money (left) + ‹ › day
    nav (right, each arrow under its own pill). NO date line, NO
    Yesterday row, NO Change row, NO TOTAL chips block, NO owner row.
@@ -1843,15 +1853,30 @@ function resellerSoldNavHtml(viewIso) {
 function resellerSoldBoxHtml(data, viewIso, isToday) {
   // v6.2.35 (item 2): title is ALWAYS "{DATE} SUMMARY" for every
   // day (today, past days). The middle date line is gone
-  // (redundant once the title carries the date). The box root's children are SIX direct grid
+  // (redundant once the title carries the date). The box root's children are SEVEN direct grid
   // children in this order — title, keys pill, months pill,
-  // money, ‹ arrow, › arrow (CSS grids them with
-  // "title keys mo" / "money prev next", so each arrow centres
-  // under its own pill at any digit count). No head/foot
-  // wrappers. Whole-box tap still opens the drill-in.
+  // money, mo change, ‹ arrow, › arrow (CSS grids them with
+  // "title title keys mo" / "money change prev next": the change
+  // rides its own flexible track, centred in the free space
+  // between the money and the arrows, clearly separated from both;
+  // each arrow still centres under its own pill at any digit
+  // count). No head/foot wrappers. Whole-box tap still opens the
+  // drill-in.
+  // v6.2.43: title carries a hyphen — "{DATE} - SUMMARY" (the
+  // approved v4 sample). The mo change is the reseller's OWN viewed
+  // day mo minus the previous day's mo (summaryOwnerPrevMonths
+  // against data.totalMonths — same rule as the v6.2.42 admin rows,
+  // same colours in lime variants); it follows the day-nav like
+  // v6.2.42. Unknown previous day renders grey "—", never a guess.
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
-  const title = esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY';
+  const title = esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY';
   const money = resellerSoldMoney(data, viewIso);
+  const prevMo = summaryOwnerPrevMonths(BODY_USER, viewIso);
+  const delta = (prevMo === null || prevMo === undefined) ? null : data.totalMonths - prevMo;
+  const chg = delta === null ? '<span class="reseller-sold-change reseller-sold-change-zero">—</span>'
+    : delta > 0 ? '<span class="reseller-sold-change tvy-change-up">▲ +' + delta + '</span>'
+    : delta < 0 ? '<span class="reseller-sold-change tvy-change-down">▼ ' + delta + '</span>'
+    : '<span class="reseller-sold-change reseller-sold-change-zero">±0</span>';
   let h = '<div id="reseller-sold-box" class="reseller-sold-box" onclick="openOwnSummaryBuyers(event)">' +
     '<span class="reseller-sold-title">' + title + '</span>' +
     '<span class="reseller-sold-keys">' + data.totalKeys + '</span>' +
@@ -1859,6 +1884,7 @@ function resellerSoldBoxHtml(data, viewIso, isToday) {
   if (money !== null && money !== undefined) {
     h += '<span class="reseller-sold-money">' + fmtKs(money) + '</span>';
   }
+  h += chg;
   h += resellerSoldNavHtml(viewIso);
   return h + '</div>';
 }
@@ -1870,11 +1896,11 @@ function renderResellerDashRows(el, data, viewIso, isToday) {
   if (SUMMARY_OWNER) {
     if (!data.hasData) {
       if (!OVERVIEW_LOADED || data.loading) {
-        // v6.2.35 (item 2): same "{DATE} SUMMARY" title as the
+        // v6.2.35 (item 2): same "{DATE} - SUMMARY" title as the
         // loaded box, no date line; the loading text rides the
         // money slot.
         el.innerHTML = '<div class="reseller-sold-box">' +
-          '<span class="reseller-sold-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
+          '<span class="reseller-sold-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY</span>' +
           '<span class="reseller-sold-money">Loading…</span></div>';
       }
       return;
@@ -1889,15 +1915,15 @@ function renderResellerDashRows(el, data, viewIso, isToday) {
     // loaded before but absent from this render -> leave the
     // last-known box exactly as it is.
     // v6.2.35 (item 2): loading shells carry the same
-    // "{DATE} SUMMARY" title as the loaded box, no date line;
+    // "{DATE} - SUMMARY" title as the loaded box, no date line;
     // the loading text rides the money slot.
     if (!OVERVIEW_LOADED && !data.loading) {
       el.innerHTML = '<div class="reseller-sold-box">' +
-        '<span class="reseller-sold-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
+        '<span class="reseller-sold-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY</span>' +
         '<span class="reseller-sold-money">Loading…</span></div>';
     } else if (data.loading) {
       el.innerHTML = '<div class="reseller-sold-box">' +
-        '<span class="reseller-sold-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' SUMMARY</span>' +
+        '<span class="reseller-sold-title">' + esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY</span>' +
         '<span class="reseller-sold-money">Loading ' + esc(fmtSoldDate(viewIso)) + '…</span></div>';
     }
     return;
