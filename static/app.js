@@ -142,6 +142,7 @@ function fitKeyNames() {
 window.addEventListener('resize', debounce(function () {
   fitHeaderTitle();
   fitKeyNames();
+  alignResellerSoldChange(); // v6.2.44: re-align change to title edge
 }, 150));
 
 /* ---------------- dashboard ---------------- */
@@ -1850,6 +1851,50 @@ function resellerSoldNavHtml(viewIso) {
     : '<button type="button" class="reseller-sold-arrow off" disabled aria-label="Next day">›</button>';
   return prev + next;
 }
+function alignResellerSoldChange() {
+  // v6.2.44: the reseller's OWN mo change sits with its RIGHT edge on
+  // the title TEXT's right edge — the back of the Y in "DEC 5 -
+  // SUMMARY" ("Y ရဲ့ ဖင် နဲ့ညီနေရမယ်"). Measured from the RENDERED
+  // title every time — never a hardcoded pixel: the title length
+  // varies by date ("DEC 5" vs "DEC 12") and the day-nav flips it.
+  // The title box hugs its text (CSS justify-self: start on
+  // .reseller-sold-title), but the edges are measured on the TEXT
+  // itself (Range over the text node): a grid item's box can be
+  // wider than its text (the money track) or narrower (money text
+  // painting past its track) — both lie, the ink never does. The
+  // change is shifted with translateX (layout untouched, vertical
+  // centring on the money row automatic; no rounding — a fractional
+  // shift keeps the edge exact). If the shifted change would come
+  // within 8px of the money text, the 8px gap wins over exact
+  // alignment — money and change never overlap or touch (only
+  // triggers on very long-money days, e.g. STH Dec 4 "275,000 Ks"
+  // at 360px, where exact alignment is geometrically impossible).
+  // The transform is reset before measuring so a stale shift never
+  // pollutes the next reading. Guards: loading shells and the
+  // drill-in state have no change element — return silently.
+  function textRight(el) {
+    try {
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      return r.getBoundingClientRect().right;
+    } catch (e) { return el.getBoundingClientRect().right; }
+  }
+  const box = document.getElementById('reseller-sold-box');
+  if (!box) return;
+  const title = box.querySelector('.reseller-sold-title');
+  const money = box.querySelector('.reseller-sold-money');
+  const chg = box.querySelector('.reseller-sold-change');
+  if (!title || !chg) return;
+  chg.style.transform = '';
+  const titleR = textRight(title);
+  const chgR = chg.getBoundingClientRect();
+  let dx = titleR - chgR.right;
+  if (money) {
+    const minLeft = textRight(money) + 8;
+    if (chgR.left + dx < minLeft) dx = minLeft - chgR.left;
+  }
+  if (dx) chg.style.transform = 'translateX(' + dx + 'px)';
+}
 function resellerSoldBoxHtml(data, viewIso, isToday) {
   // v6.2.35 (item 2): title is ALWAYS "{DATE} SUMMARY" for every
   // day (today, past days). The middle date line is gone
@@ -1868,6 +1913,11 @@ function resellerSoldBoxHtml(data, viewIso, isToday) {
   // against data.totalMonths — same rule as the v6.2.42 admin rows,
   // same colours in lime variants); it follows the day-nav like
   // v6.2.42. Unknown previous day renders grey "—", never a guess.
+  // PLACEMENT (v6.2.44): the change's RIGHT edge aligns with the
+  // title text's right edge (back of the Y) — see
+  // alignResellerSoldChange(), called after render + on resize.
+  // The grid keeps the change in its own track (centred); the
+  // function shifts it with translateX, layout untouched.
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   const title = esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY';
   const money = resellerSoldMoney(data, viewIso);
@@ -1929,6 +1979,7 @@ function renderResellerDashRows(el, data, viewIso, isToday) {
     return;
   }
   el.innerHTML = resellerSoldBoxHtml(data, viewIso, isToday);
+  alignResellerSoldChange(); // v6.2.44: change right edge = title right edge
 }
 function renderAdminDashRows() {
   const el = document.getElementById('dash-admin-rows');
