@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.48"
+APP_VERSION = "6.2.49"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -674,7 +674,10 @@ def _ensure_ledger_protocol_cols(db):
     TABLEs; existing DBs gain them here. Rows frozen before v6.2.40
     keep protocol '' / gb NULL and price by the old months-only rule
     until the one-time backfill fills them (see
-    _backfill_ledger_protocol)."""
+    _backfill_ledger_protocol). v6.2.49 (item 9): price_ks carries
+    the ACTUAL price paid — a sale whose customer paid a different
+    amount than the preset keeps that amount in every later money
+    read (0 = preset price, same as before)."""
     for _tbl in ("sold_ledger", "sold_stage"):
         _cols = [r[1] for r in db.execute(
             "PRAGMA table_info(%s)" % _tbl)]
@@ -683,6 +686,9 @@ def _ensure_ledger_protocol_cols(db):
                        "TEXT NOT NULL DEFAULT ''" % _tbl)
         if "gb" not in _cols:
             db.execute("ALTER TABLE %s ADD COLUMN gb REAL" % _tbl)
+        if "price_ks" not in _cols:
+            db.execute("ALTER TABLE %s ADD COLUMN price_ks "
+                       "INTEGER NOT NULL DEFAULT 0" % _tbl)
 
 
 def ensure_schema():
@@ -814,6 +820,17 @@ def ensure_schema():
                               username TEXT NOT NULL,
                               updated_at INTEGER NOT NULL DEFAULT 0,
                               PRIMARY KEY (thread_key, username))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS panel_credits (
+                              server_id INTEGER NOT NULL,
+                              name TEXT NOT NULL,
+                              owner TEXT NOT NULL,
+                              months INTEGER NOT NULL,
+                              gb REAL,
+                              price_ks INTEGER NOT NULL,
+                              protocol TEXT NOT NULL DEFAULT 'outline',
+                              created_at INTEGER NOT NULL,
+                              created_by TEXT NOT NULL DEFAULT '',
+                              PRIMARY KEY (server_id, name))""")
             db.execute("""CREATE TABLE IF NOT EXISTS sold_ledger (
                               sale_date TEXT NOT NULL,
                               owner TEXT NOT NULL,
@@ -879,6 +896,11 @@ def ensure_schema():
             if cols and "renewed_at" not in cols:
                 db.execute("ALTER TABLE panel_keys ADD COLUMN "
                            "renewed_at INTEGER NOT NULL DEFAULT 0")
+            # v6.2.49 (item 9): actual_price_ks — same self-heal
+            # pattern (see init_db).
+            if cols and "actual_price_ks" not in cols:
+                db.execute("ALTER TABLE panel_keys ADD COLUMN "
+                           "actual_price_ks INTEGER NOT NULL DEFAULT 0")
             # v6.2.15 (item 3): one-time entries for the shared JP
             # servers — ALL-JP2 for xxx09/sbh04/www93 + SBH-JP-PREMIUM
             # for xxx09/www93 — and adoption of the orphaned rows
@@ -973,6 +995,19 @@ def ensure_schema():
                     "HAVING COUNT(*)>=2)")
                 db.execute("INSERT OR IGNORE INTO meta(key, value) "
                            "VALUES('soldkey_stamp_repair_v6213', '1')")
+            # v6.2.49 (item 1): one-time tag correction of the frozen
+            # Nov 30–Dec 4 ledger days (see _fix_ledger_tag_v6249).
+            # Never aborts the request: on failure the flag stays
+            # unset and the next start retries — but the failure
+            # must be visible in the service log.
+            if not db.execute(
+                    "SELECT value FROM meta WHERE key="
+                    "'ledger_tag_fix_v6249'").fetchone():
+                try:
+                    _fix_ledger_tag_v6249(db)
+                except Exception as exc:  # noqa: BLE001
+                    print("v6.2.49 ledger tag fix failed: %r" % (exc,),
+                          file=sys.stderr, flush=True)
             db.commit()
         finally:
             db.close()
@@ -1066,6 +1101,12 @@ def init_db():
     if "renewed_at" not in pk_cols:
         db.execute("ALTER TABLE panel_keys ADD COLUMN renewed_at INTEGER "
                    "NOT NULL DEFAULT 0")
+    # v6.2.49 (item 9): actual_price_ks — the ACTUAL price paid for
+    # a panel-created key (0 = preset price, same as before). The
+    # scan prices the sale from this instead of the preset.
+    if "actual_price_ks" not in pk_cols:
+        db.execute("ALTER TABLE panel_keys ADD COLUMN actual_price_ks "
+                   "INTEGER NOT NULL DEFAULT 0")
     # v6.2.9: first-sight stamps for keys this panel did NOT create
     # (TG loop / direct panel) — the sold-key box needs a creation date
     # for every live key, but these must NOT live in panel_keys: the
@@ -1168,6 +1209,17 @@ def init_db():
                       username TEXT NOT NULL,
                       updated_at INTEGER NOT NULL DEFAULT 0,
                       PRIMARY KEY (thread_key, username))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS panel_credits (
+                      server_id INTEGER NOT NULL,
+                      name TEXT NOT NULL,
+                      owner TEXT NOT NULL,
+                      months INTEGER NOT NULL,
+                      gb REAL,
+                      price_ks INTEGER NOT NULL,
+                      protocol TEXT NOT NULL DEFAULT 'outline',
+                      created_at INTEGER NOT NULL,
+                      created_by TEXT NOT NULL DEFAULT '',
+                      PRIMARY KEY (server_id, name))""")
     db.execute("""CREATE TABLE IF NOT EXISTS sold_ledger (
                       sale_date TEXT NOT NULL,
                       owner TEXT NOT NULL,
@@ -1293,6 +1345,11 @@ def note_key_deleted(server_id, name):
     db = get_db()
     db.execute("DELETE FROM panel_keys WHERE server_id=? AND name=?",
                (server_id, name))
+    # v6.2.49 (item 4): a credit key deleted before it is paid drops
+    # its pending entry too — it was never a sale, so nothing is ever
+    # counted for it.
+    db.execute("DELETE FROM panel_credits WHERE server_id=? AND name=?",
+               (server_id, name))
     db.commit()
 
 
@@ -1320,6 +1377,11 @@ def note_key_renamed(server_id, old_name, new_name):
                    "renewed_at=MAX(renewed_at, excluded.renewed_at)",
                    (server_id, new_name, row[0], row[1] or "add",
                     row[2] or 0))
+        # v6.2.49 (item 4): a credit key keeps its pending entry
+        # under the new name.
+        db.execute("UPDATE panel_credits SET name=? "
+                   "WHERE server_id=? AND name=?",
+                   (new_name, server_id, old_name))
         db.commit()
 
 
@@ -1416,6 +1478,40 @@ def swap_names(server_id):
         "SELECT name FROM panel_keys WHERE server_id=? "
         "AND source='swap'", (server_id,)).fetchall()
     return {r["name"] for r in rows}
+
+
+def credit_names(server_id):
+    """Names this panel recorded as credit keys (source='credit').
+    v6.2.49 (item 4): the sold-key scan must skip them BEFORE any
+    fallback — exactly like swap_names / move_names. A credit key is
+    created on the server but is NOT a sale until the customer pays;
+    it also carries a first-sight stamp, so excluding it only from
+    sold_created_map is not enough."""
+    rows = get_db().execute(
+        "SELECT name FROM panel_keys WHERE server_id=? "
+        "AND source='credit'", (server_id,)).fetchall()
+    return {r["name"] for r in rows}
+
+
+def note_credit_created(server_id, name, owner, months, gb, price_ks,
+                        protocol, created_by):
+    """v6.2.49 (item 4): record a credit key's pending debt — the
+    amount the customer still owes. Called right after a credit
+    Add Key succeeds; the key itself is already recorded with
+    source='credit' by note_key_created."""
+    db = get_db()
+    db.execute(
+        "INSERT INTO panel_credits(server_id, name, owner, months, "
+        "gb, price_ks, protocol, created_at, created_by) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(server_id, name) DO UPDATE SET owner=excluded.owner, "
+        "months=excluded.months, gb=excluded.gb, "
+        "price_ks=excluded.price_ks, protocol=excluded.protocol, "
+        "created_at=excluded.created_at, "
+        "created_by=excluded.created_by",
+        (server_id, name, owner, months, gb, price_ks, protocol,
+         int(time.time()), created_by))
+    db.commit()
 
 
 def sold_created_map(server_id):
@@ -1515,7 +1611,7 @@ def _move_sale_attribution(server_id, name, rec):
     row = db.execute(
         "SELECT created_at, source FROM panel_keys "
         "WHERE server_id=? AND name=?", (server_id, name)).fetchone()
-    if row and (row["source"] or "add") in ("swap", "move"):
+    if row and (row["source"] or "add") in ("swap", "move", "credit"):
         return None, None
     orig = None
     if row and (row["source"] or "add") == "add":
@@ -1638,6 +1734,110 @@ def strip_key_date(name):
     s = _DATE_SUFFIX_RE.sub("", name or "")
     s = _DATE_PREFIX_RE.sub("", s)
     return s or name
+
+
+_NAME_DATE_RE = re.compile(
+    r"(\d{1,2})[_\-.](\d{1,2})[_\-.](\d{4})(?:end)?[)ထိ]*$")
+_NAME_DATE_PREFIX_RE = re.compile(
+    r"^(\d{1,2})[_\-](\d{1,2})[_\-](\d{4})(?:end)?")
+
+
+def key_name_date(name):
+    """The expiry date written in the key's name (Yangon date), or
+    None when the name carries no date. The panel names keys
+    <customer>__D_M_YYYY (the expiry date, see expiry_for); older /
+    reseller names use -D-M-YYYY, (D.M.YYYY)ထိ or a date-prefix form
+    — all of them parse here. A name with no date (a plain customer
+    name) returns None, never a guess."""
+    s = (name or "").strip()
+    m = _NAME_DATE_RE.search(s)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)),
+                        int(m.group(1)))
+        except ValueError:
+            return None
+    m = _NAME_DATE_PREFIX_RE.match(s)
+    if m:
+        try:
+            return date(int(m.group(3)), int(m.group(2)),
+                        int(m.group(1)))
+        except ValueError:
+            return None
+    return None
+
+
+def key_warnings(name, created, expiry, used, limit, protocol, gb,
+                 owner, presets=None):
+    """v6.2.49 (item 5): what is WRONG with one key, as a list of
+    short English issue strings (empty = fine). TWO layers:
+    (1) the date written in the name vs the real expiry — the panel
+    names keys with their expiry date, so a mismatch means the key
+    was created with the wrong date or edited by hand
+    (PhuuTharaPhiOo: name Jan 17, expiry Mar 17; SaiNorKham: name
+    year 2026 on a 2027 key); a 1-day tolerance covers the midnight
+    boundary. (2) term vs tier — the months from first creation to
+    expiry against the tier whose GB matches the key's GB (the
+    owner's own presets, per protocol); a GB matching no tier is
+    itself a warning. Missing expiry (never expires) and missing GB
+    (unlimited) are warnings too. Pure function — the overview scan
+    and the server-clients endpoint both call it, so the bar count
+    and the card strip always agree. `used` is accepted for
+    callers that have it; it does not change any warning today."""
+    issues = []
+    if not expiry:
+        issues.append("No expiry — never expires")
+    if not limit:
+        issues.append("No GB limit — unlimited")
+    if expiry:
+        nd = key_name_date(name)
+        if nd is not None:
+            ed = datetime.fromtimestamp(expiry, MM).date()
+            _today = datetime.now(MM).date()
+            # A name date already in the past means the name is stale
+            # (SaiNorKham: name year 2026 on a key expiring in 2027)
+            # — one message, not the mismatch as well. An already-
+            # expired key is expected to carry a past name date, so
+            # it does not warn (the EXPIRED KEYS bar already flags
+            # it).
+            if nd < _today and expiry > time.time():
+                issues.append("Name year is %d - in the past" % nd.year)
+            elif abs((nd - ed).days) > 1:
+                _nd = nd.strftime("%d %b")
+                _ed = ed.strftime("%d %b")
+                if nd.year != ed.year:
+                    _nd += " %d" % nd.year
+                    _ed += " %d" % ed.year
+                issues.append("Name date (%s) != expiry (%s)"
+                              % (_nd, _ed))
+    if created and expiry:
+        months = months_for_duration(created, expiry)
+        if months:
+            _gb = gb
+            if _gb is None and limit:
+                _gb = limit / 1073741824.0
+            if _gb is not None:
+                _proto = protocol if protocol == "vless" else "outline"
+                tiers = (presets or get_user_presets(owner)).get(
+                    _proto, [])
+                _tier = None
+                for t in tiers:
+                    if abs(t["gb"] - _gb) < 0.5:
+                        _tier = t
+                        break
+                if _tier is None:
+                    issues.append("GB %s matches no %s tier"
+                                  % (int(_gb)
+                                     if float(_gb).is_integer()
+                                     else round(_gb, 1), _proto))
+                elif _tier["months"] != months:
+                    issues.append("Term %dM, but %s GB is a %dM tier"
+                                  % (months,
+                                     int(_tier["gb"])
+                                     if float(_tier["gb"]).is_integer()
+                                     else _tier["gb"],
+                                     _tier["months"]))
+    return issues
 
 
 def months_for_duration(created, expiry):
@@ -1880,7 +2080,130 @@ def clean_misattributed_stage_rows(db=None):
     return len(doomed)
 
 
-def stage_and_freeze_sold(sold_rows, today):
+def _fix_ledger_tag_v6249(db):
+    """v6.2.49 (item 1): ONE-TIME correction of the frozen sold_ledger
+    rows for 2026-11-30..2026-12-04. Those days were staged/frozen
+    before v6.2.46, when a shared-backend key counted under EVERY
+    entry owner's scan instead of its name TAG (X-tagged -> X only;
+    WWW/W/www-tagged -> WWW only; SBH anywhere in the name -> SBH
+    only; untagged = the entry owner). Verified against the Dec 6
+    03:35 backup before shipping: 765 rows in the window; the fix
+    deletes 27 duplicate rows and reassigns 2 (admin -12 keys /
+    -60,000 Ks, SBH -5 / -30,000, WWW -6 / -39,000, X -4 / -24,000).
+    Works purely from sold_ledger + servers — key_first_seen /
+    panel_keys are incomplete for this window (TH-XI/Marzban never
+    stamps, deleted keys are pruned), so they are never consulted.
+    Scope is strict: sold_ledger only, those 5 dates only, shared
+    backends only (resolved live from the servers table via
+    backend_key — never hardcoded ids); untagged rows are never
+    touched (the panel can't tell whose they are); Dec 5+ rows are
+    already clean (frozen after v6.2.46). A reassign moves owner AND
+    server_id AND server_name together (DELETE + INSERT — both are
+    PK columns, and an owner-only UPDATE would leave the row
+    pointing at an entry the new owner can't open). Guarded by the
+    meta flag ledger_tag_fix_v6249, so a second run finds nothing to
+    change. Does NOT commit — the caller owns the transaction.
+    Returns (groups_fixed, rows_deleted, rows_reassigned)."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'ledger_tag_fix_v6249'").fetchone():
+        return (0, 0, 0)
+    servers = {}
+    for _sid, _typ, _url, _path, _own, _nm in db.execute(
+            "SELECT id, type, base_url, panel_path, owner, name "
+            "FROM servers"):
+        servers[_sid] = ({"type": _typ, "base_url": _url or "",
+                          "panel_path": _path or ""}, _own, _nm or "")
+    by_backend = {}
+    for _sid, (_s, _own, _nm) in servers.items():
+        by_backend.setdefault(backend_key(_s), {})[_sid] = (_own, _nm)
+    shared = {bk: ent for bk, ent in by_backend.items()
+              if len(ent) > 1}
+    groups = {}
+    for _row in db.execute(
+            "SELECT sale_date, owner, server_id, name, months, "
+            "country, server_name, created_at, protocol, gb "
+            "FROM sold_ledger WHERE sale_date>='2026-11-30' "
+            "AND sale_date<='2026-12-04'"):
+        _sid = _row[2]
+        if _sid not in servers:
+            continue
+        _bk = backend_key(servers[_sid][0])
+        if _bk not in shared:
+            continue
+        _tag = tag_owner_for_name(
+            _row[3], th_xi=_is_th_xi_entry(servers[_sid][0]))
+        if _tag is None:
+            continue  # untagged: leave as-is
+        groups.setdefault((_row[0], _bk, _row[3]), []).append(_row)
+    fixed_groups = deleted = reassigned = 0
+    for (_d, _bk, _name), _rows in sorted(groups.items()):
+        _tag = tag_owner_for_name(
+            _name, th_xi=_is_th_xi_entry(
+                servers[_rows[0][2]][0]))
+        _tag_sid = None
+        _tag_sname = ""
+        for _sid, (_own, _nm) in shared[_bk].items():
+            if _own == _tag:
+                _tag_sid, _tag_sname = _sid, _nm
+                break
+        if _tag_sid is None:
+            continue  # tag owner has no entry here — leave
+        _ordered = sorted(_rows, key=lambda r: (r[2], r[1]))
+        _keep_key = None
+        for _r in _ordered:
+            if _r[1] == _tag and _r[2] == _tag_sid:
+                _keep_key = (_r[0], _r[1], _r[2], _r[3])
+                break
+        if _keep_key is None:
+            for _r in _ordered:
+                if _r[1] == _tag:
+                    _keep_key = (_r[0], _r[1], _r[2], _r[3])
+                    break
+        _group_deleted = 0
+        _group_reassigned = 0
+        _reassigned_src_key = None
+        if _keep_key is None:
+            # No row under the tag owner at all: reassign the first
+            # row (deterministic order) to the tag owner/entry.
+            _r0 = _ordered[0]
+            _reassigned_src_key = (_r0[0], _r0[1], _r0[2], _r0[3])
+            db.execute(
+                "DELETE FROM sold_ledger WHERE sale_date=? AND "
+                "owner=? AND server_id=? AND name=?",
+                _reassigned_src_key)
+            db.execute(
+                "INSERT OR IGNORE INTO sold_ledger "
+                "(sale_date, owner, server_id, name, months, "
+                "country, server_name, created_at, protocol, gb) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (_r0[0], _tag, _tag_sid, _r0[3], _r0[4], _r0[5],
+                 _tag_sname, _r0[7], _r0[8], _r0[9]))
+            _keep_key = (_r0[0], _tag, _tag_sid, _r0[3])
+            reassigned += 1
+            _group_reassigned = 1
+        for _r in _rows:
+            _k = (_r[0], _r[1], _r[2], _r[3])
+            if _k == _keep_key or _k == _reassigned_src_key:
+                continue
+            db.execute(
+                "DELETE FROM sold_ledger WHERE sale_date=? AND "
+                "owner=? AND server_id=? AND name=?", _k)
+            deleted += 1
+            _group_deleted += 1
+        if _group_deleted or _group_reassigned:
+            fixed_groups += 1
+    if fixed_groups or deleted or reassigned:
+        print("v6.2.49 ledger tag fix: %d groups, %d rows deleted, "
+              "%d rows reassigned" % (fixed_groups, deleted, reassigned),
+              file=sys.stderr, flush=True)
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('ledger_tag_fix_v6249', '1')")
+    return (fixed_groups, deleted, reassigned)
+
+
+def stage_and_freeze_sold(sold_rows, today, server_ids=None,
+                          freeze=True):
     """Freeze each day's sold list at midnight as it stands live in
     the panel — the user's closing total (ပိတ်စာရင်း, 2026-11-30
     14:15): after 00:00, deletions/renames must never change a
@@ -1893,38 +2216,64 @@ def stage_and_freeze_sold(sold_rows, today):
     23:58 confirmation recount (recount_2358.py, VPS cron installed
     by install.sh), so the staged rows are the final scan of the day
     rather than whenever anyone last opened the dashboard; keys
-    created after the recount (23:58–00:00) are still missed. Only
-    call with a complete scan (never on a failed/partial scan)."""
+    created after the recount (23:58–00:00) are still missed.
+    v6.2.49 (item 12): staging is PER-SERVER now — server_ids is
+    the set of entry ids whose backend scan succeeded, and only
+    their staged rows are replaced; a down server's earlier-staged
+    rows for today survive a partial scan (before, ANY failure
+    skipped staging entirely, so one slow server silently killed
+    the whole night's staging). The FREEZE half stays all-or-nothing
+    (freeze=False on a partial scan): a partially-frozen day would
+    drop the unfrozen servers' live rows from the day view, so a
+    day freezes only on a complete scan — the safe degradation is
+    that it stays live-derived until a complete scan runs. Callers
+    that pass neither new argument get the old behaviour exactly
+    (whole-day replace + freeze)."""
     with _SOLD_LEDGER_LOCK:
         db = get_db()
         today_iso = today.isoformat()
         # v6.2.46: repair any misattributed staged rows BEFORE the
         # freeze below books them into the ledger.
         clean_misattributed_stage_rows(db)
-        for (d,) in db.execute(
-                "SELECT DISTINCT sale_date FROM sold_stage "
-                "WHERE sale_date < ?", (today_iso,)).fetchall():
-            db.execute(
-                "INSERT OR IGNORE INTO sold_ledger "
-                "(sale_date, owner, server_id, name, months, country, "
-                "server_name, created_at, protocol, gb) "
-                "SELECT sale_date, owner, server_id, name, months, "
-                "country, server_name, created_at, protocol, gb "
-                "FROM sold_stage "
-                "WHERE sale_date=?", (d,))
-            db.execute("DELETE FROM sold_stage WHERE sale_date=?", (d,))
+        if freeze:
+            for (d,) in db.execute(
+                    "SELECT DISTINCT sale_date FROM sold_stage "
+                    "WHERE sale_date < ?", (today_iso,)).fetchall():
+                db.execute(
+                    "INSERT OR IGNORE INTO sold_ledger "
+                    "(sale_date, owner, server_id, name, months, country, "
+                    "server_name, created_at, protocol, gb, price_ks) "
+                    "SELECT sale_date, owner, server_id, name, months, "
+                    "country, server_name, created_at, protocol, gb, "
+                    "price_ks FROM sold_stage "
+                    "WHERE sale_date=?", (d,))
+                db.execute("DELETE FROM sold_stage WHERE sale_date=?",
+                           (d,))
         me = current_user()["username"]
-        db.execute("DELETE FROM sold_stage WHERE sale_date=? AND owner=?",
-                   (today_iso, me))
+        if server_ids is None:
+            db.execute("DELETE FROM sold_stage WHERE sale_date=? "
+                       "AND owner=?", (today_iso, me))
+        else:
+            _ids = sorted(server_ids)
+            if _ids:
+                # v6.2.49 (item 12): replace ONLY the successful
+                # servers' staged rows for today — a down server's
+                # rows staged earlier today stay put.
+                _ph = ",".join("?" for _ in _ids)
+                db.execute(
+                    "DELETE FROM sold_stage WHERE sale_date=? "
+                    "AND owner=? AND server_id IN (%s)" % _ph,
+                    (today_iso, me, *_ids))
         for b in sold_rows:
             db.execute(
                 "INSERT OR IGNORE INTO sold_stage "
                 "(sale_date, owner, server_id, name, months, country, "
-                "server_name, created_at, protocol, gb) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "server_name, created_at, protocol, gb, price_ks) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (today_iso, me, b["server_id"], b["key"], b["months"],
                  b["country"], b.get("server", ""), b["created_at"],
-                 b.get("protocol") or "", b.get("gb")))
+                 b.get("protocol") or "", b.get("gb"),
+                 b.get("price_ks") or 0))
         db.commit()
 
 
@@ -1937,7 +2286,7 @@ def ledger_rows_for(owner, start_date, end_date):
     to the live scan."""
     rows = get_db().execute(
         "SELECT sale_date, server_id, name, months, country, "
-        "server_name, created_at, protocol, gb FROM sold_ledger "
+        "server_name, created_at, protocol, gb, price_ks FROM sold_ledger "
         "WHERE owner=? AND sale_date>=? AND sale_date<? "
         "ORDER BY sale_date DESC, created_at DESC",
         (owner, start_date.isoformat(), end_date.isoformat())).fetchall()
@@ -1950,7 +2299,7 @@ def ledger_rows_for(owner, start_date, end_date):
             "server": r["server_name"], "server_id": r["server_id"],
             "key": r["name"], "created_at": r["created_at"],
             "protocol": r["protocol"] or "",
-            "gb": r["gb"]})
+            "gb": r["gb"], "price_ks": r["price_ks"] or 0})
     return by_date
 
 
@@ -2295,6 +2644,12 @@ def _price_for_row(username, row, presets=None):
     0: never borrow another owner's price. `presets` lets a caller
     pass the already-fetched tiers instead of re-reading them per row."""
     row = row or {}
+    # v6.2.49 (item 9): the ACTUAL price paid wins over the preset —
+    # a customer who paid a different amount keeps that amount in
+    # every money read (TODAY'S SOLD KEY, the MONEY bar, the frozen
+    # ledger). 0 / missing = preset price, same as before.
+    if (row.get("price_ks") or 0) > 0:
+        return int(row["price_ks"])
     if row.get("protocol") == "vless" and row.get("gb") is not None:
         tiers = (presets or get_user_presets(username)).get("vless", [])
         for t in tiers:
@@ -3465,17 +3820,35 @@ def api_clients(server_id):
     # v6.2.22 (W2, item 2): the moved-key tag — the latest move
     # into this server per key, so the card shows "SG → JP".
     _moves = latest_move_for_server(server_id)
+    # v6.2.49 (item 5): the card warning strip — the same
+    # key_warnings the overview scan uses for the CHECK KEYS bar,
+    # so the strip and the bar always agree. Test keys are skipped
+    # (transient, not customer keys).
+    _presets = get_user_presets(server.get("owner") or "admin")
+    _clients_out = []
+    for c in clients:
+        _pc = public_client(server_id, c,
+                            created.get(c["name"]) or
+                            c.get("created_at") or 0,
+                            _is_new_for(meta, c, _now),
+                            _moves.get(c["name"]))
+        if is_test_key(c["name"]):
+            _pc["warnings"] = []
+        else:
+            _proto, _gb = _sold_proto_gb(server["type"], c)
+            _pc["warnings"] = key_warnings(
+                c["name"],
+                created.get(c["name"]) or c.get("created_at") or 0,
+                c.get("expiry") or 0, c.get("used") or 0,
+                c.get("limit") or 0, _proto, _gb,
+                server.get("owner") or "admin", _presets)
+        _clients_out.append(_pc)
     return jsonify({"ok": True, "server": server["name"],
                     "vless": vless_info,
                     # v6.2.8 (item 4): the panel's own created_at wins;
                     # otherwise the server's own (Marzban users carry
                     # created_at; 3X-UI clients have none, so 0).
-                    "clients": [public_client(server_id, c,
-                                              created.get(c["name"]) or
-                                              c.get("created_at") or 0,
-                                              _is_new_for(meta, c, _now),
-                                              _moves.get(c["name"]))
-                                for c in clients]})
+                    "clients": _clients_out})
 
 
 @app.route("/api/server/<int:server_id>/link/<path:name>")
@@ -3548,6 +3921,24 @@ def api_add_key(server_id):
         months = 0
     if not 1 <= months <= 12:
         return jsonify({"ok": False, "error": "months must be 1..12"}), 400
+    # v6.2.49 (item 9): the ACTUAL price the customer paid — the
+    # preset price is the default, the reseller overrides it only
+    # when the customer paid a different amount; the sale records
+    # this, not the preset.
+    actual_price = None
+    if data.get("actual_price") is not None:
+        try:
+            actual_price = int(float(data.get("actual_price")))
+        except (TypeError, ValueError):
+            actual_price = 0
+        if not actual_price or actual_price <= 0 \
+                or actual_price > 100000000:
+            return jsonify({"ok": False,
+                            "error": "actual_price must be a positive "
+                                     "number of Ks"}), 400
+    # v6.2.49 (item 4): credit — the key is created on the server
+    # but recorded as credit, NOT staged as a sale.
+    is_credit = bool(data.get("credit"))
     # v6.1.6 (v6.2.45): the GB comes from the SERVER OWNER's preset
     # tier for this protocol — an admin creating a key on a reseller's
     # server must get the reseller's GB, not the admin's own tier. A
@@ -3597,8 +3988,32 @@ def api_add_key(server_id):
         link = client.build_link(created)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
-    note_key_created(server_id, name)
-    _audit("key_created", "Outline key %s created (%dM)" % (name, months), target=name, server_id=server_id)
+    note_key_created(server_id, name,
+                     source="credit" if is_credit else "add")
+    # v6.2.49 (item 9): store the actual price paid — the scan
+    # prices this sale from it instead of the preset.
+    _price = actual_price
+    if _price is None:
+        _price = _price_for_row(server.get("owner") or "admin",
+                                {"months": months, "protocol": "outline",
+                                 "gb": gb})
+    if actual_price:
+        get_db().execute(
+            "UPDATE panel_keys SET actual_price_ks=? "
+            "WHERE server_id=? AND name=?",
+            (actual_price, server_id, name))
+        get_db().commit()
+    if is_credit:
+        # v6.2.49 (item 4): record the pending debt — the key is
+        # live on the server, but the sale counts only on the day
+        # the customer pays (see /api/credits/paid).
+        note_credit_created(server_id, name,
+                            server.get("owner") or "admin", months, gb,
+                            _price, "outline",
+                            current_user()["username"])
+    _audit("key_created", "Outline key %s created (%dM)%s" % (
+        name, months, " — credit" if is_credit else ""),
+        target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     gb_disp = str(int(gb)) if float(gb).is_integer() else str(gb)
     if is_preset and custom_date is None:
@@ -3613,7 +4028,8 @@ def api_add_key(server_id):
                     "limit": total_bytes, "created_at": int(time.time()),
                     "custom": bool(not is_preset
                                   or custom_date is not None),
-                    "summary": summary})
+                    "summary": summary,
+                    "credit": is_credit, "price_ks": _price})
 
 
 @app.route("/api/server/<int:server_id>/delete-key", methods=["POST"])
@@ -3838,6 +4254,14 @@ def api_move_key(server_id, name):
         # source panel_keys row is deleted (see _move_sale_attribution).
         orig_created, orig_months = _move_sale_attribution(
             server_id, name, cur)
+        # v6.2.49 (item 4): a credit key keeps its pending entry —
+        # capture it BEFORE note_key_deleted (below) drops it, so
+        # it can be re-recorded on the target server.
+        _credit_row = get_db().execute(
+            "SELECT months, gb, price_ks, protocol, created_at, "
+            "created_by FROM panel_credits "
+            "WHERE server_id=? AND name=?",
+            (server_id, name)).fetchone()
         # The target must already hold a key with this name — refuse
         # before creating anything.
         tclient = make_client(target)
@@ -3932,6 +4356,19 @@ def api_move_key(server_id, name):
     # The target key is a fresh issue for the Newest sort / New
     # badge, but source='move' — never a sale, on either server.
     note_key_created(target_id, name, source="move")
+    # v6.2.49 (item 4): a credit key moved to another server keeps
+    # its pending entry — re-record it on the target (same amount,
+    # same issue date) so it stays payable there.
+    if _credit_row:
+        get_db().execute(
+            "INSERT INTO panel_credits(server_id, name, owner, months, "
+            "gb, price_ks, protocol, created_at, created_by) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (target_id, name, target.get("owner") or "admin",
+             _credit_row["months"], _credit_row["gb"],
+             _credit_row["price_ks"], _credit_row["protocol"],
+             _credit_row["created_at"], _credit_row["created_by"]))
+        get_db().commit()
     note_move(name, source, target, me, orig_created, orig_months)
     _audit("key_moved", "Key %s moved %s -> %s" % (name, source["name"], target["name"]), target=name, server_id=target_id)
     HEALTH_CACHE.pop(server_id, None)
@@ -4033,6 +4470,115 @@ def api_moves():
                 "moves_history": _moves_history_payload(orows, today)}
         payload["moves_by_owner"] = by_owner
     return jsonify(payload)
+
+
+# ---------------------------------------------------------------- v6.2.49 (item 4): credit keys
+@app.route("/api/credits")
+@login_required
+def api_credits():
+    """Pending credit keys: keys this panel created on credit that
+    the customer has not paid for yet. A reseller sees ONLY their
+    own; the admin sees all. Each row carries the amount owed (the
+    actual price when one was recorded, else the preset price at
+    issue), the issue date and the days waiting — the CREDIT bar and
+    its list read this, NOT the sold totals (a credit key is not a
+    sale until it is paid)."""
+    u = current_user()
+    today = today_mm_date()
+    db = get_db()
+    if u["role"] == "admin":
+        rows = db.execute(
+            "SELECT * FROM panel_credits ORDER BY created_at DESC"
+            ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT * FROM panel_credits WHERE owner=? "
+            "ORDER BY created_at DESC", (u["username"],)).fetchall()
+    servers = {r["id"]: r for r in db.execute(
+        "SELECT id, name, country FROM servers").fetchall()}
+    out = []
+    total_owed = 0
+    for r in rows:
+        srv = servers.get(r["server_id"])
+        created_date = datetime.fromtimestamp(
+            r["created_at"], MM).date()
+        out.append({
+            "server_id": r["server_id"],
+            "server_name": srv["name"] if srv is not None else "",
+            "country": srv["country"] if srv is not None else "",
+            "name": r["name"],
+            "owner": r["owner"],
+            "months": r["months"],
+            "gb": r["gb"],
+            "price_ks": r["price_ks"],
+            "protocol": r["protocol"] or "outline",
+            "created_at": r["created_at"],
+            "created_date": created_date.isoformat(),
+            "days_waiting": max(0, (today - created_date).days),
+            "created_by": r["created_by"] or ""})
+        total_owed += r["price_ks"] or 0
+    return jsonify({"ok": True, "credits": out,
+                    "count": len(out), "total_owed": total_owed})
+
+
+@app.route("/api/credits/paid", methods=["POST"])
+@login_required
+def api_credits_paid():
+    """Mark a credit key PAID: the sale lands in TODAY's (the
+    payment day's) sales, not the issue day's. The panel_keys row
+    flips from source='credit' to source='add' with created_at=now,
+    so the next overview scan stages it as a sale dated today —
+    the same mechanism as a fresh Add Key, with months bucketed
+    from payment day to expiry (a 1M key paid a few days late still
+    buckets 1M: months_for_duration rounds days/30 half-up, with a
+    floor of 1). The panel_credits row is deleted, so the CREDIT
+    bar drops by one and the amount stops being owed. A reseller
+    can only mark their own credits paid; the admin can mark any.
+    If the key no longer exists (deleted before payment), the sale
+    cannot be staged — the request fails and the entry stays for
+    the admin to sort out by hand."""
+    u = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        server_id = int(data.get("server_id") or 0)
+    except (TypeError, ValueError):
+        server_id = 0
+    name = (data.get("name") or "").strip()
+    if not server_id or not name:
+        return jsonify({"ok": False,
+                        "error": "server_id and name are required"}), 400
+    db = get_db()
+    row = db.execute(
+        "SELECT * FROM panel_credits WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    if not row:
+        return jsonify({"ok": False,
+                        "error": "no pending credit for that key"}), 404
+    if u["role"] != "admin" and row["owner"] != u["username"]:
+        return jsonify({"ok": False,
+                        "error": "not your credit"}), 403
+    pk = db.execute(
+        "SELECT 1 FROM panel_keys WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    if not pk:
+        return jsonify({"ok": False,
+                        "error": "key no longer exists — it was deleted "
+                                 "before payment; the sale cannot be "
+                                 "staged"}), 409
+    now = int(time.time())
+    # Flip to a sale dated the PAYMENT day (see docstring).
+    note_key_created(server_id, name, created_at=now, source="add")
+    db.execute("DELETE FROM panel_credits WHERE server_id=? AND name=?",
+               (server_id, name))
+    db.commit()
+    _audit("credit_paid",
+           "Credit key %s paid (%s Ks) — sale dated %s"
+           % (name, row["price_ks"], today_mm_date().isoformat()),
+           target=name, server_id=server_id)
+    invalidate_overview()
+    return jsonify({"ok": True, "name": name, "server_id": server_id,
+                    "price_ks": row["price_ks"],
+                    "paid_date": today_mm_date().isoformat()})
 
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/toggle",
@@ -4855,6 +5401,12 @@ def api_key_overview():
     # both, and the full payload is cached for the lists endpoint.
     payload, any_failed = _full_overview_payload()
     slim = _slim_overview_payload(payload)
+    # v6.2.49 (item 12): the slim payload carries the scan's partial
+    # flag, so the 23:58 recount can tell a partial scan from a
+    # complete one (before, a stale-cache "ok" masked a missed
+    # staging). The flag rides the cached payload too — it describes
+    # the scan that produced it.
+    slim["partial"] = bool(any_failed)
     # v6.2.12: stale-on-failure. A partial scan must never overwrite
     # the last good numbers: one slow backend used to swing Active
     # Keys 5,017 -> 4,409 and back on every refresh, because its four
@@ -5013,6 +5565,23 @@ def _compute_overview_payload():
     # attribution (see _move_sale_attribution) so it keeps counting
     # on the original server/day after the key is gone from there.
     move_maps = {s["id"]: move_names(s["id"]) for s in servers}
+    # v6.2.49 (item 4): credit keys are never sales until paid
+    # (see credit_names).
+    credit_maps = {s["id"]: credit_names(s["id"]) for s in servers}
+    # v6.2.49 (item 9): the ACTUAL price paid per panel-created key,
+    # so a sold row prices at what the customer really paid instead
+    # of the preset. One query for all scanned servers; the lookup
+    # below tries the row's own entry first, then any entry on the
+    # same backend (a tagged key's row may sit on the tag owner's
+    # entry while the scan reads another entry of the backend).
+    _price_map = {}
+    if servers:
+        _ph = ",".join("?" for _ in servers)
+        for _r in get_db().execute(
+                "SELECT server_id, name, actual_price_ks FROM panel_keys "
+                "WHERE actual_price_ks > 0 AND server_id IN (%s)" % _ph,
+                tuple(s["id"] for s in servers)).fetchall():
+            _price_map[(_r["server_id"], _r["name"])] = _r["actual_price_ks"]
     move_out_maps = {s["id"]: moves_from_server(s["id"])
                      for s in servers}
     # v6.2.14: shared-backend attribution — which entry created each
@@ -5077,6 +5646,12 @@ def _compute_overview_payload():
     over90_keys = []
     over90_seen = set()
     over90_count = 0
+    # v6.2.49 (item 5): CHECK KEYS warnings, collected in the same
+    # scan — one row per key per backend, bucketed by owner (see the
+    # collection loop inside `if ok:` below).
+    _check_by_owner = {}
+    _check_seen = set()
+    _check_presets = {}
     per_server_online = {}
     buckets = {}
     # v6.2.12: fetch each backend ONCE and share the client list
@@ -5198,6 +5773,7 @@ def _compute_overview_payload():
             sold_map = sold_maps[full["id"]]
             swaps = swap_maps[full["id"]]
             moves = move_maps[full["id"]]
+            credits = credit_maps[full["id"]]
             if full["type"] == "xui":
                 seen = ensure_first_seen(
                     full["id"], [c["name"] for c in clients])
@@ -5208,11 +5784,61 @@ def _compute_overview_payload():
             # overview only loads their own servers, so the visible
             # grouping made a shared backend look like one entry.
             same_backend_ids = all_backend_ids[backend_key(full)]
+            # v6.2.49 (item 5): CHECK KEYS — one pass over every
+            # live key on this backend, flagging name-date vs
+            # expiry, term vs tier, missing expiry and missing GB
+            # (see key_warnings). Deduped once per backend (shared
+            # entries share one client list); a tagged key buckets
+            # to its TAG owner, exactly like a sale; the row points
+            # at the tag owner's entry on the backend, so the tap
+            # opens a server the owner can actually open. Test keys
+            # are skipped — they are transient, not customer keys.
+            for c in clients:
+                if is_test_key(c["name"]):
+                    continue
+                _ck = (backend_key(full), c["name"])
+                if _ck in _check_seen:
+                    continue
+                _check_seen.add(_ck)
+                _c_created = (sold_map.get(c["name"])
+                              or c.get("created_at")
+                              or seen.get(c["name"]) or 0)
+                _c_proto, _c_gb = _sold_proto_gb(full["type"], c)
+                _c_owner = tag_owner_for_name(
+                    c["name"], th_xi=_is_th_xi_entry(full))
+                _c_entry = full
+                if _c_owner is not None:
+                    _c_entry = _backend_owner_entry.get(
+                        (backend_key(full), _c_owner)) or full
+                else:
+                    _c_owner = full["owner"]
+                _c_presets = _check_presets.get(_c_owner)
+                if _c_presets is None:
+                    _c_presets = get_user_presets(_c_owner)
+                    _check_presets[_c_owner] = _c_presets
+                _issues = key_warnings(
+                    c["name"], _c_created, c.get("expiry") or 0,
+                    c.get("used") or 0, c.get("limit") or 0,
+                    _c_proto, _c_gb, _c_owner, _c_presets)
+                if _issues:
+                    _check_by_owner.setdefault(_c_owner, []).append({
+                        "name": strip_key_date(c["name"]),
+                        "key": c["name"],
+                        "server": _c_entry["name"],
+                        "server_id": _c_entry["id"],
+                        "country": _c_entry.get("country") or "",
+                        "owner": _c_owner,
+                        "issues": _issues})
             for c in clients:
                 if c["name"] in swaps:
                     continue  # v6.2.9: a swap is never a sale
                 if c["name"] in moves:
                     continue  # v6.2.22 (W2): a move is never a sale
+                if c["name"] in credits:
+                    # v6.2.49 (item 4): a credit key is not a sale
+                    # until the customer pays — it counts on the
+                    # PAYMENT day, never the issue day.
+                    continue
                 # v6.2.14: shared-backend attribution (Hoddify rule).
                 # This panel created this name on ANOTHER entry of
                 # the same backend, and not on this entry — it is
@@ -5276,6 +5902,15 @@ def _compute_overview_payload():
                 else:
                     _bucket_owner = full["owner"]
                     _row_entry = full
+                # v6.2.49 (item 9): the actual price paid rides the
+                # row — the row's own entry first, then any entry on
+                # the same backend (see the _price_map note above).
+                _price = _price_map.get((_row_entry["id"], c["name"]))
+                if _price is None:
+                    for _sid in same_backend_ids:
+                        _price = _price_map.get((_sid, c["name"]))
+                        if _price is not None:
+                            break
                 sold_by_owner_rows.setdefault(
                     _bucket_owner, []).append({
                     "name": strip_key_date(c["name"]),
@@ -5289,7 +5924,8 @@ def _compute_overview_payload():
                     "key": c["name"],
                     "created_at": created,
                     "protocol": _proto,
-                    "gb": _gb})
+                    "gb": _gb,
+                    "price_ks": _price or 0})
             # v6.2.22 (W2): a sale that moved AWAY still counts on
             # its original server/day — the key is gone from this
             # server's live list, so the scan above can no longer
@@ -5339,6 +5975,14 @@ def _compute_overview_payload():
                     _m_bucket = _m_tag
                 else:
                     _m_bucket = full["owner"]
+                # v6.2.49 (item 9): the actual price paid rides the
+                # row too (source entry first, then the backend).
+                _m_price = _price_map.get((full["id"], m["key_name"]))
+                if _m_price is None:
+                    for _sid in same_backend_ids:
+                        _m_price = _price_map.get((_sid, m["key_name"]))
+                        if _m_price is not None:
+                            break
                 sold_by_owner_rows.setdefault(
                     _m_bucket, []).append({
                     "name": strip_key_date(m["key_name"]),
@@ -5349,7 +5993,8 @@ def _compute_overview_payload():
                     "key": m["key_name"],
                     "created_at": m["orig_created_at"],
                     "protocol": _rproto,
-                    "gb": _rgb})
+                    "gb": _rgb,
+                    "price_ks": _m_price or 0})
     # v6.2.19 (item 4): the caller's own sold rows — exactly the
     # v6.2.9/10/15 set (own servers only), so staging, history and
     # the ledger below are unchanged.
@@ -5383,18 +6028,25 @@ def _compute_overview_payload():
             key=lambda r: r["expiry"],
             reverse=True)[:OVERVIEW_LIST_CAP]}
     # v6.2.15 (item 4): stage today's live list + freeze any earlier
-    # staged day into the closing-total ledger. Skipped on a failed
-    # scan — a partial list must never replace today's stage.
+    # staged day into the closing-total ledger. v6.2.49 (item 12):
+    # staging is PER-SERVER now — the successful servers' rows are
+    # staged even on a partial scan, so one slow/down server no
+    # longer silently kills the whole night's staging; the FREEZE
+    # half still needs a complete scan (a partially-frozen day
+    # would drop the unfrozen servers' live rows from the day view).
     # TODAY's rows only: passing the whole 30-day sold_all would
     # stamp every past sale with today's date, and the midnight
     # freeze would then book all 30 days' sales into one ledger
     # day (total30 inflates).
-    if not any_failed:
-        stage_and_freeze_sold(
-            [b for b in sold_all
-             if datetime.fromtimestamp(b["created_at"], MM).date()
-             == today],
-            today)
+    _ok_server_ids = {s["id"] for s in servers
+                      if scan_results[backend_key(s)][2]}
+    stage_and_freeze_sold(
+        [b for b in sold_all
+         if datetime.fromtimestamp(b["created_at"], MM).date()
+         == today],
+        today,
+        server_ids=_ok_server_ids,
+        freeze=not any_failed)
     # v6.2.40 (item 4): one-time protocol/gb backfill for pre-v6.2.40
     # ledger rows — admin scans only, from the already-fetched lists
     # (see _backfill_ledger_protocol). Deliberately NOT gated on a
@@ -5632,7 +6284,21 @@ def _compute_overview_payload():
                "over90": ({"count": over90_count, "keys": over90_keys}
                           if current_user()["role"] == "admin" else None),
                "resellers_online": resellers_online,
-               "today_money": today_money}
+               "today_money": today_money,
+               # v6.2.49 (item 5): CHECK KEYS — the caller's own
+               # warnings (count + list, capped at the same 100-row
+               # cap as the other lists); the admin additionally
+               # gets one bucket per owner, so the TOTAL bar and the
+               # per-owner channel bars read the same rows.
+               "check_keys": {
+                   "count": len(_check_by_owner.get(me, [])),
+                   "keys": _check_by_owner.get(me, [])[
+                       :OVERVIEW_LIST_CAP]},
+               "check_keys_by_owner": (
+                   {o: {"count": len(rows),
+                        "keys": rows[:OVERVIEW_LIST_CAP]}
+                    for o, rows in _check_by_owner.items()}
+                   if current_user()["role"] == "admin" else None)}
     # v6.2.40 (item 1): today_vs_yesterday off the SAME day payloads
     # the ?day= view reads — _day_totals / _day_months, the exact
     # functions behind _day_tvy. For today the day payload is the
@@ -6065,6 +6731,22 @@ def api_add_vless_key(server_id):
         months = 0
     if not 1 <= months <= 12:
         return jsonify({"ok": False, "error": "months must be 1..12"}), 400
+    # v6.2.49 (item 9): the ACTUAL price the customer paid — same
+    # rule as the Outline route (see api_add_key).
+    actual_price = None
+    if data.get("actual_price") is not None:
+        try:
+            actual_price = int(float(data.get("actual_price")))
+        except (TypeError, ValueError):
+            actual_price = 0
+        if not actual_price or actual_price <= 0 \
+                or actual_price > 100000000:
+            return jsonify({"ok": False,
+                            "error": "actual_price must be a positive "
+                                     "number of Ks"}), 400
+    # v6.2.49 (item 4): credit — created on the server, recorded as
+    # credit, NOT staged as a sale.
+    is_credit = bool(data.get("credit"))
     # v6.1.6 (v6.2.45): GB from the SERVER OWNER's VLESS preset tier
     # (see resolve_preset_gb) — not the caller's own tier, so an admin
     # creating on a reseller's server gets the reseller's GB; a GB
@@ -6105,7 +6787,26 @@ def api_add_vless_key(server_id):
         exp_ts = exp_ms // 1000
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
-    note_key_created(server_id, name)
+    note_key_created(server_id, name,
+                     source="credit" if is_credit else "add")
+    # v6.2.49 (items 4 + 9): actual price + credit — same rule as
+    # the Outline route (see api_add_key).
+    _price = actual_price
+    if _price is None:
+        _price = _price_for_row(server.get("owner") or "admin",
+                                {"months": months, "protocol": "vless",
+                                 "gb": gb})
+    if actual_price:
+        get_db().execute(
+            "UPDATE panel_keys SET actual_price_ks=? "
+            "WHERE server_id=? AND name=?",
+            (actual_price, server_id, name))
+        get_db().commit()
+    if is_credit:
+        note_credit_created(server_id, name,
+                            server.get("owner") or "admin", months, gb,
+                            _price, "vless",
+                            current_user()["username"])
     HEALTH_CACHE.pop(server_id, None)
     gb_disp = str(int(gb)) if float(gb).is_integer() else str(gb)
     if is_preset and custom_date is None:
@@ -6114,7 +6815,9 @@ def api_add_vless_key(server_id):
     else:
         summary = "VLESS • %s GB • exp %s" % (gb_disp,
                                               exp_date.isoformat())
-    _audit("key_created", "VLESS key %s created (%dM)" % (name, months), target=name, server_id=server_id)
+    _audit("key_created", "VLESS key %s created (%dM)%s" % (
+        name, months, " — credit" if is_credit else ""),
+        target=name, server_id=server_id)
     return jsonify({"ok": True, "name": name, "links": links,
                     "link": links["primary"],
                     "expiry": exp_date.isoformat(), "expiry_ts": exp_ts,
@@ -6123,7 +6826,8 @@ def api_add_vless_key(server_id):
                     "limit": total_bytes, "created_at": int(time.time()),
                     "custom": bool(not is_preset
                                   or custom_date is not None),
-                    "summary": summary})
+                    "summary": summary,
+                    "credit": is_credit, "price_ks": _price})
 
 
 # ---------------------------------------------------------------- v6.1 bulk keys
