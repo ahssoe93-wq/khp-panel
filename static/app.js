@@ -286,6 +286,41 @@ function applyCredits(j) {
   CREDITS = j || {count: 0, total_owed: 0, credits: []};
   renderAdminDashRows();
 }
+// v6.2.51 (item 7): MANUAL per-user server pins for the SERVERS
+// one-card, from /api/server-pins. PINS is the ordered pin list
+// (the order the user pinned them in); PIN_SET is its membership
+// set. A pinned server moves to the TOP of the expanded list AND
+// shows on the collapsed dashboard card, with a gold Sales Badge.
+// Pins are per login user, persisted server-side, never automatic
+// (no auto-pin). DEC_SALES is the current month's sales per
+// server id, from /api/server-december-sales — the badge count.
+let PINS = [], PIN_SET = new Set(), PINS_LOADED = false;
+let DEC_SALES = {}, DEC_SALES_LOADED = false;
+function applyPins(j) {
+  PINS_LOADED = true;
+  PINS = (j && j.pins) || [];
+  PIN_SET = new Set(PINS);
+  if (document.getElementById('server-list')) renderServers();
+}
+async function loadPins() {
+  try {
+    const j = await api('/api/server-pins');
+    applyPins(j);
+  } catch (e) { /* a failed pins fetch leaves the last known set */ }
+  return PINS;
+}
+function applyDecemberSales(j) {
+  DEC_SALES_LOADED = true;
+  DEC_SALES = (j && j.sales) || {};
+  if (document.getElementById('server-list')) renderServers();
+}
+async function loadDecemberSales() {
+  try {
+    const j = await api('/api/server-december-sales');
+    applyDecemberSales(j);
+  } catch (e) { /* a failed fetch leaves the last known set */ }
+  return DEC_SALES;
+}
 // v6.2.25 (W4, r) + v6.2.26 (W5, items 17+18): the notices visible
 // to the caller ([] = none / not loaded). Each: {text, updated_at,
 // posted_by, posted_by_label}; the writer's own also carry
@@ -570,6 +605,8 @@ async function loadDashboard(force) {
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const creditsP = api('/api/credits').catch(() => null); // v6.2.49 (item 4)
+    const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
+    const decP = loadDecemberSales().catch(() => null); // v6.2.51 (item 7)
     const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const sj = await api('/api/servers');
@@ -624,6 +661,11 @@ async function loadDashboard(force) {
     // first load, not only on the next refresh.
     const cj = await creditsP;
     if (cj) applyCredits(cj);
+    // v6.2.51 (item 7): pins + December sales landed in parallel
+    // too — apply them so the SERVERS card shows pinned rows and
+    // Sales Badges on the first load, not only on the next refresh.
+    await pinsP;
+    await decP;
     // v6.2.26 (item 4): a Main Back landing collapses every dashboard
     // section (consumes the one-shot flag; also finalizes the
     // collapse now that SERVERS is fresh — see
@@ -634,6 +676,9 @@ async function loadDashboard(force) {
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
     if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
+    // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
+    // card (consumes the one-shot flag set by backToServersFromServer).
+    if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard();
     // v6.2.26 (W5, item 16): a return from the Settings ‹ Back
     // button lands at the dashboard BOTTOM (Settings pill spot).
     maybeScrollSettingsBack();
@@ -659,6 +704,8 @@ async function refreshDashboardQuiet() {
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const creditsP = api('/api/credits').catch(() => null); // v6.2.49 (item 4)
+    const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
+    const decP = loadDecemberSales().catch(() => null); // v6.2.51 (item 7)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const h = await healthP;
     if (h) {
@@ -684,6 +731,8 @@ async function refreshDashboardQuiet() {
     if (mj2) applyMoves(mj2);
     const cj2 = await creditsP; // v6.2.49 (item 4): same, for credits
     if (cj2) applyCredits(cj2);
+    await pinsP; // v6.2.51 (item 7): same, for pins
+    await decP; // v6.2.51 (item 7): same, for December sales
     await noticeP; // v6.2.25 (W4, r): a new/edited notice shows up within 60s
     await labelsP; // v6.2.34 (W2, item 2): rows carry the caller's own names
     renderServers(); // v6.2.34 (W2, item 2): THE one render of the tick.
@@ -4407,35 +4456,13 @@ function renderServers() {
   }
   // v6.1: the Super Admin sees owner grouping — MY SERVERS on top, then
   // OTHERS' with one sub-group per reseller (channel name). Resellers
-  // keep the country grouping (they only ever see their own servers).
+  // see their own servers as ONE SERVERS card (v6.2.51 item 7 — no
+  // country accordion any more).
   if (IS_ADMIN) { renderServersByOwner(el, list, f); return; }
-  // group by country: Singapore / Japan / Thailand first, then the rest
-  const groups = {};
-  list.forEach(s => {
-    const g = s.country || 'Other';
-    (groups[g] = groups[g] || []).push(s);
-  });
-  const order = Object.keys(groups).sort((a, b) => {
-    const ia = COUNTRY_ORDER.indexOf(countryName(a)), ib = COUNTRY_ORDER.indexOf(countryName(b));
-    if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    return a.localeCompare(b);
-  });
-  const html = order.map(g => {
-    const items = groups[g];
-    // a filter forces every group open so matches are always findable
-    const collapsed = f ? false : !EXPANDED.has(g);
-    const chev = collapsed ? '▼' : '▲';
-    let html = '<div class="group-h country" data-group="' + esc(g) + '" onclick="toggleGroup(\'' + esc(g) + '\')">' +
-      '<span class="gflag">' + flagFor(g === 'Other' ? '' : g) + '</span>' +
-      '<b>' + esc(countryName(g)) + '</b>' +
-      groupMetaHtml(items, true) +
-      // v6.1.13: the chevron sits in .g-actions at the FAR RIGHT —
-      // before, it hung mid-row with empty space to its right.
-      '<span class="g-actions"><span class="chev chev-l2">' + chev + '</span></span></div>';
-    if (collapsed) return html;
-    html += items.map(serverRowHtml).join('');
-    return html;
-  }).join('') +
+  // v6.2.51 (item 7): the reseller's own servers are ONE SERVERS
+  // card (no country accordion any more) — same card as the
+  // admin's MINE / channel cards, key 'own'.
+  const html = serversCardHtml(list, f, '') +
   // v6.1.1: reseller dashboards end with the three key sections,
   // scoped to ALL of the reseller's own servers (same pattern as the
   // admin's MY SERVERS group, below the country groups).
@@ -4448,12 +4475,11 @@ function renderServers() {
 /* v6.1.1: admin owner grouping — nested drill-down.
    MY SERVERS (his 12) expanded by default; OTHERS' (the 42 reseller
    servers) collapsed by default; inside it one collapsed sub-group
-   per reseller, headed by their channel name. Tapping a top group
-   opens SG / JP / TH country groups inside it (collapsed by default);
-   tapping a channel drops its country groups down directly (v6.2.19
-   item 5: no SERVERS heading inside a channel expansion). Below each
-   owner/channel's country groups sit the three key sections, scoped
-   to ALL of that owner's servers. */
+   per reseller, headed by their channel name. v6.2.51 (item 7):
+   inside each owner/channel sits ONE SERVERS card (no SG/JP/TH
+   country groups any more — the card lists every server flat,
+   pinned first). Below each owner/channel's SERVERS card sit the
+   key sections, scoped to ALL of that owner's servers. */
 function renderServersByOwner(el, list, f) {
   const mine = list.filter(s => s.owner === 'admin');
   const others = list.filter(s => s.owner !== 'admin');
@@ -4472,44 +4498,144 @@ function renderServersByOwner(el, list, f) {
   if (lastServersHtml !== html) { el.innerHTML = html; lastServersHtml = html; }
   fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
 }
-/* Country groups inside one owner/channel: SG / JP / TH first, then
-   the rest. keyPrefix is 'owner:admin', 'owner:sth28' (channel) or ''
-   for a reseller's own dashboard (plain country keys, as before). */
-function countryGroupsHtml(servers, f, keyPrefix) {
-  const groups = {};
-  servers.forEach(s => {
-    const g = s.country || 'Other';
-    (groups[g] = groups[g] || []).push(s);
-  });
-  const order = Object.keys(groups).sort((a, b) => {
-    const ia = COUNTRY_ORDER.indexOf(countryName(a)), ib = COUNTRY_ORDER.indexOf(countryName(b));
+/* v6.2.51 (item 7): SERVERS one-card — ONE solid deep-blue
+   (#1D4ED8) card per owner area, replacing the SG/JP/TH country
+   accordion (countryGroupsHtml is GONE). keyPrefix is
+   'owner:admin' (MINE), 'owner:<owner>' (channel) or '' for a
+   reseller's own dashboard — the card key is that, or 'own' for
+   the reseller case. Collapsed: title + totals subtitle + the
+   PINNED rows only. Expanded: ALL servers FLAT (no country
+   grouping), 60px rows (pin | flag | name | [gold Sales Badge] |
+   N keys | online dot). Pinned rows move to the TOP of the
+   expanded list, in pin order. The pin state is MANUAL, per user,
+   server-side (user_server_pins); NO auto-pin, NO "MAIN" label.
+   The badge ("N sales") is the server's current-month sales from
+   the panel's own ledger — only on pinned servers. */
+function serversCardKey(keyPrefix) {
+  return keyPrefix || 'own';
+}
+function serversCardOpenKey() {
+  try {
+    return localStorage.getItem('khp_servers_' + BODY_USER + '_open') || '';
+  } catch (e) { return ''; }
+}
+function serversCardIsOpen(key) {
+  return serversCardOpenKey() === key;
+}
+function serversCardAncestors(key) {
+  // Owner/channel headers that must stay open for the card to be
+  // visible (the card itself is NOT in EXPANDED — its open state
+  // lives in localStorage).
+  if (key === 'own') return [];
+  if (key === 'owner:admin') return ['owner:admin'];
+  return ['group:other', key];
+}
+function serversCardSub(servers) {
+  // The totals line under the title. All online: "13 servers •
+  // 1,374 keys • all online" (the approved sample). Any down:
+  // "13 Servers • 12 online • 1 Down" with the down count in
+  // light red. Keys count only online servers' clients, like
+  // groupMetaHtml. No health yet: "13 servers • checking…".
+  const hasHealth = servers.some(s => HEALTH[s.id]);
+  const online = servers.filter(s => HEALTH[s.id] && HEALTH[s.id].online).length;
+  const down = servers.length - online;
+  const keysTotal = servers.reduce((a, s) =>
+    a + ((HEALTH[s.id] && HEALTH[s.id].online) ? (HEALTH[s.id].clients || 0) : 0), 0);
+  const n = servers.length + ' server' + (servers.length === 1 ? '' : 's');
+  if (!hasHealth) return n + ' • checking…';
+  if (down === 0) {
+    return n + ' • ' + keysTotal.toLocaleString('en-US') + ' keys • all online';
+  }
+  return servers.length + ' Servers • ' + online + ' online • ' +
+    '<span class="servers-down">' + down + ' Down</span>';
+}
+function serversPinSVG(pinned) {
+  // Map-pin glyph (feather path): filled lime when pinned, outline
+  // light-blue when not — the approved samples.
+  if (pinned) return '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" fill="#A3E635"/><circle cx="12" cy="10" r="3" fill="#1D4ED8"/></svg>';
+  return '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" fill="none" stroke="#93C5FD" stroke-width="2"/><circle cx="12" cy="10" r="3" fill="none" stroke="#93C5FD" stroke-width="2"/></svg>';
+}
+function serversCardSort(list) {
+  // Pinned first, in pin order; then the rest by country (SG, JP,
+  // TH, other — the order the samples show) then name.
+  const pinned = [], rest = [];
+  list.forEach(s => (PIN_SET.has(s.id) ? pinned : rest).push(s));
+  pinned.sort((a, b) => PINS.indexOf(a.id) - PINS.indexOf(b.id));
+  rest.sort((a, b) => {
+    const ia = COUNTRY_ORDER.indexOf(countryName(a.country || 'Other')),
+      ib = COUNTRY_ORDER.indexOf(countryName(b.country || 'Other'));
     if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    return a.localeCompare(b);
+    return a.name.localeCompare(b.name);
   });
-  return order.map(g => {
-    const items = groups[g];
-    const key = keyPrefix ? keyPrefix + ':' + g : g;
-    // a filter forces every group open so matches are always findable
-    const collapsed = f ? false : !EXPANDED.has(key);
-    const chev = collapsed ? '▼' : '▲';
-    let html = '<div class="group-h country" data-group="' + esc(key) + '" onclick="toggleGroup(\'' + esc(key) + '\')">' +
-      '<span class="gflag">' + flagFor(g === 'Other' ? '' : g) + '</span>' +
-      '<b>' + esc(countryName(g)) + '</b>' +
-      groupMetaHtml(items, true) +
-      // v6.1.10: "+" on every country-group header (admin only) —
-      // opens the add-server form with that country pre-filled.
-      // The raw country value (e.g. 'SG') is passed so the new
-      // server joins this same group instead of a duplicate one.
-      // v6.1.13: "+" and chevron sit in .g-actions at the FAR RIGHT
-      // with a clear gap between them — before, they hung cramped
-      // mid-row with empty space to their right.
-      '<span class="g-actions">' +
-      (IS_ADMIN ? '<button class="group-add" title="Add server in ' + esc(countryName(g)) + '" onclick="event.stopPropagation();addServerFromGroup(\'' + esc(g).replace(/'/g, "\\'") + '\')">+</button>' : '') +
-      '<span class="chev chev-l2">' + chev + '</span></span></div>';
-    if (collapsed) return html;
-    html += items.map(serverRowHtml).join('');
-    return html;
-  }).join('');
+  return pinned.concat(rest);
+}
+function serversCardRowHtml(s, showPin) {
+  const h = HEALTH[s.id] || {};
+  const online = h.online === true;
+  const pinned = PIN_SET.has(s.id);
+  // The gold Sales Badge ("N sales") ONLY on a pinned server —
+  // and only once the December-sales feed has landed (no badge
+  // before that, never a fake 0).
+  const badge = (pinned && DEC_SALES_LOADED) ?
+    '<span class="sale-badge">' + (DEC_SALES[String(s.id)] || 0) + ' sales</span>' : '';
+  const keys = (h.clients != null) ?
+    '<span class="servers-keys">' + h.clients.toLocaleString('en-US') + ' keys</span>' : '';
+  // The pin button shows ONLY in the expanded list (the approved
+  // samples): on the collapsed card the pinned rows have no pin
+  // (they are already pinned — unpin from the expanded list).
+  const pin = showPin ?
+    '<button type="button" class="servers-pin" title="' + (pinned ? 'Unpin' : 'Pin') + '" onclick="event.stopPropagation();togglePin(' + s.id + ', event)">' + serversPinSVG(pinned) + '</button>' : '';
+  return '<div class="servers-row" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
+    pin +
+    '<span class="servers-flag">' + flagFor(s.country || '') + '</span>' +
+    '<span class="servers-name">' + esc(s.name) + '</span>' +
+    badge + keys +
+    '<span class="dot ' + (online ? 'on' : 'off') + '"></span></div>';
+}
+function serversCardHtml(servers, f, keyPrefix) {
+  if (!servers.length) return '';
+  const key = serversCardKey(keyPrefix);
+  const open = serversCardIsOpen(key);
+  const chev = open ? '▲' : '▼';
+  const rows = serversCardSort(servers);
+  // Collapsed: the pinned rows only. Expanded: every row.
+  const shown = open ? rows : rows.filter(s => PIN_SET.has(s.id));
+  const k = esc(key).replace(/'/g, "\\'");
+  let html = '<div class="servers-card" data-servers-key="' + esc(key) + '">' +
+    '<div class="servers-head" onclick="toggleServersCard(\'' + k + '\')">' +
+    '<div class="servers-head-row"><span class="servers-title">SERVERS</span>' +
+    '<span class="servers-chev">' + chev + '</span></div>' +
+    '<div class="servers-sub">' + serversCardSub(servers) + '</div></div>';
+  if (shown.length) html += '<div class="servers-list">' + shown.map(s => serversCardRowHtml(s, open)).join('') + '</div>';
+  // The hint (the approved samples): collapsed — how to see them
+  // all; expanded — how to pin.
+  html += '<div class="servers-hint">' + (open ? 'Tap the pin to pin a server' : 'Tap ▼ to see all ' + servers.length + ' servers') + '</div>';
+  return html + '</div>';
+}
+function toggleServersCard(key) {
+  // One open SERVERS card at a time (the same accordion rule as
+  // the country groups had): opening one closes every other
+  // dashboard section; tapping the open card closes it.
+  const wasOpen = serversCardIsOpen(key);
+  if (!wasOpen) closeAllDashboardSectionsExcept('servers', key);
+  try {
+    if (wasOpen) localStorage.removeItem('khp_servers_' + BODY_USER + '_open');
+    else localStorage.setItem('khp_servers_' + BODY_USER + '_open', key);
+  } catch (e) {}
+  renderServers();
+  snapshotTab('/dashboard');
+}
+async function togglePin(serverId, ev) {
+  if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+  try {
+    const j = await api('/api/server-pins/toggle',
+      {method: 'POST', headers: {'Content-Type': 'application/json'},
+       body: JSON.stringify({server_id: serverId})});
+    if (j && j.pins) { PINS = j.pins; PIN_SET = new Set(PINS); PINS_LOADED = true; }
+    // No toast on success — the pin fills lime at once, which IS
+    // the feedback; a toast would be noise on every tap.
+    renderServers();
+  } catch (e) { toast('Pin failed: ' + e.message); }
 }
 function ownerGroupHtml(key, title, servers, f, persons) {
   const collapsed = f ? false : !EXPANDED.has(key);
@@ -4554,11 +4680,11 @@ function ownerGroupHtml(key, title, servers, f, persons) {
       // v6.2.29 (W2, item 8): the channel TODAY'S SOLD KEYS box is
       // gone — its buyers now live in the merged bar's drill-in.
       return ph + '<div class="person-body">' +
-        countryGroupsHtml(p.servers, f, pkey) +
+        serversCardHtml(p.servers, f, pkey) +
         ownerSectionsHtml(p.owner) + '</div>';
     }).join('');
   } else {
-    html += countryGroupsHtml(servers, f, key) + ownerSectionsHtml('admin');
+    html += serversCardHtml(servers, f, key) + ownerSectionsHtml('admin');
   }
   return html;
 }
@@ -4983,8 +5109,56 @@ function clearExpandedCards() {
 function backToServersFromServer(ev) {
   if (ev && ev.preventDefault) ev.preventDefault();
   clearExpandedCards();
+  // v6.2.51 (item 9): back to the server list with the SERVERS
+  // card OPEN (the card for this server's owner context). The
+  // old country-group return flags point at dead keys now that
+  // the country accordion is gone, so they are dropped here.
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem('khp_return_group');
+      sessionStorage.removeItem('khp_return_sales');
+      sessionStorage.setItem('khp_servers_open',
+        serversCardKeyFor(typeof SERVER_OWNER !== 'undefined' ? SERVER_OWNER : ''));
+    }
+  } catch (e) {}
   goTab('/dashboard');
   return false;
+}
+function serversCardKeyFor(owner) {
+  // v6.2.51 (item 9): the SERVERS card key for a server's owner
+  // context — a reseller's own dashboard is 'own', the admin's
+  // MINE is 'owner:admin', a channel is 'owner:<owner>'.
+  if (!IS_ADMIN) return 'own';
+  if (!owner || owner === 'admin') return 'owner:admin';
+  return 'owner:' + owner;
+}
+function maybeOpenServersCard() {
+  // v6.2.51 (item 9): the Back-to-Servers landing — consume the
+  // one-shot flag set by backToServersFromServer and open that
+  // SERVERS card (plus its owner/channel ancestors), then scroll
+  // to it. Mirrors maybeReturnToServerGroup, which the country
+  // accordion used.
+  let key = null;
+  try {
+    if (typeof sessionStorage === 'undefined') return false;
+    key = sessionStorage.getItem('khp_servers_open');
+    if (!key) return false;
+    sessionStorage.removeItem('khp_servers_open');
+  } catch (e) { return false; }
+  closeAllDashboardSectionsExcept('servers', key);
+  try { if (typeof persistTabCache === 'function') persistTabCache(); } catch (e) {}
+  if (typeof renderServers === 'function') renderServers();
+  let head = null;
+  try {
+    head = document.querySelector('.servers-card[data-servers-key="' + key + '"]');
+  } catch (e) { return false; }
+  if (!head) return false;
+  try {
+    if (head.scrollIntoView) head.scrollIntoView({block: 'start'});
+  } catch (e) {
+    try { head.scrollIntoView(); } catch (e2) { /* scroll is best-effort */ }
+  }
+  return true;
 }
 /* v6.2.26 (item 4): the top MAIN "‹ Back" button (C -> A).
    Clears the expanded cards, DROPS the return-memory flags (this
@@ -5074,8 +5248,26 @@ function closeAllDashboardSectionsExcept(kind, key) {
       keep.add(key);
       groupAncestors(key).forEach(k => keep.add(k));
     }
+    if (kind === 'servers' && key) {
+      // v6.2.51 (item 7): the SERVERS card itself is NOT in
+      // EXPANDED (its open state lives in localStorage), but its
+      // owner/channel ancestors must stay open or the card is
+      // invisible — same rule as a country group's ancestors.
+      serversCardAncestors(key).forEach(k => keep.add(k));
+    }
     EXPANDED.clear();
     keep.forEach(k => EXPANDED.add(k));
+  } catch (e) {}
+  // v6.2.51 (items 7 + 8): the SERVERS card open state lives in
+  // localStorage (one open card at a time). Opening a card sets
+  // it; anything else (including kind null = collapse-all, the
+  // Back-to-Home landing) clears it.
+  try {
+    if (kind === 'servers' && key) {
+      localStorage.setItem('khp_servers_' + BODY_USER + '_open', key);
+    } else {
+      localStorage.removeItem('khp_servers_' + BODY_USER + '_open');
+    }
   } catch (e) {}
   try {
     if (typeof SEC_WHICH !== 'undefined') {
@@ -5748,7 +5940,11 @@ function ownerSectionsHtml(owner) {
   // v6.2.49 (items 4 + 5): the CREDIT bar sits right after TODAY'S
   // SALES and the CHECK KEYS bar right after CREDIT — the order in
   // the sample (SALES, CREDIT, CHECK KEYS, MOVED KEYS, EXPIRING).
-  return ownerSalesBoxHtml(owner) + creditBoxHtml(owner) +
+  // v6.2.51 (item 11): the green TODAY'S SALES bar is GONE — the
+  // sales box (ownerSalesBoxHtml) is no longer rendered here.
+  // Nothing else changes: CREDIT, CHECK KEYS, MOVED KEYS and
+  // EXPIRING stay in the same order.
+  return creditBoxHtml(owner) +
     checkKeysBoxHtml(owner) + movedBoxHtml(owner) + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
@@ -5781,7 +5977,10 @@ function totalSectionsHtml() {
   // — merged into the TODAY'S SUMMARY bar.
   // v6.2.49 (items 4 + 5): TOTAL CREDIT after TOTAL TODAY'S SALES,
   // TOTAL CHECK KEYS after CREDIT — same order as the owner bars.
-  return totalSalesBoxHtml() + creditBoxHtml('admin', true) +
+  // v6.2.51 (item 11): the green TOTAL TODAY'S SALES bar is GONE
+  // too (totalSalesBoxHtml) — same feature as the owner bar, same
+  // removal. Nothing else changes.
+  return creditBoxHtml('admin', true) +
     checkKeysBoxHtml('admin', true) + totalMovedBoxHtml() + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
@@ -6138,6 +6337,10 @@ function checkKeysBoxHtml(owner, total) {
   if (!owner || !OVERVIEW_LOADED) return '';
   const rows = checkRowsFor(total ? 'total' : owner);
   if (rows === null) return '';
+  // v6.2.51 (item 2): when there are NO check keys, the CHECK KEYS
+  // box is HIDDEN — on the ADMIN's dashboard only. A reseller
+  // still sees their box even at 0 (it is their own key list).
+  if (IS_ADMIN && rows.length === 0) return '';
   const key = total ? 'total' : owner;
   const open = !checkCollapsed(key);
   const k = esc(key).replace(/'/g, "\\'");
@@ -6263,15 +6466,18 @@ async function doMoveKey(serverId, name, targetId, el) {
       {method: 'POST', headers: {'Content-Type': 'application/json'},
        body: JSON.stringify({target_server_id: targetId})});
     const targetName = (j.to_server && j.to_server.name) || '';
-    // Like Swap: show the new link at once (the old one is dead).
-    showActionResult(j.name, j.link,
-      'Moved to ' + targetName + ' — same name / expiry, ' +
-      (j.remaining_h || '') + ' left' + (j.links ? ' + new UUID' : ''),
-      j.links ? j.links.xhttp : undefined);
-    toast('Moved ' + name + ' to ' + targetName);
-    // The key no longer lives on this server — drop its card.
-    applyKeyPatch(serverId, name, {remove: true});
-    scheduleQuietSync(serverId);
+    // v6.2.51 (item 4): the key goes DIRECTLY to the destination
+    // server — and so does the person. The destination page (a
+    // full load) shows the moved key at the TOP of its list
+    // (item 6: the move stamps created_at = now, and the server
+    // page sorts Newest first), with the violet ?key= highlight
+    // — the new link is copied from the top card's Outline
+    // button there. The old stay-on-the-source-page behaviour
+    // (showActionResult + drop the card + quiet-sync) is gone:
+    // the full load discards the action modal and the source
+    // page's client list, so patching them is moot.
+    location.href = '/server/' + j.to_server.id + '?key=' +
+      encodeURIComponent(name);
   } catch (e) { toast('Move failed: ' + e.message); if (el) el.disabled = false; }
 }
 /* Shared action buttons for a key row on the dashboard (Outline /
@@ -8343,6 +8549,9 @@ function initDashboardSmart() {
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
     if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
+    // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
+    // card (consumes the one-shot flag set by backToServersFromServer).
+    if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard();
   } else {
     initDashboard();
     fillLastChecked(); // v6.2.49 (item 2): fresh-load entry
@@ -8430,6 +8639,10 @@ function swapMain(url, data, push) {
   // section (consumes the one-shot flag set by mainBackFromServer);
   // a normal arrival finds no flag and this is a no-op.
   if (url === '/dashboard' && typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard();
+  // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
+  // card (consumes the one-shot flag set by backToServersFromServer);
+  // a normal arrival finds no flag and this is a no-op.
+  if (url === '/dashboard' && typeof maybeOpenServersCard === 'function') maybeOpenServersCard();
   return true;
 }
 async function goTab(url, push) {
