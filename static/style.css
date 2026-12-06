@@ -1187,6 +1187,44 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
   font-size: 11px; font-weight: 800;
   border-radius: 12px; padding: 2px 8px;
   vertical-align: middle; margin-left: 6px; white-space: nowrap; }
+/* v6.2.51 (item 7): SERVERS one-card — ONE solid deep-blue
+   (#1D4ED8) card per owner area, replacing the country accordion.
+   Collapsed: title + totals subtitle + pinned rows. Expanded: ALL
+   servers flat, 60px finger-friendly rows (item 10). The pin is a
+   button at the far left (lime fill when pinned, outline when
+   not); the gold Sales Badge ("N sales") shows only on pinned
+   servers; the subtitle's down count is light red. Same blue in
+   both themes, white text throughout — like the solid sales box. */
+.servers-card { background: #1D4ED8; border-radius: 16px;
+  margin: 0 0 10px; overflow: hidden; }
+.servers-head { padding: 12px 14px 10px; cursor: pointer;
+  border-bottom: 1px solid rgba(147, 197, 253, .35); }
+.servers-hint { color: #DBEAFE; font-size: 12px;
+  padding: 6px 14px 10px; }
+.servers-head-row { display: flex; align-items: center; gap: 8px; }
+.servers-title { color: #fff; font-size: 19px; font-weight: 800;
+  text-transform: uppercase; letter-spacing: .5px; }
+.servers-chev { margin-left: auto; color: #DBEAFE; font-size: 18px; }
+.servers-sub { color: #A3E635; font-size: 13px; margin-top: 2px; }
+.servers-down { color: #FCA5A5; font-weight: 800; }
+.servers-list { padding: 0 0 8px; }
+.servers-row { display: flex; align-items: center; gap: 8px;
+  height: 60px; padding: 0 14px; cursor: pointer; }
+.servers-pin { flex: none; background: transparent; border: none;
+  padding: 6px 2px; cursor: pointer; line-height: 0; }
+.servers-pin svg { width: 15px; height: 15px; display: block; }
+.servers-flag { flex: none; width: 30px; height: 21px;
+  border-radius: 4px; overflow: hidden; }
+.servers-flag svg.flag-svg { width: 100%; height: 100%; display: block; }
+.servers-name { flex: 1 1 auto; min-width: 0; color: #fff;
+  font-size: 15px; font-weight: 800; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.servers-keys { margin-left: auto; color: #DBEAFE; font-size: 13px;
+  white-space: nowrap; }
+.servers-row .dot { flex: none; width: 10px; height: 10px;
+  border-radius: 50%; }
+.servers-row .dot.on { background: #22C55E; box-shadow: 0 0 8px #22C55E; }
+.servers-row .dot.off { background: #EF4444; box-shadow: 0 0 8px #EF4444; }
 /* v6.2.9: TODAY'S SOLD KEY — the orange box that replaced FIND A
    SERVER. Same bar shape as TODAY'S SALES (one line, 19px label,
    count badge at the far right edge); the expanded list is a card
