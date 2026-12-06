@@ -89,6 +89,12 @@
         <button type="button" data-m="2" data-gb="1000">2M • 1000 GB • 7,000 Ks</button>
         <button type="button" data-m="3" data-gb="1500">3M • 1500 GB • 10,000 Ks</button>
       </div>
+      <!-- v6.2.49 (item 9): the ACTUAL price the customer paid —
+           pre-filled with the preset price; change it only when the
+           customer paid a different amount. The sale records this. -->
+      <label>Actual price (Ks)</label>
+      <input id="add-price" type="number" min="1" step="1" placeholder="Preset price">
+      <p class="muted small">Preset price. Change it only if the customer paid a different amount.</p>
       <label>Custom GB</label>
       <input id="add-gb" type="number" min="1" step="1" placeholder="e.g. 750 — overrides the preset above">
       <label>Custom expiry date</label>
@@ -96,6 +102,13 @@
       <label>Custom expiry time</label>
       <input id="add-time" type="time">
       <p class="muted small">Leave both blank to use the preset. A custom date also sets the key name's date. A time only applies with a custom date.</p>
+      <div style="height:16px"></div>
+      <!-- v6.2.49 (item 4): Credit — INSIDE the single Add Key form
+           (still ONE Add Key button, never two). A credit key is
+           created on the server but NOT counted as a sale until Paid. -->
+      <label class="credit-check"><input type="checkbox" id="add-credit">
+        <span><b>Credit — customer pays later</b><br>
+        <span class="muted small">Not counted as a sale until Paid.</span></span></label>
       <div style="height:16px"></div>
       <button class="btn block" id="add-submit" onclick="submitAddKey()">Create key</button>
       <div style="height:10px"></div>
@@ -112,6 +125,20 @@
       </div>
       <div style="height:10px"></div>
       <button class="btn ghost block" onclick="closeAddKey()">Done</button>
+    </div>
+    {# v6.2.49 (item 10): the create-time guard dialog — in
+       BURMESE. Shown BEFORE creating when the form has a problem
+       (GB missing/0, GB very different from the tier, expiry
+       missing, or the name already exists on this server). The
+       body adapts to the actual problem; "ပြင်မယ်" goes back to
+       the form, "ဒီတိုင်းလုပ်မယ်" creates anyway. #}
+    <div id="add-guard" style="display:none">
+      <h3 class="guard-title">ကီးကို စစ်ဆေးပါ</h3>
+      <p id="add-guard-body" class="guard-body"></p>
+      <p class="guard-q">ပြင်မလား၊ ဒီတိုင်းပဲ လုပ်မလား?</p>
+      <button class="btn block guard-fix" onclick="closeAddGuard()">ပြင်မယ်</button>
+      <div style="height:10px"></div>
+      <button class="btn ghost block guard-keep" onclick="submitAddKeyConfirmed()">ဒီတိုင်းလုပ်မယ်</button>
     </div>
   </div>
 </div>
