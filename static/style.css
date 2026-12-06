@@ -1887,6 +1887,69 @@ h2.sec-moved { color: #0b1220; background: #06B6D4;
 .moved-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .moved-main .sold-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .moved-sub { font-size: 13px; font-weight: 600; color: var(--muted); }
+/* v6.2.49 (item 4) — CREDIT bar: solid PURPLE #8B5CF6 with dark
+   text, same bar shape as MOVED KEYS (title + sub-line on the
+   left, count pill at the far right). The pending list reuses the
+   sold-list rows; each row carries a lime Paid button. */
+h2.sec-credit { color: #0b1220; background: #8B5CF6;
+  display: flex; align-items: center; gap: 8px; }
+.badge-credit { background: #5B21B6; color: #fff;
+  font-size: 13px; font-weight: 800;
+  border-radius: 12px; padding: 2px 9px; margin-left: auto; }
+.credit-head.credit-open h2.sec-credit { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.credit-list { border-color: #8B5CF6; }
+.credit-row { display: flex; align-items: center; gap: 8px; }
+.credit-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.credit-main .sold-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.credit-sub { font-size: 13px; font-weight: 600; color: var(--muted); }
+.credit-amt { flex: none; font-size: 14px; font-weight: 800; color: var(--text); }
+.credit-paid { flex: none; background: #BFFF00; color: #111827; border-color: #BFFF00; }
+/* v6.2.49 (item 5) — CHECK KEYS bar: solid BLUE #60A5FA with dark
+   text (NOT red — EXPIRED KEYS is already red), same bar shape.
+   The list rows show the key name + server tag on top, the issue
+   in yellow below; tapping a row opens the key on its server page. */
+h2.sec-check { color: #0b1220; background: #60A5FA;
+  display: flex; align-items: center; gap: 8px; }
+.badge-check { background: #1D4ED8; color: #fff;
+  font-size: 13px; font-weight: 800;
+  border-radius: 12px; padding: 2px 9px; margin-left: auto; }
+.check-head.check-open h2.sec-check { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.check-list { border-color: #60A5FA; }
+.check-row { display: flex; align-items: flex-start; gap: 8px; }
+.check-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.check-main .sold-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.check-issues { font-size: 13px; font-weight: 700; color: #FACC15; }
+.check-server { flex: none; font-size: 12px; font-weight: 800; color: var(--muted);
+  background: var(--surface2); border-radius: 8px; padding: 2px 8px; white-space: nowrap; }
+.check-hint { font-size: 13px; color: var(--muted); padding: 8px 2px 2px; }
+/* v6.2.49 (item 5) — the yellow warning strip ON the key card:
+   full-width (spans both grid columns), between the exp row and
+   the usage bar, exactly like the sample. Black text on yellow. */
+.client .cc-warn { grid-column: 1 / -1; background: #FACC15; color: #111827;
+  font-size: 13px; font-weight: 700; border-radius: 8px; padding: 5px 10px;
+  line-height: 1.35; }
+/* v6.2.49 (item 8) — FLOATING refresh button: a lime circle,
+   fixed bottom-right on the server page only, always visible
+   while scrolling. Same lime as the Create button. */
+.float-refresh { position: fixed; right: 16px; bottom: 84px; z-index: 30;
+  width: 52px; height: 52px; border-radius: 50%; border: none;
+  background: #BFFF00; color: #111827; font-size: 26px; font-weight: 800;
+  line-height: 1; cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .45); }
+/* v6.2.49 (item 10) — the create-time guard dialog: yellow border,
+   gold title, lime "ပြင်မယ်" primary button, dark "ဒီတိုင်းလုပ်မယ်". */
+#add-guard { border: 2px solid #FACC15; border-radius: 14px; padding: 16px; }
+.guard-title { color: #FACC15; margin: 0 0 10px; font-size: 20px; }
+.guard-body { color: var(--text); font-size: 15px; line-height: 1.6; margin: 0 0 12px; }
+.guard-q { color: var(--muted); font-size: 15px; margin: 0 0 14px; }
+.guard-fix { background: #BFFF00; color: #111827; border-color: #BFFF00; font-weight: 800; }
+/* v6.2.49 (item 4) — the Credit checkbox row in the Add Key form:
+   a bordered box, like the sample. */
+.credit-check { display: flex; align-items: flex-start; gap: 10px;
+  border: 1px solid #8B5CF6; border-radius: 12px; padding: 12px;
+  cursor: pointer; }
+.credit-check input[type="checkbox"] { width: 20px; height: 20px; flex: none;
+  margin-top: 2px; accent-color: #8B5CF6; }
 /* v6.2.24 W3: long-press message menu (item 10) + missed call (item 11).
    Solid panel colors (var(--surface) / var(--text) / var(--border)),
    like the attach menu — no dark-card-with-accent-edge. The sheet is
