@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.49"
+APP_VERSION = "6.2.50"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1008,6 +1008,17 @@ def ensure_schema():
                 except Exception as exc:  # noqa: BLE001
                     print("v6.2.49 ledger tag fix failed: %r" % (exc,),
                           file=sys.stderr, flush=True)
+            # v6.2.50 (item 5): one-time completion of the shared-
+            # server tag attribution across ALL frozen dates (see
+            # _fix_ledger_tag_v6250). Same never-abort rule.
+            if not db.execute(
+                    "SELECT value FROM meta WHERE key="
+                    "'ledger_tag_fix_v6250'").fetchone():
+                try:
+                    _fix_ledger_tag_v6250(db)
+                except Exception as exc:  # noqa: BLE001
+                    print("v6.2.50 ledger tag fix failed: %r" % (exc,),
+                          file=sys.stderr, flush=True)
             db.commit()
         finally:
             db.close()
@@ -1467,6 +1478,23 @@ def created_map(server_id):
     return {r["name"]: r["created_at"] for r in rows}
 
 
+def real_created_map(server_id):
+    """name -> created_at (unix) for keys with a REAL creation time.
+    v6.2.50 (item 3): batch first-sight stamps (source='stamp',
+    written by ensure_created_stamps for the Newest sort) are NOT
+    creation times — a key stamped Dec 1 and expiring Dec 7 looks
+    6 days old, which the term-vs-tier check then reads as "1M".
+    Only panel-created rows ('add'/'swap'/'move'/'credit', or a NULL
+    source, which predates the source column and means 'add') carry
+    a real creation time. The Newest sort still uses created_map()
+    (a stamp is a real sort time); only the warnings path uses this."""
+    rows = get_db().execute(
+        "SELECT name, created_at FROM panel_keys WHERE server_id=? "
+        "AND (source IS NULL OR source != 'stamp')",
+        (server_id,)).fetchall()
+    return {r["name"]: r["created_at"] for r in rows}
+
+
 def swap_names(server_id):
     """Names this panel recorded as swap replacements (source='swap').
     v6.2.9: the sold-key box must skip them BEFORE any fallback —
@@ -1628,6 +1656,10 @@ def _move_sale_attribution(server_id, name, rec):
         return None, None
     if is_test_key(name):
         return None, None
+    # v6.2.50 (items 1+2): a change / credit-tagged name is never a
+    # sale, so a later move must not resurrect it as one.
+    if is_change_key(name) or is_credit_tagged(name):
+        return None, None
     expiry = rec.get("expiry") or 0
     if not expiry or (expiry - orig) < 15 * 86400:
         return None, None
@@ -1775,15 +1807,24 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
     names keys with their expiry date, so a mismatch means the key
     was created with the wrong date or edited by hand
     (PhuuTharaPhiOo: name Jan 17, expiry Mar 17; SaiNorKham: name
-    year 2026 on a 2027 key); a 1-day tolerance covers the midnight
-    boundary. (2) term vs tier — the months from first creation to
-    expiry against the tier whose GB matches the key's GB (the
-    owner's own presets, per protocol); a GB matching no tier is
-    itself a warning. Missing expiry (never expires) and missing GB
-    (unlimited) are warnings too. Pure function — the overview scan
-    and the server-clients endpoint both call it, so the bar count
-    and the card strip always agree. `used` is accepted for
-    callers that have it; it does not change any warning today."""
+    year 2026 on a 2027 key). (2) term vs tier — the months from
+    first creation to expiry against the tier whose GB matches the
+    key's GB (the owner's own presets, per protocol); a GB matching
+    no tier is itself a warning. Missing expiry (never expires) and
+    missing GB (unlimited) are warnings too. Pure function — the
+    overview scan and the server-clients endpoint both call it (via
+    check_key_issues), so the bar count and the card strip always
+    agree. `used` is accepted for callers that have it; it does not
+    change any warning today.
+    v6.2.50 (item 3): the name-date checks do NOT assume the name
+    date is the expiry date — they only flag a CLEAR mismatch. The
+    past-date check fires only when the name date is more than 7
+    days in the past (a 1-day slip is a midnight boundary, not a
+    stale name); the mismatch tolerance is 3 days (a 2-day slip is
+    a typo). `created` must be a REAL creation time, or 0 when
+    unknown — a batch first-sight stamp is not a creation date
+    (see real_created_map); with created=0 the term check is
+    skipped, never computed from a stamp."""
     issues = []
     if not expiry:
         issues.append("No expiry — never expires")
@@ -1794,15 +1835,19 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
         if nd is not None:
             ed = datetime.fromtimestamp(expiry, MM).date()
             _today = datetime.now(MM).date()
-            # A name date already in the past means the name is stale
-            # (SaiNorKham: name year 2026 on a key expiring in 2027)
-            # — one message, not the mismatch as well. An already-
-            # expired key is expected to carry a past name date, so
-            # it does not warn (the EXPIRED KEYS bar already flags
-            # it).
-            if nd < _today and expiry > time.time():
-                issues.append("Name year is %d - in the past" % nd.year)
-            elif abs((nd - ed).days) > 1:
+            # v6.2.50 (item 3): a name date in the past means the
+            # name is stale (SaiNorKham: name year 2026 on a key
+            # expiring in 2027) — but only when it is CLEARLY past
+            # (more than 7 days); a 1-day slip is the midnight
+            # boundary, and the mismatch check below then decides
+            # with its own tolerance. An already-expired key is
+            # expected to carry a past name date, so it does not
+            # warn (the EXPIRED KEYS bar already flags it).
+            if (nd < _today and (_today - nd).days > 7
+                    and expiry > time.time()):
+                issues.append("Name date %s is in the past"
+                              % nd.strftime("%d %b %Y"))
+            elif abs((nd - ed).days) > 3:
                 _nd = nd.strftime("%d %b")
                 _ed = ed.strftime("%d %b")
                 if nd.year != ed.year:
@@ -1840,6 +1885,22 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
     return issues
 
 
+def check_key_issues(name, created, expiry, used, limit, protocol, gb,
+                     owner, presets=None):
+    """v6.2.50 (item 1): the shared CHECK KEYS issue list — the
+    overview scan and the server-clients endpoint both call THIS, so
+    the bar count and the card strip always agree. A change-tagged
+    key shows as a change and nothing else: "Key change — not a
+    sale". The normal warnings are skipped for it — a change keeps
+    the OLD key's remaining days, so the name-date / term checks
+    would misfire on it by design. Every other key gets the plain
+    key_warnings list."""
+    if is_change_key(name):
+        return ["Key change — not a sale"]
+    return key_warnings(name, created, expiry, used, limit, protocol,
+                        gb, owner, presets)
+
+
 def months_for_duration(created, expiry):
     """Whole months between creation and expiry, rounded half-up on
     days/30 — the panel's custom durations map the way the user counts
@@ -1863,6 +1924,43 @@ def is_test_key(name):
     for tok in _TEST_TOKEN_RE.split(name or ""):
         u = tok.upper()
         if u.startswith("TEST") or u.startswith("TRIAL"):
+            return True
+    return False
+
+
+def is_change_key(name):
+    """v6.2.50 (item 1): a key CHANGE, never a sale (user ruling
+    2026-12-06 ~04:41). The name carries the change tag: *change /
+    ကီးချိန်း / "လဲ" — a token (split on non-alphanumerics, like
+    is_test_key) ending in "change" covers *change and *viberchange
+    alike; ကီးချိန်း and လဲ are matched as substrings (MhenMzt*change,
+    KoKoAung*change, NayTun*viberchange, PhuuTharaPhiOo-လဲ-17.1.2027ထိ).
+    A plain customer name never matches (no token ends in "change")."""
+    n = name or ""
+    if "ကီးချိန်း" in n or "လဲ" in n:
+        return True
+    for tok in _TEST_TOKEN_RE.split(n):
+        if tok.lower().endswith("change"):
+            return True
+    return False
+
+
+def is_credit_tagged(name):
+    """v6.2.50 (item 2): a CREDIT-tagged key name — the money has not
+    arrived yet, so it is not a sale until paid (user 2026-12-06
+    ~12:07: "Credit တို့ No Paid တို့ np တို့ ဒါအကြွေးကီးပါ"). Tag
+    tokens, matched as whole tokens (split on non-alphanumerics,
+    case-insensitive), never as substrings: token "credit" (*credit,
+    Credit), token "np" (a token exactly "np" — "Nap", "NPS", "snap"
+    do not match), token "nopaid", or the adjacent tokens "no" +
+    "paid". Panel-created credit keys are excluded separately via
+    credit_names() (source='credit'); this covers reseller-created
+    keys named in their native 3X-UI/Marzban."""
+    toks = [t.lower() for t in _TEST_TOKEN_RE.split(name or "") if t]
+    if "credit" in toks or "np" in toks or "nopaid" in toks:
+        return True
+    for a, b in zip(toks, toks[1:]):
+        if a == "no" and b == "paid":
             return True
     return False
 
@@ -2050,29 +2148,59 @@ def clean_misattributed_stage_rows(db=None):
     """v6.2.46: delete sold_stage rows whose key-name tag proves a
     different owner than the row's owner (e.g. a WWW-tagged key staged
     under admin/sbh04/xxx09 — the Dec 5 leak: LoveLay 4x, KwayKway 3x).
-    Runs BEFORE the freeze inside stage_and_freeze_sold, on every
-    complete overview scan, so a leaked day is repaired before midnight
-    books it into the ledger. Idempotent: once the fixed scan re-stages
-    correctly there is nothing left to delete. Only deletes rows the
-    tag rule PROVES wrong (a reseller tag != row owner); untagged rows
-    are never touched — the panel can't tell whose they are — and
-    sold_ledger is never touched (a frozen day is FINAL). The right
-    owner's row, when staged, stays; when it isn't staged yet, the
-    23:58 recount re-stages it before the freeze. Returns the number
-    of rows deleted. Does NOT commit — the caller owns the transaction.
+    v6.2.50 (items 1+2+5): also delete staged rows that can never be
+    sales — a *change / credit-tagged name (any owner), and an
+    untagged name on a SHARED backend under anyone but admin (his
+    2026-12-04 rule: untagged = KHP's). Runs BEFORE the freeze inside
+    stage_and_freeze_sold, on every complete overview scan, so a
+    leaked day is repaired before midnight books it into the ledger.
+    Idempotent: once the fixed scan re-stages correctly there is
+    nothing left to delete. Only deletes rows the rules PROVE wrong
+    (a reseller tag != row owner; a change/credit tag; an untagged
+    shared-backend row under a non-admin); untagged rows on a
+    single-owner server are never touched, and sold_ledger is never
+    touched (a frozen day is FINAL — the v6.2.50 repair handles it).
+    The right owner's row, when staged, stays; when it isn't staged
+    yet, the 23:58 recount re-stages it before the freeze. Returns
+    the number of rows deleted. Does NOT commit — the caller owns the
+    transaction.
     """
     db = db or get_db()
     th_ids = {r[0] for r in db.execute(
         "SELECT id FROM servers WHERE type='marzban' "
         "AND base_url LIKE '%th-xi.giize.com%'").fetchall()}
+    _servers = {}
+    for _r in db.execute(
+            "SELECT id, type, base_url, panel_path FROM servers"):
+        _servers[_r[0]] = dict(_r)
+    _shared = {}
+    for _sid, _s in _servers.items():
+        _shared.setdefault(backend_key(_s), set()).add(_sid)
     doomed = []
     for r in db.execute(
             "SELECT sale_date, owner, server_id, name FROM sold_stage"):
-        t = tag_owner_for_name(r["name"],
+        _name = r["name"]
+        # v6.2.50 (items 1+2): a change / credit-tagged name is
+        # never a sale, under any owner.
+        if is_change_key(_name) or is_credit_tagged(_name):
+            doomed.append((r["sale_date"], r["owner"],
+                           r["server_id"], _name))
+            continue
+        t = tag_owner_for_name(_name,
                                th_xi=r["server_id"] in th_ids)
         if t and t != r["owner"]:
             doomed.append((r["sale_date"], r["owner"],
-                           r["server_id"], r["name"]))
+                           r["server_id"], _name))
+        elif t is None and r["owner"] != "admin":
+            # v6.2.50 (item 5): untagged on a shared backend is
+            # admin's — a row staged under a reseller is wrong.
+            # An unknown server id (deleted server) cannot be
+            # proven shared, so it is left alone.
+            _srv = _servers.get(r["server_id"])
+            if _srv is not None and len(
+                    _shared.get(backend_key(_srv), ())) > 1:
+                doomed.append((r["sale_date"], r["owner"],
+                               r["server_id"], _name))
     for d, o, sid, n in doomed:
         db.execute(
             "DELETE FROM sold_stage WHERE sale_date=? AND owner=? "
@@ -2200,6 +2328,203 @@ def _fix_ledger_tag_v6249(db):
     db.execute("INSERT OR IGNORE INTO meta(key, value) "
                "VALUES('ledger_tag_fix_v6249', '1')")
     return (fixed_groups, deleted, reassigned)
+
+
+def _fix_ledger_tag_v6250(db):
+    """v6.2.50 (item 5): ONE-TIME completion of the shared-server tag
+    attribution across ALL frozen dates. The v6.2.49 fix covered only
+    Nov 30–Dec 4 and deliberately skipped untagged rows; untagged keys
+    on shared backends stayed booked once per row (up to 4x on TH-XI)
+    and *change / credit-tagged keys stayed in the ledger as sales.
+    Works purely from sold_ledger + servers — key_first_seen /
+    panel_keys are incomplete for old dates, so they are never
+    consulted. Shared backends are resolved live from the servers
+    table via backend_key() — never hardcoded ids. For each
+    (sale_date, backend, name) group on a shared backend: a
+    *change / credit-tagged name loses ALL its rows (never a sale);
+    any other name keeps exactly ONE row — under the tag owner if
+    tagged, under admin if untagged (his 2026-12-04 rule: untagged =
+    KHP's) — preferring a row already under the right owner on the
+    right owner's entry on the backend, else a row under the right
+    owner, else reassigning the first row (deterministic order) to
+    the right owner + right entry (DELETE + INSERT moving owner AND
+    server_id AND server_name together — both are PK columns; when
+    the right owner has no entry on the backend, the entry stays the
+    first row's entry and only the owner changes). Same-owner rows on
+    two DIFFERENT backends are never merged (they may be two genuine
+    sales). Solo-backend rows are never touched. Guarded by the meta
+    flag ledger_tag_fix_v6250, so a second run finds nothing to
+    change. Does NOT commit — the caller owns the transaction.
+    Returns (groups_fixed, rows_deleted, rows_reassigned, deltas)
+    where deltas maps (sale_date, owner) -> [dkeys, dmoney] (money
+    per row via _price_for_row: stored actual price first, else the
+    owner's own presets, read with this same db connection — never
+    get_db(), which would re-enter ensure_schema). Prints the
+    summary plus per-date per-owner deltas to stderr."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'ledger_tag_fix_v6250'").fetchone():
+        return (0, 0, 0, {})
+    servers = {}
+    for _sid, _typ, _url, _path, _own, _nm in db.execute(
+            "SELECT id, type, base_url, panel_path, owner, name "
+            "FROM servers"):
+        servers[_sid] = ({"type": _typ, "base_url": _url or "",
+                          "panel_path": _path or ""}, _own, _nm or "")
+    by_backend = {}
+    for _sid, (_s, _own, _nm) in servers.items():
+        by_backend.setdefault(backend_key(_s), {})[_sid] = (_own, _nm)
+    shared = {bk: ent for bk, ent in by_backend.items()
+              if len(ent) > 1}
+    _presets_cache = {}
+
+    def _presets_for(_owner):
+        if _owner not in _presets_cache:
+            _out = {"outline": [], "vless": []}
+            for _r in db.execute(
+                    "SELECT protocol, months, gb, price_ks "
+                    "FROM user_presets WHERE username=?",
+                    (_owner,)).fetchall():
+                _out[_r[0]].append({"months": _r[1], "gb": _r[2],
+                                    "price": _r[3]})
+            _presets_cache[_owner] = _out
+        return _presets_cache[_owner]
+
+    def _row_price(_owner, _row):
+        return _price_for_row(_owner, {
+            "months": _row[4], "protocol": _row[8] or "",
+            "gb": _row[9], "price_ks": _row[10] or 0},
+            _presets_for(_owner))
+
+    groups = {}
+    for _row in db.execute(
+            "SELECT sale_date, owner, server_id, name, months, "
+            "country, server_name, created_at, protocol, gb, price_ks "
+            "FROM sold_ledger"):
+        _sid = _row[2]
+        if _sid not in servers:
+            continue
+        _bk = backend_key(servers[_sid][0])
+        if _bk not in shared:
+            continue
+        groups.setdefault((_row[0], _bk, _row[3]), []).append(_row)
+    fixed_groups = deleted = reassigned = 0
+    deltas = {}
+
+    def _bump(_date, _owner, _dk, _dm):
+        _d = deltas.setdefault((_date, _owner), [0, 0])
+        _d[0] += _dk
+        _d[1] += _dm
+
+    for (_d, _bk, _name), _rows in sorted(groups.items()):
+        if is_change_key(_name) or is_credit_tagged(_name):
+            for _r in _rows:
+                db.execute(
+                    "DELETE FROM sold_ledger WHERE sale_date=? AND "
+                    "owner=? AND server_id=? AND name=?",
+                    (_r[0], _r[1], _r[2], _r[3]))
+                _bump(_d, _r[1], -1, -_row_price(_r[1], _r))
+                deleted += 1
+            fixed_groups += 1
+            continue
+        _tag = tag_owner_for_name(
+            _name, th_xi=_is_th_xi_entry(
+                servers[_rows[0][2]][0]))
+        _right_owner = _tag or "admin"
+        _right_sid = _right_sname = None
+        for _sid, (_own, _nm) in shared[_bk].items():
+            if _own == _right_owner:
+                _right_sid, _right_sname = _sid, _nm
+                break
+        _ordered = sorted(_rows, key=lambda r: (r[2], r[1]))
+        if _right_sid is None:
+            # Right owner has no entry on this backend: keep the
+            # first row's entry (deterministically ordered), change
+            # only the owner — the entry name comes from the
+            # servers table, like the right-owner branch.
+            _right_sid = _ordered[0][2]
+            _right_sname = shared[_bk][_right_sid][1]
+        _keep_key = None
+        for _r in _ordered:
+            if _r[1] == _right_owner and _r[2] == _right_sid:
+                _keep_key = (_r[0], _r[1], _r[2], _r[3])
+                break
+        if _keep_key is None:
+            for _r in _ordered:
+                if _r[1] == _right_owner:
+                    _keep_key = (_r[0], _r[1], _r[2], _r[3])
+                    break
+        _group_deleted = 0
+        _group_reassigned = 0
+        _handled = set()
+        if _keep_key is None:
+            _r0 = _ordered[0]
+            _reassigned_src_key = (_r0[0], _r0[1], _r0[2], _r0[3])
+            _r0_price = _row_price(_r0[1], _r0)
+            db.execute(
+                "DELETE FROM sold_ledger WHERE sale_date=? AND "
+                "owner=? AND server_id=? AND name=?",
+                _reassigned_src_key)
+            _handled.add(_reassigned_src_key)
+            # The ledger PK is (sale_date, server_id, name) —
+            # owner is NOT in it. A row may already sit on the
+            # right entry under another owner (e.g. an admin row
+            # staged on a reseller's entry by the v6.2.50 live
+            # scan); the INSERT below would conflict with it, so
+            # delete it first — it is in this group and is deleted
+            # anyway. Counted once, here.
+            for _r in _rows:
+                _k = (_r[0], _r[1], _r[2], _r[3])
+                if _k in _handled or _r[2] != _right_sid:
+                    continue
+                db.execute(
+                    "DELETE FROM sold_ledger WHERE sale_date=? AND "
+                    "owner=? AND server_id=? AND name=?", _k)
+                _handled.add(_k)
+                _bump(_d, _r[1], -1, -_row_price(_r[1], _r))
+                deleted += 1
+                _group_deleted += 1
+            db.execute(
+                "INSERT OR IGNORE INTO sold_ledger "
+                "(sale_date, owner, server_id, name, months, "
+                "country, server_name, created_at, protocol, gb, "
+                "price_ks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (_r0[0], _right_owner, _right_sid, _r0[3], _r0[4],
+                 _r0[5], _right_sname, _r0[7], _r0[8], _r0[9],
+                 _r0[10]))
+            _bump(_d, _r0[1], -1, -_r0_price)
+            # The row's money moves with it — repriced under the
+            # NEW owner's presets (a stored actual price is the
+            # same for both; a preset price differs per owner).
+            _bump(_d, _right_owner, 1, _row_price(_right_owner, _r0))
+            _keep_key = (_r0[0], _right_owner, _right_sid, _r0[3])
+            reassigned += 1
+            _group_reassigned = 1
+        for _r in _rows:
+            _k = (_r[0], _r[1], _r[2], _r[3])
+            if _k == _keep_key or _k in _handled:
+                continue
+            db.execute(
+                "DELETE FROM sold_ledger WHERE sale_date=? AND "
+                "owner=? AND server_id=? AND name=?", _k)
+            _bump(_d, _r[1], -1, -_row_price(_r[1], _r))
+            deleted += 1
+            _group_deleted += 1
+        if _group_deleted or _group_reassigned:
+            fixed_groups += 1
+    if fixed_groups or deleted or reassigned:
+        print("v6.2.50 ledger tag fix: %d groups, %d rows deleted, "
+              "%d rows reassigned" % (fixed_groups, deleted, reassigned),
+              file=sys.stderr, flush=True)
+        for (_d, _o) in sorted(deltas):
+            _dk, _dm = deltas[(_d, _o)]
+            if _dk or _dm:
+                print("v6.2.50 ledger tag fix %s %s: %+d keys, "
+                      "%+d Ks" % (_d, _o, _dk, _dm),
+                      file=sys.stderr, flush=True)
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('ledger_tag_fix_v6250', '1')")
+    return (fixed_groups, deleted, reassigned, deltas)
 
 
 def stage_and_freeze_sold(sold_rows, today, server_ids=None,
@@ -3821,10 +4146,16 @@ def api_clients(server_id):
     # into this server per key, so the card shows "SG → JP".
     _moves = latest_move_for_server(server_id)
     # v6.2.49 (item 5): the card warning strip — the same
-    # key_warnings the overview scan uses for the CHECK KEYS bar,
+    # check_key_issues the overview scan uses for the CHECK KEYS bar,
     # so the strip and the bar always agree. Test keys are skipped
     # (transient, not customer keys).
+    # v6.2.50 (item 3): the warnings use the REAL creation time —
+    # a batch first-sight stamp is not a creation date, so the term
+    # check must not see it (see real_created_map). The Newest sort
+    # above still uses the full created map (stamps are real sort
+    # times).
     _presets = get_user_presets(server.get("owner") or "admin")
+    _real_created = real_created_map(server_id)
     _clients_out = []
     for c in clients:
         _pc = public_client(server_id, c,
@@ -3836,9 +4167,10 @@ def api_clients(server_id):
             _pc["warnings"] = []
         else:
             _proto, _gb = _sold_proto_gb(server["type"], c)
-            _pc["warnings"] = key_warnings(
+            _pc["warnings"] = check_key_issues(
                 c["name"],
-                created.get(c["name"]) or c.get("created_at") or 0,
+                _real_created.get(c["name"])
+                or c.get("created_at") or 0,
                 c.get("expiry") or 0, c.get("used") or 0,
                 c.get("limit") or 0, _proto, _gb,
                 server.get("owner") or "admin", _presets)
@@ -5816,7 +6148,7 @@ def _compute_overview_payload():
                 if _c_presets is None:
                     _c_presets = get_user_presets(_c_owner)
                     _check_presets[_c_owner] = _c_presets
-                _issues = key_warnings(
+                _issues = check_key_issues(
                     c["name"], _c_created, c.get("expiry") or 0,
                     c.get("used") or 0, c.get("limit") or 0,
                     _c_proto, _c_gb, _c_owner, _c_presets)
@@ -5838,6 +6170,18 @@ def _compute_overview_payload():
                     # v6.2.49 (item 4): a credit key is not a sale
                     # until the customer pays — it counts on the
                     # PAYMENT day, never the issue day.
+                    continue
+                if is_change_key(c["name"]):
+                    # v6.2.50 (item 1): a key change is NEVER a sale
+                    # (user ruling 2026-12-06 ~04:41) — the name
+                    # carries the change tag, so no date source
+                    # can make it one.
+                    continue
+                if is_credit_tagged(c["name"]):
+                    # v6.2.50 (item 2): a credit-tagged name is not
+                    # a sale until the customer pays — same rule as
+                    # a panel-created credit key, for reseller keys
+                    # named in their native 3X-UI/Marzban.
                     continue
                 # v6.2.14: shared-backend attribution (Hoddify rule).
                 # This panel created this name on ANOTHER entry of
@@ -5885,9 +6229,13 @@ def _compute_overview_payload():
                 # belongs to that seller ONLY — once per backend, in
                 # the tag owner's bucket, even when the panel created
                 # it on another entry (an 'add' row never overrides
-                # a tag). Untagged names keep the entry owner: the
-                # panel genuinely can't tell whose they are, so they
-                # still count per entry, as before.
+                # a tag). v6.2.50 (item 5): an UNTAGGED name on a
+                # SHARED backend is admin's (his 2026-12-04 rule:
+                # untagged = KHP's) — once per backend, in admin's
+                # bucket, pointing at admin's entry on the backend
+                # when one exists, else the scanned entry (admin
+                # can open every entry). On a single-owner backend
+                # untagged keeps the entry owner, as before.
                 _proto, _gb = _sold_proto_gb(full["type"], c)
                 _tag_owner = tag_owner_for_name(
                     c["name"], th_xi=_is_th_xi_entry(full))
@@ -5899,6 +6247,14 @@ def _compute_overview_payload():
                     _bucket_owner = _tag_owner
                     _row_entry = _backend_owner_entry.get(
                         (_bk, _tag_owner)) or full
+                elif len(all_backend_ids.get(backend_key(full), ())) > 1:
+                    _bk = backend_key(full)
+                    if (_bk, c["name"]) in _sold_tagged_seen:
+                        continue
+                    _sold_tagged_seen.add((_bk, c["name"]))
+                    _bucket_owner = "admin"
+                    _row_entry = _backend_owner_entry.get(
+                        (_bk, "admin")) or full
                 else:
                     _bucket_owner = full["owner"]
                     _row_entry = full
@@ -5949,6 +6305,13 @@ def _compute_overview_payload():
                     continue
                 if not m.get("orig_created_at") or not m.get("months"):
                     continue
+                # v6.2.50 (items 1+2): a change / credit-tagged name
+                # is never a sale — not even when it moved away
+                # (its move record carries no sale attribution, but
+                # an old attributed row must never re-add it).
+                if (is_change_key(m["key_name"])
+                        or is_credit_tagged(m["key_name"])):
+                    continue
                 _sale_kept.add(m["key_name"])
                 mdate = datetime.fromtimestamp(
                     m["orig_created_at"], MM).date()
@@ -5963,6 +6326,9 @@ def _compute_overview_payload():
                 # keeps counting for its tag owner (once per backend,
                 # via _sold_tagged_seen, so two entries of one shared
                 # backend can't book the same moved sale twice).
+                # v6.2.50 (item 5): an untagged moved key on a
+                # shared backend is admin's, once per backend —
+                # same rule as the live loop above.
                 _rproto, _rgb = _scan_by_name.get(
                     m["key_name"], ("", None))
                 _m_tag = tag_owner_for_name(
@@ -5973,6 +6339,12 @@ def _compute_overview_payload():
                         continue
                     _sold_tagged_seen.add((_m_bk, m["key_name"]))
                     _m_bucket = _m_tag
+                elif len(all_backend_ids.get(backend_key(full), ())) > 1:
+                    _m_bk = backend_key(full)
+                    if (_m_bk, m["key_name"]) in _sold_tagged_seen:
+                        continue
+                    _sold_tagged_seen.add((_m_bk, m["key_name"]))
+                    _m_bucket = "admin"
                 else:
                     _m_bucket = full["owner"]
                 # v6.2.49 (item 9): the actual price paid rides the
