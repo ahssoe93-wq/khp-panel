@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.50"
+APP_VERSION = "6.2.51"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -664,6 +664,17 @@ def _ensure_v6225_w4_tables(db):
                       note TEXT NOT NULL,
                       updated_at INTEGER NOT NULL DEFAULT 0,
                       PRIMARY KEY (server_id, username))""")
+    # v6.2.51 (item 7): MANUAL per-user server pins for the SERVERS
+    # one-card. A pinned server moves to the TOP of the expanded list
+    # AND shows on the collapsed dashboard card, with a gold Sales
+    # Badge (December sales). Pins are per login user, never
+    # automatic (no auto-pin). pinned_at keeps the order the user
+    # pinned them in.
+    db.execute("""CREATE TABLE IF NOT EXISTS user_server_pins (
+                      username TEXT NOT NULL,
+                      server_id INTEGER NOT NULL,
+                      pinned_at INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (username, server_id))""")
 
 
 def _ensure_ledger_protocol_cols(db):
@@ -1738,6 +1749,55 @@ def panel_add_owners():
     return owners
 
 
+def panel_credit_owners(db=None):
+    """v6.2.51 (item 3): name -> {server_ids} with a PENDING panel
+    credit — the mirror of panel_add_owners for credit keys. Source
+    of truth is panel_credits (the pending-debt table), NOT
+    panel_keys source='credit': the two are created together, but
+    after a Key Change the panel_keys row becomes source='move'
+    while the debt is RE-RECORDED on the target server — so a
+    moved credit key is still a pending credit, and panel_credits
+    is the only place that knows it. The panel_created credit leak
+    on shared backends: panel_add_owners is source='add' ONLY, and
+    credit_names() is per-entry only, so a credit key created on
+    one TH-XI entry was counted as a sale on the OTHER entries
+    (booked under admin by the untagged-shared rule) — in BOTH
+    the credit card AND today's sales. This map closes it."""
+    db = db or get_db()
+    owners = {}
+    for r in db.execute("SELECT name, server_id FROM panel_credits"):
+        owners.setdefault(r["name"], set()).add(r["server_id"])
+    return owners
+
+
+def credit_sids_on_backend(name, backend_ids, credit_owners):
+    """v6.2.51 (item 3): the server ids where `name` is a pending
+    panel credit, restricted to one shared backend. [] means the
+    name is no credit on this backend — it may still be a credit
+    on an UNRELATED backend, which must never block a sale here."""
+    if not backend_ids or not name:
+        return []
+    return [sid for sid in credit_owners.get(name, ())
+            if sid in backend_ids]
+
+
+def moved_sale_country(move_row, source_country):
+    """v6.2.51 (item 5): the country a moved sale is shown under.
+    Same-day buy + change: the LAST-changed country (the move's
+    destination). Any other day: the ORIGINAL country — past
+    frozen days stay final, and a change days later is not a
+    new sale in the new country."""
+    if move_row.get("to_country") and move_row.get("moved_at") \
+            and move_row.get("orig_created_at"):
+        buy_day = datetime.fromtimestamp(
+            move_row["orig_created_at"], MM).date()
+        move_day = datetime.fromtimestamp(
+            move_row["moved_at"], MM).date()
+        if buy_day == move_day:
+            return move_row["to_country"]
+    return source_country
+
+
 def backend_entry_ids():
     """v6.2.14: backend_key -> {server ids} across ALL servers in the
     DB, not just the ones the caller may see. A reseller's overview
@@ -1894,7 +1954,14 @@ def check_key_issues(name, created, expiry, used, limit, protocol, gb,
     sale". The normal warnings are skipped for it — a change keeps
     the OLD key's remaining days, so the name-date / term checks
     would misfire on it by design. Every other key gets the plain
-    key_warnings list."""
+    key_warnings list.
+    v6.2.51 (item 1): the scope filter runs FIRST — a key outside
+    the GB 2000+ AND term 7M+ scope returns NO issues at all, not
+    even the change line (a *change key is only a change worth
+    flagging when it is a big long key). The count drops a lot;
+    that is the point."""
+    if not check_keys_in_scope(name, created, expiry, limit, gb):
+        return []
     if is_change_key(name):
         return ["Key change — not a sale"]
     return key_warnings(name, created, expiry, used, limit, protocol,
@@ -1926,6 +1993,67 @@ def is_test_key(name):
         if u.startswith("TEST") or u.startswith("TRIAL"):
             return True
     return False
+
+
+def is_free_key(name):
+    """v6.2.51 (item 1): a FREE / group-free / KHP-VPN2 app key —
+    a giveaway, never something to fix. Token 'FREE' covers
+    FREE-PAGE2-* and FREE-GROUP-*; 'KHP-VPN2' covers the
+    KHP-VPN2-* app keys (KHP-VPN2-SG/JP/TH)."""
+    if not name:
+        return False
+    if "KHP-VPN2" in name:
+        return True
+    for tok in _TEST_TOKEN_RE.split(name):
+        if tok.upper() == "FREE":
+            return True
+    return False
+
+
+def check_keys_in_scope(name, created, expiry, limit, gb=None):
+    """v6.2.51 (item 1): CHECK KEYS counts ONLY manually-issued
+    keys with GB 2000+ AND term 7M+ (both). Anything else is a
+    normal key and is NOT counted, however broken it looks.
+    * Test/free keys are never in scope.
+    * GB = totalGB in bytes (>= 2000 x 2^30). `limit` is the
+      caller-supplied totalGB in BYTES (from the client record);
+      `gb` is the same value as a plain GB NUMBER (from
+      _sold_proto_gb: limit // 1 GiB — VLESS rows only, None
+      for Outline/Marzban). Either source must reach 2000.
+    * Term = expiry minus the key's REAL start: `created` first
+      (panel created_at / Marzban native created_at — the true
+      issue time). The name date is only a fallback when no real
+      creation exists (batch stamps with no creation). NOTE the
+      spec's parenthetical "(name date if present, else
+      created_at)" is NOT followed literally: panel names carry
+      the EXPIRY date (Name__DD_MM_YYYY), so name-date-minus-
+      expiry is always ~0 and would empty CHECK KEYS entirely.
+      created-first is the only order that keeps a 7M key
+      (created Dec, expiring Jul) in scope. If start is UNKNOWN
+      the key is NOT counted.
+    Returns True when the key is in scope."""
+    if is_test_key(name) or is_free_key(name):
+        return False
+    if limit:
+        gb_val = limit / (1024.0 ** 3)
+    elif gb:
+        gb_val = float(gb)
+    else:
+        gb_val = None
+    if gb_val is None or gb_val < 2000:
+        return False
+    if not expiry:
+        return False
+    start = created or 0
+    if not start:
+        _base, nd = parse_name_date(name)
+        if nd:
+            start = int(datetime(nd.year, nd.month, nd.day, tzinfo=MM).timestamp())
+    if not start:
+        return False
+    if months_for_duration(start, expiry) < 7:
+        return False
+    return True
 
 
 def is_change_key(name):
@@ -2177,12 +2305,24 @@ def clean_misattributed_stage_rows(db=None):
     for _sid, _s in _servers.items():
         _shared.setdefault(backend_key(_s), set()).add(_sid)
     doomed = []
+    # v6.2.51 (item 3): a PENDING panel credit is never a sale —
+    # a staged row for one, under ANY owner, is a pre-fix leak
+    # (the credit key was counted on another entry of the same
+    # shared backend). The credit entry is any entry of the
+    # backend the staged row points at.
+    _credit_owners = panel_credit_owners(db)
     for r in db.execute(
             "SELECT sale_date, owner, server_id, name FROM sold_stage"):
         _name = r["name"]
         # v6.2.50 (items 1+2): a change / credit-tagged name is
         # never a sale, under any owner.
         if is_change_key(_name) or is_credit_tagged(_name):
+            doomed.append((r["sale_date"], r["owner"],
+                           r["server_id"], _name))
+            continue
+        _srv = _servers.get(r["server_id"])
+        if _srv is not None and credit_sids_on_backend(
+                _name, _shared.get(backend_key(_srv), ()), _credit_owners):
             doomed.append((r["sale_date"], r["owner"],
                            r["server_id"], _name))
             continue
@@ -3978,6 +4118,97 @@ def api_today_sales():
     owner = None if u["role"] == "admin" else u["username"]
     return jsonify({"ok": True, "date": today_mm_date().isoformat(),
                     "servers": today_sales_list(owner)})
+
+
+@app.route("/api/server-pins")
+@login_required
+def api_server_pins():
+    """v6.2.51 (item 7): the caller's MANUAL server pins, in the
+    order they were pinned (pinned_at). Only pins for servers the
+    caller can still see are returned — a deleted server's pin
+    drops out silently (the row stays, so re-adding the server
+    restores the pin)."""
+    u = current_user()
+    visible = {s["id"] for s in list_servers()}
+    pins = [r["server_id"] for r in get_db().execute(
+        "SELECT server_id FROM user_server_pins WHERE username=? "
+        "ORDER BY pinned_at, server_id",
+        (u["username"],)).fetchall() if r["server_id"] in visible]
+    return jsonify({"ok": True, "pins": pins})
+
+
+@app.route("/api/server-pins/toggle", methods=["POST"])
+@login_required
+def api_server_pins_toggle():
+    """v6.2.51 (item 7): pin / unpin one server. A reseller can
+    only pin their own servers (visible_server enforces it); the
+    admin can pin any visible server. Returns the new state and
+    the full ordered pin list."""
+    u = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        sid = int(data.get("server_id") or 0)
+    except (TypeError, ValueError):
+        sid = 0
+    s = visible_server(sid) if sid else None
+    if not s:
+        return jsonify({"ok": False, "error": "server not found"}), 404
+    db = get_db()
+    row = db.execute(
+        "SELECT 1 FROM user_server_pins WHERE username=? "
+        "AND server_id=?", (u["username"], sid)).fetchone()
+    if row:
+        db.execute(
+            "DELETE FROM user_server_pins WHERE username=? "
+            "AND server_id=?", (u["username"], sid))
+        pinned = False
+    else:
+        db.execute(
+            "INSERT INTO user_server_pins(username, server_id, "
+            "pinned_at) VALUES(?, ?, ?)",
+            # Milliseconds, not seconds: two pins in the same
+            # second must still keep their pin order (the list
+            # is ORDER BY pinned_at, server_id).
+            (u["username"], sid, int(time.time() * 1000)))
+        pinned = True
+    db.commit()
+    visible = {x["id"] for x in list_servers()}
+    pins = [r["server_id"] for r in db.execute(
+        "SELECT server_id FROM user_server_pins WHERE username=? "
+        "ORDER BY pinned_at, server_id",
+        (u["username"],)).fetchall() if r["server_id"] in visible]
+    return jsonify({"ok": True, "pinned": pinned, "pins": pins})
+
+
+@app.route("/api/server-december-sales")
+@login_required
+def api_server_december_sales():
+    """v6.2.51 (item 7): this month's sales per visible server —
+    the gold Sales Badge count ("N sales") on pinned servers.
+    Reads the panel's own record: frozen sold_ledger for the
+    month so far (up to yesterday) plus today's staged sold_stage
+    rows. In December that IS the December sales; in any other
+    month it is that month's sales (the badge always shows the
+    current selling month). A server with no sales returns 0,
+    never a missing key."""
+    today = today_mm_date()
+    month_start = date(today.year, today.month, 1).isoformat()
+    today_iso = today.isoformat()
+    db = get_db()
+    out = {}
+    for s in list_servers():
+        n = db.execute(
+            "SELECT COUNT(*) FROM sold_ledger WHERE server_id=? "
+            "AND owner=? AND sale_date>=? AND sale_date<?",
+            (s["id"], s["owner"], month_start,
+             today_iso)).fetchone()[0]
+        n += db.execute(
+            "SELECT COUNT(*) FROM sold_stage WHERE server_id=? "
+            "AND owner=? AND sale_date=?",
+            (s["id"], s["owner"], today_iso)).fetchone()[0]
+        out[str(s["id"])] = n
+    return jsonify({"ok": True, "month": month_start[:7],
+                    "sales": out})
 
 
 def _today_sales_ids_from(data):
@@ -5921,6 +6152,15 @@ def _compute_overview_payload():
     # backend (see backend_entry_ids).
     add_owners = panel_add_owners()
     all_backend_ids = backend_entry_ids()
+    # v6.2.51 (item 3): which names are PENDING panel credits, per
+    # entry (see panel_credit_owners) — the live loop and the
+    # move-out re-add below both need it, so it is built once here.
+    credit_owners = panel_credit_owners()
+    # v6.2.51 (item 3): server id -> backend key, for the re-add
+    # guard (a moved credit's debt lives on the DESTINATION
+    # backend, not the source's).
+    _sid_to_backend = {sid: bk for bk, sids in all_backend_ids.items()
+                       for sid in sids}
     sold_all = []
     # v6.2.19 (item 4): the same sold rows, bucketed by OWNER — the
     # admin's per-reseller TODAY'S SOLD KEY list. sold_all (the
@@ -6195,6 +6435,17 @@ def _compute_overview_payload():
                         sid != full["id"] and sid in same_backend_ids
                         for sid in add_owners.get(c["name"]) or ()):
                     continue
+                # v6.2.51 (item 3): the same rule for a PANEL-CREATED
+                # CREDIT key. panel_add_owners is source='add' only,
+                # so the Hoddify check above cannot see a credit key
+                # — a credit created on one TH-XI entry was counted
+                # as a sale on the OTHER entries (booked under admin
+                # by the untagged-shared rule), in BOTH the credit
+                # card AND today's sales. A credit is never a sale
+                # until paid, on ANY entry of this backend.
+                if c["name"] not in sold_map and credit_sids_on_backend(
+                        c["name"], same_backend_ids, credit_owners):
+                    continue
                 created = (sold_map.get(c["name"])
                            or c.get("created_at")
                            or seen.get(c["name"]) or 0)
@@ -6312,6 +6563,19 @@ def _compute_overview_payload():
                 if (is_change_key(m["key_name"])
                         or is_credit_tagged(m["key_name"])):
                     continue
+                # v6.2.51 (item 3): a PANEL CREDIT that moved away is
+                # still a pending credit — its debt was re-recorded
+                # on the destination server, so an old attributed
+                # move row must never re-add it as a sale on the
+                # source server. The credit lives on the DESTINATION
+                # backend (the move's to_server_id), not the source's.
+                if m.get("to_server_id"):
+                    _dest_bk = _sid_to_backend.get(m["to_server_id"])
+                    if _dest_bk and credit_sids_on_backend(
+                            m["key_name"],
+                            all_backend_ids.get(_dest_bk, ()),
+                            credit_owners):
+                        continue
                 _sale_kept.add(m["key_name"])
                 mdate = datetime.fromtimestamp(
                     m["orig_created_at"], MM).date()
@@ -6359,7 +6623,10 @@ def _compute_overview_payload():
                     _m_bucket, []).append({
                     "name": strip_key_date(m["key_name"]),
                     "months": m["months"],
-                    "country": full["country"],
+                    # v6.2.51 (item 5): same-day buy + change shows
+                    # the LAST-changed country (the move's
+                    # destination); any other day keeps the original.
+                    "country": moved_sale_country(m, full["country"]),
                     "server": full["name"],
                     "server_id": full["id"],
                     "key": m["key_name"],
