@@ -79,6 +79,23 @@ def main():
                              j.get("ok")))
                     failed.append(username)
                     continue
+                # v6.2.49 (item 12): a partial scan stages only the
+                # servers that answered — the rest of the day stays
+                # unstaged. A stale-cache "ok" used to mask that, so
+                # partial counts as FAILED here (exit 1) even though
+                # the good servers did stage. The failed servers are
+                # the ones with a null online count in the payload.
+                if j.get("partial"):
+                    _names = {str(r["id"]): r["name"] for r in
+                              db.execute("SELECT id, name FROM servers")}
+                    _down = [_names.get(sid, sid) for sid, v in
+                             (j.get("per_server_online") or {}).items()
+                             if v is None]
+                    print("%s recount %s: PARTIAL (down: %s)"
+                          % (_now(), username,
+                             ", ".join(_down) if _down else "?"))
+                    failed.append(username)
+                    continue
                 stats = j.get("stats") or {}
                 print("%s recount %s: ok (total=%s active=%s)"
                       % (_now(), username, stats.get("total"),
