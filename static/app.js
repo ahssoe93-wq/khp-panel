@@ -822,6 +822,10 @@ function bindServerPtr() {
 let REFRESHING_KEYS = false;
 async function refreshServerKeys(btn) {
   if (REFRESHING_KEYS) return;
+  // v6.2.50 (item 4): the floating button is server-page-only;
+  // off the server page there is no key list to refresh — return
+  // silently instead of fetching and crashing in renderClients.
+  if (!document.getElementById('client-list')) return;
   REFRESHING_KEYS = true;
   const b = btn || document.getElementById('refresh-keys-btn');
   if (b) b.disabled = true;
@@ -7227,6 +7231,9 @@ function frameClass(c) {
 }
 function renderClients() {
   const el = document.getElementById('client-list');
+  // v6.2.50 (item 4): no key list on this page (dashboard /
+  // settings) — nothing to render, never crash on null.
+  if (!el) return;
   const list = filteredClients();
   // v6.2.29 (W3, item 1): if the searched key sits past the
   // current page (SHOWN), widen the page to include it IN PLACE
@@ -8372,6 +8379,16 @@ function swapMain(url, data, push) {
   // "unchanged" cache is stale here and must be reset.
   lastServersHtml = null;
   main.innerHTML = data.html;
+  // v6.2.50 (item 4): the floating lime Refresh button is
+  // server-page-only — it is appended to <body> once and would
+  // otherwise survive a tab swap onto the dashboard/settings,
+  // where tapping it crashes (no #client-list there). A server
+  // page re-creates it via loadServerPage -> bindFloatingRefresh
+  // (full page load, fresh body).
+  if (!document.getElementById('client-list')) {
+    const fr = document.getElementById('float-refresh');
+    if (fr) fr.remove();
+  }
   adminReorderDashboard(); // v6.2.38 (item C1): admin FIND A KEY above the summary bar
   if (data.populated) { // restore what the user had typed before the switch
     const q = document.getElementById('q');
