@@ -272,6 +272,20 @@ let MY_LABELS = {channel: null, servers: {}};
 // overview lands (and null for resellers on the admin-only ones).
 let OV_OVER90 = null, OV_RESELLERS_ONLINE = null, OV_TVY = null;
 let OV_TODAY_MONEY = null;
+// v6.2.49 (item 5): CHECK KEYS warnings from /api/key-overview —
+// the caller's own {count, keys} and, for the admin, one bucket
+// per owner. Null until the first overview lands.
+let OV_CHECK_KEYS = null, OV_CHECK_KEYS_BY_OWNER = null;
+// v6.2.49 (item 4): pending CREDIT keys from /api/credits —
+// {count, total_owed, credits[]}. Loaded with the dashboard
+// feeds (separate fetch, independent of scan health); the CREDIT
+// bar is ALWAYS visible, even at 0 pending.
+let CREDITS = null, CREDITS_LOADED = false;
+function applyCredits(j) {
+  CREDITS_LOADED = true;
+  CREDITS = j || {count: 0, total_owed: 0, credits: []};
+  renderAdminDashRows();
+}
 // v6.2.25 (W4, r) + v6.2.26 (W5, items 17+18): the notices visible
 // to the caller ([] = none / not loaded). Each: {text, updated_at,
 // posted_by, posted_by_label}; the writer's own also carry
@@ -513,6 +527,19 @@ function fmtTime(ts) {
   if (!ts) return 'never';
   return new Date(ts * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
 }
+/* v6.2.49 (item 2): the header "Last checked" line must ALWAYS be
+   visible — the two health-fill sites below only run after
+   /api/health resolves, and a snapshot restore / SPA dashboard
+   entry never re-ran them, so the line sat empty (and hidden by
+   #last-checked:empty) until the next tick. Every dashboard entry
+   calls this helper, which re-fills from the restored CHECKED_AT
+   (the last-known check time) at once; the health fills route
+   through it too, so there is exactly ONE writer. */
+function fillLastChecked() {
+  const el = document.getElementById('last-checked');
+  if (!el) return;
+  el.textContent = 'Last checked - ' + fmtTime(CHECKED_AT);
+}
 /* v6.2.28 (W1, item 1): the overview is the slowest feed (full
    62-server scan, worst case ~80s). A failed fetch retries ONCE
    ~3s later — the retry often lands on a warm server cache — and
@@ -542,6 +569,7 @@ async function loadDashboard(force) {
     const ovP = fetchOverviewWithRetry();
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
+    const creditsP = api('/api/credits').catch(() => null); // v6.2.49 (item 4)
     const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const sj = await api('/api/servers');
@@ -570,8 +598,7 @@ async function loadDashboard(force) {
       statEl.parentElement.classList.toggle('down', online < h.health.length);
       // v6.1: the blue "Active keys" card comes from the overview scan,
       // not the health total (active = enabled + not expired + under GB).
-      document.getElementById('last-checked').textContent =
-        'Last checked - ' + fmtTime(CHECKED_AT);
+      fillLastChecked(); // v6.2.49 (item 2)
     }
     const oj = await ovP;
     if (oj) applyOverview(oj, {deferRender: true});
@@ -592,6 +619,11 @@ async function loadDashboard(force) {
     // counts on the first load, not only on the next refresh.
     const mj = await movesP;
     if (mj) applyMoves(mj);
+    // v6.2.49 (item 4): the pending-credit set landed in parallel
+    // too — apply it so the CREDIT bars get their counts on the
+    // first load, not only on the next refresh.
+    const cj = await creditsP;
+    if (cj) applyCredits(cj);
     // v6.2.26 (item 4): a Main Back landing collapses every dashboard
     // section (consumes the one-shot flag; also finalizes the
     // collapse now that SERVERS is fresh — see
@@ -626,6 +658,7 @@ async function refreshDashboardQuiet() {
     const ovP = fetchOverviewWithRetry();
     const salesP = loadSales().catch(() => null); // v6.2.2
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
+    const creditsP = api('/api/credits').catch(() => null); // v6.2.49 (item 4)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const h = await healthP;
     if (h) {
@@ -639,8 +672,7 @@ async function refreshDashboardQuiet() {
       const statEl = document.getElementById('stat-servers');
       statEl.textContent = online + ' / ' + h.health.length;
       statEl.parentElement.classList.toggle('down', online < h.health.length);
-      document.getElementById('last-checked').textContent =
-        'Last checked - ' + fmtTime(CHECKED_AT);
+      fillLastChecked(); // v6.2.49 (item 2)
     }
     const oj = await ovP;
     if (oj) applyOverview(oj, {deferRender: true});
@@ -650,6 +682,8 @@ async function refreshDashboardQuiet() {
     applySalesToServers();
     const mj2 = await movesP; // v6.2.22 (W2): same, for moved keys
     if (mj2) applyMoves(mj2);
+    const cj2 = await creditsP; // v6.2.49 (item 4): same, for credits
+    if (cj2) applyCredits(cj2);
     await noticeP; // v6.2.25 (W4, r): a new/edited notice shows up within 60s
     await labelsP; // v6.2.34 (W2, item 2): rows carry the caller's own names
     renderServers(); // v6.2.34 (W2, item 2): THE one render of the tick.
@@ -807,53 +841,22 @@ async function refreshServerKeys(btn) {
   if (b) b.disabled = false;
   REFRESHING_KEYS = false;
 }
-/* v6.2.25 (item d1), v6.2.27: double-tap refresh, v6.2.29 (W3,
-   items 4/5/6): tap gestures on any EMPTY space inside a key
-   card — 1 tap Show/Hide, 2 taps copy the Outline link,
-   3 taps refresh. The 1-tap toggle waits for the 700ms window
-   to close (the per-card timer) before acting, so a 2-tap or
-   3-tap never also toggles Show/Hide on the way. Taps on
-   buttons, the checkbox, links or the move picker are NOT
-   empty space and never count — so Show/Hide, Renew, Delete
-   etc. can never double-fire a gesture. The GB line/bar
-   (item 5) and the Online/Offline pill (item 6) are handled
-   first and never count toward the gesture count either.
-   Bound once on #client-list (the element survives
+/* v6.2.49 (items 3 + 8): tap gestures, simplified. 2-tap (copy)
+   and 3-tap (refresh) are REMOVED entirely — the 1-tap Show/Hide
+   waited 700ms to tell them apart, which made every tap feel
+   laggy. 1-tap now fires INSTANTLY (no timer, no counting), and
+   the GB line/bar tap no longer cycles the numbers (the v6.2.29
+   GB cycle is gone too — the GB line shows used/total only).
+   Copy is already on the key card; refresh is the floating lime
+   button (see bindFloatingRefresh). Taps on buttons, the
+   checkbox, links or the move picker are NOT empty space and
+   never toggle — so Show/Hide, Renew, Delete etc. can never
+   double-fire. The Online/Offline pill still shows last-online
+   only. Bound once on #client-list (the element survives
    renderClients, only its innerHTML is replaced). */
-let CARD_TAPS = {}; // per-card tap state: key -> {t, n, timer}
-   // (per-card, so tapping card A then card B quickly keeps
-   // each card's own count and timer instead of clobbering it)
-/* v6.2.29 (W3, item 5): per-card GB-cycle state, keyed like
-   EXPANDED_CARDS ("serverId|proto|name"); 0 = used/total,
-   1 = % used, 2 = GB left, 3 = days left. Survives re-renders
-   (renderClients reads it); a refresh keeps the last state. */
-let GB_CYCLE = {};
 function fmtGB1(n) {
   if (!n) return '0.0 GB';
   return (n / 1073741824).toFixed(1) + ' GB';
-}
-/* v6.2.29 (W3, item 5): the GB text for cycle state idx — all
-   data is already on the card, no server fetch. idx 0 is the
-   default "used / limit" (the two-span HTML the card always
-   had); 1..3 are plain text. Days left uses ceil so a key
-   expiring later today still reads "1 day left". */
-function gbCycleText(c, idx) {
-  if (idx === 1) return (c.pct || 0) + '% used';
-  if (idx === 2)
-    return fmtGB1(Math.max(0, (c.limit || 0) - (c.used || 0))) + ' left';
-  if (idx === 3) {
-    if (!c.expiry) return 'No expiry';
-    const d = Math.ceil((c.expiry - Date.now() / 1000) / 86400);
-    if (d <= 0) return 'Expired';
-    return d + (d === 1 ? ' day left' : ' days left');
-  }
-  return (c.used_h || fmtGB1(c.used)) + ' / ' + (c.limit_h || fmtGB1(c.limit));
-}
-function gbCycleHtml(c, idx) {
-  if (idx === 0)
-    return '<span class="used-big">' + esc(c.used_h || '') + '</span> ' +
-      '<span class="muted">/ ' + esc(c.limit_h || '') + '</span>';
-  return esc(gbCycleText(c, idx));
 }
 /* v6.2.29 (W3, items 4/5/6): identify the tapped card from its
    data-* attributes (renderClients stamps them) or, for old
@@ -875,18 +878,6 @@ function findClientForTap(info) {
       (c.protocol || 'outline') === info.proto) ||
       list.find(c => c.name === info.name);
   } catch (e) { return undefined; }
-}
-/* v6.2.29 (W3, item 5): one GB tap advances this card's cycle
-   and rewrites ONLY its .cc-gb cell in place — no re-render,
-   no Show/Hide toggle, no gesture counting. */
-function cycleGbCard(card) {
-  const info = cardFromTap(card);
-  const c = findClientForTap(info);
-  if (!c) return;
-  const k = cardCollapseKey(info.serverId, info.proto, info.name);
-  GB_CYCLE[k] = ((GB_CYCLE[k] || 0) + 1) % 4;
-  const gbEl = card.querySelector ? card.querySelector('.cc-gb') : null;
-  if (gbEl) gbEl.innerHTML = gbCycleHtml(c, GB_CYCLE[k]);
 }
 /* v6.2.29 (W3, item 6): friendly last-online text — the same
    "Today 2:15 PM" / "Yesterday 8:30 PM" style as the panel's
@@ -934,17 +925,6 @@ async function showLastOnline(pill, serverId, name) {
     toast(fmtLastOnlineText(online, ts));
   } catch (e) { toast('Last online unavailable'); }
 }
-/* v6.2.29 (W3, item 4): fires when the 700ms tap window
-   closes — the count decides the gesture. 1 = toggle Show/Hide
-   (same toggleCardCollapse as the ▼/▲ buttons); 2 = copy the
-   Outline link (same copyLink + feedback as the Outline
-   button — the fake btn object only carries .disabled, which
-   is all copyLink touches); 3+ = refresh the key list. */
-function dispatchCardTaps(card, info, n) {
-  if (n === 1) toggleCardCollapse(null, info.serverId, info.name, info.proto);
-  else if (n === 2) copyLink(info.serverId, info.name, {disabled: false}, 'outline');
-  else if (n >= 3) refreshServerKeys();
-}
 function bindClientListTap() {
   const list = document.getElementById('client-list');
   if (!list || list._khpTapBound) return;
@@ -955,7 +935,7 @@ function bindClientListTap() {
     if (!card) return;
     if (ev.target.closest('button, input, a, select, textarea, .move-picker')) return;
     // v6.2.29 (W3, item 6): a pill tap shows last-online only —
-    // never toggles, never counts toward the gestures.
+    // never toggles.
     const pill = ev.target.closest
       ? ev.target.closest('.pill-online, .pill-offline') : null;
     if (pill) {
@@ -963,25 +943,34 @@ function bindClientListTap() {
       showLastOnline(pill, info.serverId, info.name);
       return;
     }
-    // v6.2.29 (W3, item 5): a GB line/bar tap cycles the numbers
-    // only — never toggles, never counts toward the gestures.
-    const gb = ev.target.closest
-      ? ev.target.closest('.cc-gb, .cc-bar') : null;
-    if (gb) { cycleGbCard(card); return; }
+    // v6.2.49 (items 3 + 8): ONE tap, INSTANT — Show/Hide, the
+    // same toggleCardCollapse as the ▼/▲ buttons. A GB line/bar
+    // tap falls through here too (the GB cycle is gone — the GB
+    // line shows used/total only).
     const info = cardFromTap(card);
-    const key = cardCollapseKey(info.serverId, info.proto, info.name);
-    const now = Date.now();
-    const entry = CARD_TAPS[key] || {t: 0, n: 0, timer: null};
-    if (now - entry.t < 700) entry.n += 1;
-    else entry.n = 1;
-    entry.t = now;
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = setTimeout(() => {
-      delete CARD_TAPS[key];
-      dispatchCardTaps(card, info, entry.n);
-    }, 700);
-    CARD_TAPS[key] = entry;
+    toggleCardCollapse(null, info.serverId, info.name, info.proto);
   });
+}
+/* v6.2.49 (item 8): FLOATING refresh button — a lime circle,
+   fixed bottom-right on the server page ONLY (the dashboard
+   already has pull-to-refresh + the 60s auto-refresh), always
+   visible while scrolling, so the key list can be refreshed from
+   anywhere on the page. Tapping it runs the same real re-fetch
+   as the header ↻ Refresh button. Created once; the element
+   survives renderClients (it is not inside #client-list). */
+function bindFloatingRefresh() {
+  if (document.getElementById('float-refresh')) return;
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.id = 'float-refresh';
+  b.className = 'float-refresh';
+  b.setAttribute('aria-label', 'Refresh keys');
+  b.textContent = '↻';
+  b.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    refreshServerKeys(b);
+  });
+  document.body.appendChild(b);
 }
 /* v6.1.1: one overview payload feeds the blue/yellow/red stat cards
    (global TRUE totals) and the per-owner key sections. The server-card
@@ -1017,6 +1006,9 @@ function applyOverview(j, opts) {
   if (j.resellers_online) OV_RESELLERS_ONLINE = j.resellers_online;
   if (j.today_vs_yesterday) OV_TVY = j.today_vs_yesterday;
   if (j.today_money) OV_TODAY_MONEY = j.today_money;
+  // v6.2.49 (item 5): CHECK KEYS warnings ride this payload too.
+  if (j.check_keys) OV_CHECK_KEYS = j.check_keys;
+  if (j.check_keys_by_owner) OV_CHECK_KEYS_BY_OWNER = j.check_keys_by_owner;
   renderOver90Strip();
   renderAdminDashRows();
   renderTodayMoneyBox();
@@ -5133,6 +5125,32 @@ function closeAllDashboardSectionsExcept(kind, key) {
       }
     });
   } catch (e) {}
+  // v6.2.49 (items 4 + 5): the CREDIT and CHECK KEYS bars collapse
+  // with the same accordion rule as MOVED KEYS.
+  try {
+    dashboardOwners().forEach(o => {
+      if (!(kind === 'credit' && key === o)) {
+        try {
+          localStorage.setItem('khp_credit_' + BODY_USER + '_' + o + '_collapsed', '1');
+        } catch (e) {}
+      }
+      if (!(kind === 'check' && key === o)) {
+        try {
+          localStorage.setItem('khp_check_' + BODY_USER + '_' + o + '_collapsed', '1');
+        } catch (e) {}
+      }
+    });
+    if (kind !== 'credit') {
+      try {
+        localStorage.setItem('khp_credit_' + BODY_USER + '_total_collapsed', '1');
+      } catch (e) {}
+    }
+    if (kind !== 'check') {
+      try {
+        localStorage.setItem('khp_check_' + BODY_USER + '_total_collapsed', '1');
+      } catch (e) {}
+    }
+  } catch (e) {}
 }
 function collapseAllDashboardSections() {
   // v6.2.26 (item 4) Main Back landing + v6.2.29 (item 9) fresh
@@ -5723,7 +5741,11 @@ function ownerSectionsHtml(owner) {
   // v6.2.22 (W2, item 4): the MOVED KEYS bar sits after TODAY'S
   // SALES, before EXPIRING IN 3 DAYS (reseller's own moves; on the
   // admin dashboard one bar per channel, from moves_by_owner).
-  return ownerSalesBoxHtml(owner) + movedBoxHtml(owner) + SEC_WHICH.map(which => {
+  // v6.2.49 (items 4 + 5): the CREDIT bar sits right after TODAY'S
+  // SALES and the CHECK KEYS bar right after CREDIT — the order in
+  // the sample (SALES, CREDIT, CHECK KEYS, MOVED KEYS, EXPIRING).
+  return ownerSalesBoxHtml(owner) + creditBoxHtml(owner) +
+    checkKeysBoxHtml(owner) + movedBoxHtml(owner) + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     // the payload lists are keyed 'expiring' / 'low_gb' / 'expired',
@@ -5753,7 +5775,10 @@ function totalSectionsHtml() {
   // TOTAL TODAY'S SALES and TOTAL EXPIRING IN 3 DAYS.
   // v6.2.29 (W2, item 8): the TOTAL TODAY'S SOLD KEYS box is gone
   // — merged into the TODAY'S SUMMARY bar.
-  return totalSalesBoxHtml() + totalMovedBoxHtml() + SEC_WHICH.map(which => {
+  // v6.2.49 (items 4 + 5): TOTAL CREDIT after TOTAL TODAY'S SALES,
+  // TOTAL CHECK KEYS after CREDIT — same order as the owner bars.
+  return totalSalesBoxHtml() + creditBoxHtml('admin', true) +
+    checkKeysBoxHtml('admin', true) + totalMovedBoxHtml() + SEC_WHICH.map(which => {
     const m = SEC_META[which];
     const total = totals[which === 'exp3' ? 'expiring_3d' : which === 'lowgb' ? 'low_gb' : 'expired'];
     // v6.2.34 (W2, item 3): the fetched full list when cached, else
@@ -5919,30 +5944,23 @@ function movedListHtml(day, hist, viewIso, isToday, dayClick) {
 function totalMovedBoxHtml() {
   // Admin only: solid CYAN bar between TOTAL TODAY'S SALES and
   // TOTAL EXPIRING IN 3 DAYS (totalSectionsHtml). Count pill at
-  // the right; ◀ ▶ navigate days like the sold boxes.
+  // the right. v6.2.49 (item 7): PLAIN bar, like EXPIRING /
+  // UNDER 10GB — title + TODAY's count only, no ◀ ▶ day-nav
+  // arrows, no date sub-line (moves are very rare, so day
+  // navigation for them is pointless).
   if (!IS_ADMIN || !MOVES_LOADED) return '';
   const todayIso = (MOVES_TOTAL && MOVES_TOTAL.date) || (MOVES && MOVES.date) || '';
-  const viewIso = MOVED_TOTAL_DATE || todayIso;
-  const day = movedDayPayload(MOVES_TOTAL, MOVES_TOTAL_HIST, viewIso);
+  const day = movedDayPayload(MOVES_TOTAL, MOVES_TOTAL_HIST, todayIso);
   const total = day ? (day.total || 0) : 0;
-  const isToday = !viewIso || viewIso === todayIso;
-  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
-  const canPrev = !!viewIso && viewIso > earliest;
-  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
   const open = !movedCollapsed('total');
-  const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
   let html = '<div class="moved-box">' +
     '<div class="sec-head moved-head' + (open ? ' moved-open' : '') +
     '" onclick="toggleMovedBoxKey(\'total\', event)">' +
-    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">TOTAL MOVED KEY</span>' +
-    (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
-    '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
-    '" onclick="viewTotalMovedDate(soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
-    '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
-    '" onclick="viewTotalMovedDate(soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
+    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">TOTAL MOVED KEYS</span></span>' +
+    '<span class="sold-controls">' +
     '<span class="sold-badges"><span class="badge-moved">' + total + '</span></span></span></h2></div>';
   if (open) {
-    html += movedListHtml(day, MOVES_TOTAL_HIST, viewIso, isToday,
+    html += movedListHtml(day, MOVES_TOTAL_HIST, todayIso, true,
       d => "viewTotalMovedDate('" + d + "', event)");
   }
   return html + '</div>';
@@ -5963,25 +5981,17 @@ function movedBoxHtml(owner) {
     todayP = MOVES;
     hist = MOVES_HIST;
   }
-  const viewIso = MOVED_DATE[owner] || todayIso;
+  const viewIso = todayIso;
   const day = movedDayPayload(todayP, hist, viewIso);
   const total = day ? (day.total || 0) : 0;
-  const isToday = !viewIso || viewIso === todayIso;
-  const earliest = soldShiftDay(todayIso || new Date().toISOString().slice(0, 10), -29);
-  const canPrev = !!viewIso && viewIso > earliest;
-  const canNext = !!viewIso && !!todayIso && viewIso < todayIso;
+  const isToday = true;
   const open = !movedCollapsed(owner);
-  const dateLine = viewIso ? fmtSoldDate(viewIso) : '';
   const k = esc(owner).replace(/'/g, "\\'");
   let html = '<div class="moved-box">' +
     '<div class="sec-head moved-head' + (open ? ' moved-open' : '') +
     '" onclick="toggleMovedBoxKey(\'' + k + '\', event)">' +
-    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">MOVED KEY</span>' +
-    (dateLine ? '<span class="sold-date">' + dateLine + '</span>' : '') + '</span>' +
-    '<span class="sold-controls"><span class="sold-chevs"><button type="button" class="sold-nav' + (canPrev ? '' : ' off') +
-    '" onclick="viewMovedDate(\'' + k + '\', soldShiftDay(\'' + viewIso + '\', -1), event)" aria-label="Previous day">◀</button>' +
-    '<button type="button" class="sold-nav' + (canNext ? '' : ' off') +
-    '" onclick="viewMovedDate(\'' + k + '\', soldShiftDay(\'' + viewIso + '\', 1), event)" aria-label="Next day">▶</button></span>' +
+    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">MOVED KEYS</span></span>' +
+    '<span class="sold-controls">' +
     '<span class="sold-badges"><span class="badge-moved">' + total + '</span></span></span></h2></div>';
   if (open) {
     html += movedListHtml(day, hist, viewIso, isToday,
@@ -5989,14 +5999,182 @@ function movedBoxHtml(owner) {
   }
   return html + '</div>';
 }
+/* ---- v6.2.49 (item 4): CREDIT bar + pending list ---- */
+function creditCollapsed(key) {
+  try {
+    return localStorage.getItem('khp_credit_' + BODY_USER + '_' + key + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleCreditBoxKey(key, ev) {
+  if (ev) ev.stopPropagation();
+  const wasOpen = !creditCollapsed(key);
+  if (!wasOpen) closeAllDashboardSectionsExcept('credit', key);
+  try {
+    localStorage.setItem('khp_credit_' + BODY_USER + '_' + key + '_collapsed',
+      wasOpen ? '1' : '0');
+  } catch (e) {}
+  renderServers();
+}
+function creditRowsFor(owner) {
+  if (!CREDITS_LOADED || !CREDITS) return [];
+  const rows = CREDITS.credits || [];
+  if (owner === 'total') return rows;
+  return rows.filter(r => r.owner === owner);
+}
+function creditListHtml(rows) {
+  if (!rows.length) {
+    return '<div class="sold-list credit-list"><div class="sold-empty">No pending credit — nothing owed.</div></div>';
+  }
+  const inner = rows.map(r => {
+    const n = esc(r.name).replace(/'/g, "\\'");
+    const wait = r.days_waiting === 0 ? 'issued today'
+      : r.days_waiting === 1 ? '1 day waiting'
+      : r.days_waiting + ' days waiting';
+    return '<div class="sold-row credit-row tappable" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
+      '<span class="credit-main"><span class="sold-name">' + esc(r.name) + '</span>' +
+      '<span class="credit-sub">' + esc(r.server_name) + ' • ' + r.months + 'M • issued ' +
+      esc(fmtSoldDate(r.created_date)) + ' • ' + wait + '</span></span>' +
+      '<span class="credit-amt">' + fmtKs(r.price_ks) + '</span>' +
+      '<button type="button" class="btn sm credit-paid" onclick="event.stopPropagation();markCreditPaid(' +
+      r.server_id + ', \'' + n + '\', this)">Paid</button></div>';
+  }).join('');
+  return '<div class="sold-list credit-list">' + inner + '</div>';
+}
+function creditBoxHtml(owner, total) {
+  // Purple CREDIT bar, right after TODAY'S SALES. ALWAYS visible,
+  // even at 0 pending (the user ruled it must never disappear).
+  // Sub-line: the Ks waiting; tap opens the pending list.
+  if (!owner) return '';
+  const rows = creditRowsFor(total ? 'total' : owner);
+  const count = rows.length;
+  const owed = rows.reduce((s, r) => s + (r.price_ks || 0), 0);
+  const key = total ? 'total' : owner;
+  const open = !creditCollapsed(key);
+  const k = esc(key).replace(/'/g, "\\'");
+  const title = total ? 'TOTAL CREDIT' : 'CREDIT';
+  const sub = owed > 0 ? fmtKs(owed) + ' waiting' : 'nothing waiting';
+  let html = '<div class="credit-box">' +
+    '<div class="sec-head credit-head' + (open ? ' credit-open' : '') +
+    '" onclick="toggleCreditBoxKey(\'' + k + '\', event)">' +
+    '<h2 class="sec sec-credit"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
+    '<span class="sold-date">' + sub + '</span></span>' +
+    '<span class="sold-controls">' +
+    '<span class="sold-badges"><span class="badge-credit">' + count + '</span></span></span></h2></div>';
+  if (open) html += creditListHtml(rows);
+  return html + '</div>';
+}
+async function markCreditPaid(serverId, name, btn) {
+  // v6.2.49 (item 4): "Paid" — the sale lands in TODAY's (the
+  // payment day's) sales. The backend flips the key to a sale
+  // dated now; the dashboard re-fetches credits + the overview
+  // so the CREDIT bar drops by one and TODAY'S SALES gains one.
+  if (btn) btn.disabled = true;
+  try {
+    const j = await api('/api/credits/paid', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({server_id: serverId, name: name})});
+    if (!j.ok) throw new Error(j.error || 'failed');
+    toast('Paid — sale counted today (' + fmtKs(j.price_ks) + ')');
+    try { applyCredits(await api('/api/credits')); } catch (e) {}
+    refreshDashboardQuiet();
+  } catch (e) { toast('Failed: ' + e.message); }
+  if (btn) btn.disabled = false;
+}
+/* ---- v6.2.49 (item 5): CHECK KEYS bar + list ---- */
+function checkCollapsed(key) {
+  try {
+    return localStorage.getItem('khp_check_' + BODY_USER + '_' + key + '_collapsed') !== '0';
+  } catch (e) { return true; } // default collapsed
+}
+function toggleCheckBoxKey(key, ev) {
+  if (ev) ev.stopPropagation();
+  const wasOpen = !checkCollapsed(key);
+  if (!wasOpen) closeAllDashboardSectionsExcept('check', key);
+  try {
+    localStorage.setItem('khp_check_' + BODY_USER + '_' + key + '_collapsed',
+      wasOpen ? '1' : '0');
+  } catch (e) {}
+  renderServers();
+}
+function checkRowsFor(owner) {
+  if (!OVERVIEW_LOADED) return null;
+  if (owner === 'total') {
+    if (!OV_CHECK_KEYS_BY_OWNER) return [];
+    let rows = [];
+    Object.values(OV_CHECK_KEYS_BY_OWNER).forEach(b => {
+      rows = rows.concat(b.keys || []);
+    });
+    return rows;
+  }
+  if (IS_ADMIN && OV_CHECK_KEYS_BY_OWNER && OV_CHECK_KEYS_BY_OWNER[owner]) {
+    return OV_CHECK_KEYS_BY_OWNER[owner].keys || [];
+  }
+  if (OV_CHECK_KEYS) return OV_CHECK_KEYS.keys || [];
+  return [];
+}
+function checkKeysListHtml(rows) {
+  if (!rows || !rows.length) {
+    return '<div class="sold-list check-list"><div class="sold-empty">No keys need checking.</div></div>';
+  }
+  const inner = rows.map(r => {
+    const n = esc(r.key).replace(/'/g, "\\'");
+    return '<div class="sold-row check-row tappable" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
+      '<span class="check-main"><span class="sold-name">' + esc(r.name) + '</span>' +
+      '<span class="check-issues">' + r.issues.map(w => esc(w)).join(' • ') + '</span></span>' +
+      '<span class="check-server">' + esc(ownerShort(r.owner)) + ' - ' + esc(r.server) + '</span></div>';
+  }).join('');
+  return '<div class="sold-list check-list">' + inner +
+    '<div class="check-hint">Tap a row to open the key on its server page.</div></div>';
+}
+function checkKeysBoxHtml(owner, total) {
+  // BLUE (#60A5FA) CHECK KEYS bar, right after CREDIT — NOT red
+  // (EXPIRED KEYS is already red). Count badge at the right;
+  // tap opens the list (name + server + what's wrong; tap a row
+  // opens the key on its server page).
+  if (!owner || !OVERVIEW_LOADED) return '';
+  const rows = checkRowsFor(total ? 'total' : owner);
+  if (rows === null) return '';
+  const key = total ? 'total' : owner;
+  const open = !checkCollapsed(key);
+  const k = esc(key).replace(/'/g, "\\'");
+  const title = total ? 'TOTAL CHECK KEYS' : 'CHECK KEYS';
+  let html = '<div class="check-box">' +
+    '<div class="sec-head check-head' + (open ? ' check-open' : '') +
+    '" onclick="toggleCheckBoxKey(\'' + k + '\', event)">' +
+    '<h2 class="sec sec-check"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
+    '<span class="sold-date">keys need checking</span></span>' +
+    '<span class="sold-controls">' +
+    '<span class="sold-badges"><span class="badge-check">' + rows.length + '</span></span></span></h2></div>';
+  if (open) html += checkKeysListHtml(rows);
+  return html + '</div>';
+}
 /* ---- Change Server picker (item 2) ---- */
 async function toggleMovePicker(btn, serverId, name) {
+  // v6.2.49 (item 6): the picker is found from the CARD, not from
+  // the button's next sibling — the v6.2.26 card redesign put the
+  // solid-red Delete button between the Change Server button and
+  // its picker <div>, so btn.nextElementSibling was the Delete
+  // button, the .move-picker guard failed and the handler returned
+  // silently (no picker, no fetch, no toast, no error). The
+  // card-scoped query survives any future button reordering.
+  const card = btn.closest ? btn.closest('.card.client') : null;
+  let picker = card ? card.querySelector('.move-picker') : null;
+  if (!picker && btn.nextElementSibling &&
+      btn.nextElementSibling.classList &&
+      btn.nextElementSibling.classList.contains('move-picker')) {
+    // Fallback for a bare button handed to us outside a card
+    // (the v6.2.22 move harness mocks exactly that: btn =
+    // {nextElementSibling: picker}). The card query above is the
+    // real path — in the live card the picker is always found
+    // there; this only fires when there is no card to scope
+    // from, and only when the sibling really is the picker.
+    picker = btn.nextElementSibling;
+  }
+  if (!picker) return;
   // Close any other open picker first (one picker at a time).
   document.querySelectorAll('.move-picker.open').forEach(d => {
-    if (d !== btn.nextElementSibling) { d.classList.remove('open'); d.innerHTML = ''; }
+    if (d !== picker) { d.classList.remove('open'); d.innerHTML = ''; }
   });
-  const picker = btn.nextElementSibling;
-  if (!picker || !picker.classList.contains('move-picker')) return;
   if (picker.classList.contains('open')) {
     picker.classList.remove('open'); picker.innerHTML = ''; return;
   }
@@ -6686,7 +6864,16 @@ function selectedTier(containerId) {
 }
 async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
-  bindClientListTap(); // v6.2.25 (item d1), v6.2.27: double-tap refresh
+  bindClientListTap(); // v6.2.49 (items 3 + 8): instant 1-tap Show/Hide
+  bindFloatingRefresh(); // v6.2.49 (item 8): lime refresh button
+  // v6.2.49 (item 9): the Actual price box re-prefills when the
+  // tier or the protocol changes (only while the user has not
+  // typed their own price — see prefillAddPrice).
+  const am = document.getElementById('add-months');
+  if (am) am.addEventListener('click', () => prefillAddPrice());
+  const ap = document.getElementById('add-proto');
+  if (ap) ap.addEventListener('click', () =>
+    setTimeout(() => prefillAddPrice(), 0));
   loadMyPresets();
   // v6.2.25 (W4, k): the caller's own server label replaces
   // the page header name in THEIR panel only (admin keeps the
@@ -7097,9 +7284,17 @@ function renderClients() {
       // NOT drop the solid box before he has seen it.
       const isSearchHit = HIGHLIGHT_NAME && c.name === HIGHLIGHT_NAME;
       const cardOpen = '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (isSearchHit ? ' search-highlight' : '') + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) + '" data-proto="' + proto + '">';
-      // v6.2.29 (W3, item 5): the GB cell renders this card's
-      // current cycle state (GB_CYCLE), default 0 = used/total.
-      const gbIdx = GB_CYCLE[cardCollapseKey(c.server_id, proto, c.name)] || 0;
+      // v6.2.49 (item 3): the GB cell shows used/total ONLY — the
+      // v6.2.29 GB tap-cycle is removed (see bindClientListTap).
+      const gbHtml = '<span class="used-big">' + esc(c.used_h || '') + '</span> ' +
+        '<span class="muted">/ ' + esc(c.limit_h || '') + '</span>';
+      // v6.2.49 (item 5): the yellow warning strip — name date vs
+      // expiry, term vs tier, missing expiry / GB (see
+      // key_warnings server-side). Full-width, between the exp
+      // row and the usage bar, exactly like the sample.
+      const warnHtml = (c.warnings && c.warnings.length)
+        ? '<div class="cc-warn">' +
+          c.warnings.map(w => esc(w)).join(' • ') + '</div>' : '';
       // v6.2.25 (item a) — collapsed card v2 (smallest box, per the
       // sample): a 2-column grid, 4 rows. Left: name / GB / exp /
       // usage bar. Right: Active / Offline / 1Month / Show — so the
@@ -7112,10 +7307,11 @@ function renderClients() {
         '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
         '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
         '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
-        '<div class="cc-gb">' + gbCycleHtml(c, gbIdx) + '</div>' +
+        '<div class="cc-gb">' + gbHtml + '</div>' +
         '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
         '<div class="cc-exp muted small">exp ' + esc(c.expiry_h) + '</div>' +
         '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
+        warnHtml +
         '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
         '<div class="cc-show"><button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
         '</div></div>';
@@ -7129,10 +7325,11 @@ function renderClients() {
       '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
       '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
       '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
-      '<div class="cc-gb">' + gbCycleHtml(c, gbIdx) + '</div>' +
+      '<div class="cc-gb">' + gbHtml + '</div>' +
       '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
       '<div class="cc-exp exp-big">exp ' + esc(c.expiry_h) + '</div>' +
       '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
+      warnHtml +
       '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
       '<div class="cc-hide"><button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
       '</div>' +
@@ -7668,14 +7865,130 @@ function openAddKey() {
   document.getElementById('add-result').style.display = 'none';
   const xw = document.getElementById('add-result-xhttp-wrap');
   if (xw) xw.style.display = 'none';
+  // v6.2.49 (items 4 + 9 + 10): fresh form — credit off, price
+  // pre-filled from the preset, guard dialog hidden.
+  const gd = document.getElementById('add-guard');
+  if (gd) gd.style.display = 'none';
+  const cb = document.getElementById('add-credit');
+  if (cb) cb.checked = false;
+  const pe = document.getElementById('add-price');
+  if (pe) pe.value = '';
+  ADD_PRICE_PREFILLED = null;
+  prefillAddPrice();
   document.getElementById('add-modal').classList.add('open');
   document.getElementById('add-name').focus();
 }
 function closeAddKey() {
   document.getElementById('add-modal').classList.remove('open');
 }
+/* v6.2.49 (item 9): the Actual price box pre-fill — the selected
+   tier's preset price. Refilled when the tier/protocol changes,
+   but ONLY while the user has not typed their own price (a custom
+   price is never overwritten by a tier switch). */
+let ADD_PRICE_PREFILLED = null;
+function presetPriceForAdd() {
+  const tier = selectedTier('add-months');
+  if (!tier || !MY_PRESETS) return null;
+  const tiers = MY_PRESETS[currentAddProto()] || [];
+  const t = tiers.find(x => x.months === tier.months && x.gb === tier.gb);
+  return t ? t.price : null;
+}
+function prefillAddPrice() {
+  const el = document.getElementById('add-price');
+  if (!el) return;
+  const price = presetPriceForAdd();
+  if (price === null) return;
+  const cur = (el.value || '').trim();
+  if (cur === '' || cur === String(ADD_PRICE_PREFILLED)) {
+    el.value = price;
+    ADD_PRICE_PREFILLED = price;
+  }
+}
+/* v6.2.49 (item 11): the customer name without its date suffix
+   (mirrors the server's strip_key_date) — the duplicate check
+   compares RAW names, so the same customer with a different
+   expiry date still matches. */
+function stripKeyDateName(name) {
+  const s = (name || '')
+    .replace(/[_\-]+\d{1,2}[_\-]\d{1,2}[_\-]\d{4}(end)?$/, '')
+    .replace(/^(\d{1,2})[_\-](\d{1,2})[_\-](\d{4})(end)?[_\-]*/, '')
+    .replace(/\(\d{1,2}\.\d{1,2}\.\d{4}\)ထိ?$/, '')
+    .replace(/[_\-]\d{1,2}\.\d{1,2}\.\d{4}ထိ?$/, '');
+  return s || name;
+}
+/* v6.2.49 (item 10): the create-time guard — problems found in
+   the form BEFORE creating, as Burmese lines for the dialog.
+   Preset covers BLANK GB/date (blank = preset values); the guard
+   catches EXPLICIT wrong typed values: GB typed 0 (unlimited),
+   GB very different from the tier (outside half..double — a
+   750 GB custom on a 400 GB tier is fine, a 40 GB typo is not),
+   expiry uncomputable (no tier, no custom date), and the
+   duplicate name (item 11). Empty = all correct, create normally. */
+function addKeyGuardProblems() {
+  const problems = [];
+  const tier = selectedTier('add-months');
+  const gbRaw = (document.getElementById('add-gb').value || '').trim();
+  const dateRaw = (document.getElementById('add-date').value || '').trim();
+  const gb = gbRaw !== '' ? parseFloat(gbRaw) : null;
+  const tierNote = (tier && tier.gb)
+    ? tier.months + 'M ကီးက ' + tier.gb + ' GB ဖြစ်ရမယ်။' : '';
+  if (gb !== null && !isNaN(gb) && gb <= 0) {
+    problems.push('GB မထည့်ထားဘူး — ဒီကီးက Unlimited ဖြစ်သွားမယ်။ ' + tierNote);
+  } else if (gbRaw === '' && !tier) {
+    problems.push('GB မထည့်ထားဘူး — ဒီကီးက Unlimited ဖြစ်သွားမယ်။');
+  } else if (gb !== null && !isNaN(gb) && gb > 0 && tier && tier.gb) {
+    if (gb < tier.gb * 0.5 || gb > tier.gb * 2) {
+      problems.push('GB က ' + gb + ' ပဲ ထည့်ထားတယ် — ' + tierNote);
+    }
+  }
+  if (dateRaw === '' && !tier) {
+    problems.push('Expiry date မထည့်ထားဘူး — ဒီကီးက ဘယ်တော့မှ မကုန်ဘူး ဖြစ်သွားမယ်။');
+  }
+  const raw = (document.getElementById('add-name').value || '').trim();
+  if (raw && typeof ALL_CLIENTS !== 'undefined') {
+    const hit = ALL_CLIENTS.find(c =>
+      stripKeyDateName(c.name).toLowerCase() === raw.toLowerCase());
+    if (hit) {
+      problems.push(raw + ' ဆိုတဲ့ ကီးက ဒီ server မှာ ရှိနေပြီးသား — နောက်တစ်ကီး ထပ်လုပ်မှာလား။');
+    }
+  }
+  return problems;
+}
+function closeAddGuard() {
+  // "ပြင်မယ်" — back to the form, everything still typed.
+  const gd = document.getElementById('add-guard');
+  if (gd) gd.style.display = 'none';
+  document.getElementById('add-form').style.display = '';
+}
+/* v6.2.49 (item 10): the guard's "ဒီတိုင်းလုပ်မယ်" button calls
+   this, not submitAddKey with an argument — submitAddKey keeps
+   its exact signature (the v6.2.27 merged test extracts it by
+   that exact string). The flag is consumed by the one create it
+   authorises, then reset. */
+let ADD_GUARD_OK = false;
+function submitAddKeyConfirmed() {
+  ADD_GUARD_OK = true;
+  submitAddKey();
+}
 async function submitAddKey() {
   clearQuietSync();
+  // v6.2.49 (item 10): the guard runs BEFORE creating (unless
+  // the user already chose "ဒီတိုင်းလုပ်မယ်" in the dialog).
+  if (!ADD_GUARD_OK) {
+    const problems = addKeyGuardProblems();
+    if (problems.length) {
+      document.getElementById('add-guard-body').innerHTML =
+        problems.map(p => esc(p)).join('<br>');
+      document.getElementById('add-form').style.display = 'none';
+      document.getElementById('add-guard').style.display = '';
+      return;
+    }
+  } else {
+    ADD_GUARD_OK = false;
+    const gd = document.getElementById('add-guard');
+    if (gd) gd.style.display = 'none';
+    document.getElementById('add-form').style.display = '';
+  }
   const name = document.getElementById('add-name').value.trim();
   const tier = selectedTier('add-months');
   const months = tier ? tier.months : 1;
@@ -7688,8 +8001,12 @@ async function submitAddKey() {
   const body = {name, months};
   if (gbRaw !== '') {
     const gb = parseFloat(gbRaw);
-    if (isNaN(gb) || gb <= 0) { toast('Custom GB must be a positive number'); return; }
-    body.gb = gb;
+    // v6.2.49 (item 10): a 0/negative GB was already warned by
+    // the guard — "ဒီတိုင်းလုပ်မယ်" creates with the PRESET GB
+    // (the server cannot create an unlimited key here); a
+    // non-number is still a plain error.
+    if (isNaN(gb)) { toast('Custom GB must be a positive number'); return; }
+    if (gb > 0) body.gb = gb;
   } else if (tier) {
     // v6.1.6: the picked preset tier's GB — the server matches it
     // back to the tier (so MK's three 1M VLESS tiers stay distinct).
@@ -7709,6 +8026,17 @@ async function submitAddKey() {
   } else if (timeRaw !== '') {
     toast('Pick a custom date to go with the time'); return;
   }
+  // v6.2.49 (item 9): the ACTUAL price paid — the pre-filled preset
+  // price unless the reseller changed it (empty = preset).
+  const priceRaw = (document.getElementById('add-price').value || '').trim();
+  if (priceRaw !== '') {
+    const price = parseInt(priceRaw, 10);
+    if (!isNaN(price) && price > 0) body.actual_price = price;
+  }
+  // v6.2.49 (item 4): Credit — the key is created on the server
+  // but recorded as credit, NOT staged as a sale.
+  const creditEl = document.getElementById('add-credit');
+  if (creditEl && creditEl.checked) body.credit = true;
   const protoBtn = document.querySelector('#add-proto .sel');
   const proto = protoBtn ? protoBtn.dataset.p : 'outline';
   btn.disabled = true; btn.textContent = 'Creating…';
@@ -7722,7 +8050,8 @@ async function submitAddKey() {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body)});
     document.getElementById('add-result-name').textContent =
-      j.name + '  •  ' + j.summary;
+      j.name + '  •  ' + j.summary +
+      (j.credit ? '  •  Credit — not counted as a sale until Paid' : '');
     const link = proto === 'vless' ? (j.links.ws || j.link) : j.link;
     document.getElementById('add-result-link').textContent = link;
     const xw = document.getElementById('add-result-xhttp-wrap');
@@ -7748,6 +8077,10 @@ async function submitAddKey() {
     document.getElementById('add-gb').value = '';
     document.getElementById('add-date').value = '';
     document.getElementById('add-time').value = '';
+    // v6.2.49 (items 4 + 9): the price + credit are NOT cleared
+    // here — openAddKey resets them on the next open (price
+    // re-prefills, credit unchecks), so the success path keeps
+    // exactly the four clears the v6.2.27 test counts.
     // v4: the new key appears at the top AT ONCE (Newest sort + NEW badge)
     // — no waiting for a full list re-fetch.
     // v6.1.5: new keys (either protocol) join the MERGED list.
@@ -7940,6 +8273,9 @@ function initDashboardQuiet() {
   bindDashboardInputs();
   bindDashPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
+  fillLastChecked(); // v6.2.49 (item 2): the restored CHECKED_AT
+  // fills the header at once — a snapshot restore never re-ran
+  // the health fill, so the line sat empty until the next tick.
   // v6.2.29 (W2, item 2 — ★ MOST IMPORTANT): NO immediate full
   // re-fetch on entry. The snapshot is shown as-is; a background
   // refresh runs only when the snapshot is stale (see
@@ -7995,12 +8331,14 @@ function initDashboardSmart() {
       renderServers();
     }
     initDashboardQuiet();
+    fillLastChecked(); // v6.2.49 (item 2): snapshot-restore entry
     adminReorderDashboard(); // v6.2.38 (item C1): admin FIND A KEY above the summary bar
     // v6.2.20 (item f): a return from a SALE server lands on the
     // Todays Sales card, not the dashboard top.
     if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
   } else {
     initDashboard();
+    fillLastChecked(); // v6.2.49 (item 2): fresh-load entry
     adminReorderDashboard(); // v6.2.38 (item C1)
   }
 }
@@ -8061,6 +8399,7 @@ function swapMain(url, data, push) {
     else initSettings();
   } else if (data.populated) initDashboardQuiet();
   else initDashboard();
+  if (url === '/dashboard') fillLastChecked(); // v6.2.49 (item 2)
   window.scrollTo(0, 0);
   // v6.2.18 (item 6): every in-app navigation re-arms the back
   // guard on top of the new entry (forced: the swap itself pushed
