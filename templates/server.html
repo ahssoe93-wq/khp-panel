@@ -76,7 +76,8 @@
     <div id="add-form">
       <label>Customer name</label>
       <input id="add-name" placeholder="e.g. MgBhone" autocomplete="off">
-      <p class="muted small">The key name is made automatically: Name__D_M_YYYY (expiry date).</p>
+      <div class="auto-name-row"><p class="muted small">The key name is made automatically: Name__D_M_YYYY (expiry date).</p>
+      <button type="button" class="btn sm" id="add-submit-top" onclick="submitAddKey()">Create</button></div>
       <div id="add-proto-wrap" style="display:none">
         <label>Key type</label>
         <div class="seg" id="add-proto">
@@ -113,6 +114,15 @@
       <label class="credit-check"><input type="checkbox" id="add-credit">
         <span><b>Credit — customer pays later</b><br>
         <span class="muted small">Not counted as a sale until Paid.</span></span></label>
+      <!-- v6.2.57 (item 2): where the customer came from — TG /
+           VIBER for the minority; nothing ticked = Facebook (the
+           majority). Same purple-bordered box style as Credit. -->
+      <div class="src-row">
+        <label class="credit-check src-check"><input type="checkbox" id="add-src-tg">
+          <span><b>TG</b></span></label>
+        <label class="credit-check src-check"><input type="checkbox" id="add-src-viber">
+          <span><b>VIBER</b></span></label>
+      </div>
       <div style="height:16px"></div>
       <button class="btn block" id="add-submit" onclick="submitAddKey()">Create key</button>
       <div style="height:10px"></div>
@@ -218,6 +228,14 @@ document.querySelectorAll('#add-proto button').forEach(b => b.addEventListener('
   // v6.1.6: the month buttons show the chosen protocol's presets.
   renderPresetButtons('add-months', b.dataset.p);
 }));
+// v6.2.57 (item 2): TG / VIBER are mutually exclusive — ticking
+// one unticks the other; unticking both = Facebook (the default).
+document.getElementById('add-src-tg').addEventListener('change', (e) => {
+  if (e.target.checked) document.getElementById('add-src-viber').checked = false;
+});
+document.getElementById('add-src-viber').addEventListener('change', (e) => {
+  if (e.target.checked) document.getElementById('add-src-tg').checked = false;
+});
 document.querySelectorAll('#bulk-months button').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('#bulk-months button').forEach(x => x.classList.remove('sel'));
   b.classList.add('sel');
