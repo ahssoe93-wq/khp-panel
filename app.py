@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.54"
+APP_VERSION = "6.2.55"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1061,6 +1061,23 @@ def ensure_schema():
                     _fix_aung_v6254(db)
                 except Exception as exc:  # noqa: BLE001
                     print("v6.2.54 Aung/Aungw fix failed: %r" % (exc,),
+                          file=sys.stderr, flush=True)
+            # v6.2.55 (item 1): one-time correction of the Aung/Aungw
+            # case (see _fix_aung_v6255) — SUPERSEDES the v6.2.53
+            # and v6.2.54 fixes, which both missed: the scan
+            # re-derives the owner from the panel record on every
+            # scan, and the old fixes never repaired the record in
+            # every state it can be in (old name, entry 34, still
+            # credit, no panel row at all). Gated by its OWN flag,
+            # so it runs even though the old flags are already set.
+            # Same never-abort rule.
+            if not db.execute(
+                    "SELECT value FROM meta WHERE key="
+                    "'aung_fix_v6255'").fetchone():
+                try:
+                    _fix_aung_v6255(db)
+                except Exception as exc:  # noqa: BLE001
+                    print("v6.2.55 Aung/Aungw fix failed: %r" % (exc,),
                           file=sys.stderr, flush=True)
             db.commit()
         finally:
@@ -3025,6 +3042,247 @@ def _fix_aung_v6254(db):
               "6M / 25000 Ks" % changed, file=sys.stderr, flush=True)
     db.execute("INSERT OR IGNORE INTO meta(key, value) "
                "VALUES('aung_fix_v6254', '1')")
+    return (changed,)
+
+
+def _fix_aung_v6255(db):
+    """v6.2.55 (item 1): one-time correction of the Aung/Aungw case —
+    SUPERSEDES the v6.2.53 and v6.2.54 fixes, which BOTH missed.
+    Why they missed (verified from code, not guessed): the overview
+    scan re-derives the owner on EVERY scan from the LIVE key name
+    via issuer_for_backend(name, backend_ids, panel_issuers("add"))
+    — panel_issuers reads panel_keys WHERE source='add' AND
+    issuer != '', keyed by (server_id, name). The v6.2.54 fix only
+    touched rows WHERE name IN ('Aungw', 'Aung__7_6_2027') AND
+    server_id IN (entries named LIKE '%SBH-JP-PREMIUM%' = 64, 65).
+    It misses the row when (a) the panel_keys row is still under
+    the OLD name while the live name is 'Aungw' (the rename never
+    propagated to panel_keys) — the scan looks up 'Aungw' and finds
+    nothing; (b) the row sits on entry 34 (SBH-PREMIUM-JP, the same
+    backend, whose name does NOT contain 'SBH-JP-PREMIUM'); (c) the
+    row's source is still 'credit' (panel_issuers never sees it).
+    In any of those cases the scan re-derives admin (untagged-shared
+    rule) on the next overview scan and re-stages the admin row —
+    undoing the staging-only fix. That is why Aungw is STILL in
+    KHP's list after the v6.2.54 install (user's 12:02 screenshot).
+    This fix repairs the PANEL RECORD, so the scan itself derives
+    WWW: it resolves the backend by BASE_URL (the (type, base_url,
+    panel_path) triple — entries 34, 64, 65), never by name LIKE;
+    it unifies BOTH names to the live name 'Aungw' on ALL THREE
+    entries, ANY source (issuer='www93', actual_price_ks=25000,
+    source='add' — a still-credit key stays excluded from sales by
+    the v6.2.51 panel_credits guard, never by panel_keys source, so
+    flipping it cannot book a credit as a sale before Paid); it
+    creates the panel record when none exists (staging-only state);
+    and it re-books the Dec 7 staging + frozen rows under WWW at
+    6M / 25,000 Ks with exactly ONE row surviving, never twice,
+    never zero. Idempotent and guarded by the meta flag
+    aung_fix_v6255. Does NOT commit — the caller owns the
+    transaction. Returns (rows_changed,)."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key='aung_fix_v6255'"
+            ).fetchone():
+        return (0,)
+    _day = "2026-12-07"
+    _live = "Aungw"
+    _old = "Aung__7_6_2027"
+    # The backend, by BASE_URL: every server sharing the jp-premium
+    # (type, base_url, panel_path) triple is the same backend
+    # (34 SBH-PREMIUM-JP + 64/65 SBH-JP-PREMIUM). NEVER by name
+    # LIKE: 'SBH-PREMIUM-JP' does not contain 'SBH-JP-PREMIUM',
+    # so the v6.2.53/54 fixes never saw entry 34.
+    _anchor = db.execute(
+        "SELECT type, base_url, panel_path FROM servers "
+        "WHERE base_url LIKE '%jp-premium%'").fetchone()
+    if _anchor is None:
+        db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                   "VALUES('aung_fix_v6255', '1')")
+        return (0,)
+    _sids = [r[0] for r in db.execute(
+        "SELECT id FROM servers WHERE type=? AND base_url=? "
+        "AND COALESCE(panel_path, '')=?",
+        (_anchor[0], _anchor[1], _anchor[2] or "")).fetchall()]
+    if not _sids:
+        db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                   "VALUES('aung_fix_v6255', '1')")
+        return (0,)
+    _ph = ",".join("?" for _ in _sids)
+    _www = db.execute(
+        "SELECT id, name FROM servers WHERE id IN (%s) "
+        "AND owner='www93'" % _ph, tuple(_sids)).fetchone()
+    _www_sid = _www[0] if _www else None
+    _www_name = _www[1] if _www else ""
+    changed = 0
+    # created_at for a fresh panel record: the sale's own created_at
+    # when a Dec 7 staged/frozen row exists, else now.
+    _cat = db.execute(
+        "SELECT created_at FROM sold_stage WHERE sale_date=? "
+        "AND name IN (?, ?) ORDER BY created_at LIMIT 1",
+        (_day, _live, _old)).fetchone()
+    if _cat is None:
+        _cat = db.execute(
+            "SELECT created_at FROM sold_ledger WHERE sale_date=? "
+            "AND name IN (?, ?) ORDER BY created_at LIMIT 1",
+            (_day, _live, _old)).fetchone()
+    _created = _cat[0] if _cat else int(time.time())
+    # 1. panel_keys — unify BOTH names to the live name, per entry
+    # (the (server_id, name) PK can never collide): where the live
+    # name already has a row, the stale old-name row is dropped;
+    # otherwise the old row is RENAMED to the live name.
+    for _sid in _sids:
+        _has_live = db.execute(
+            "SELECT 1 FROM panel_keys WHERE server_id=? AND name=?",
+            (_sid, _live)).fetchone()
+        if _has_live:
+            _cur = db.execute(
+                "DELETE FROM panel_keys WHERE server_id=? AND name=?",
+                (_sid, _old)).rowcount
+            changed += _cur or 0
+        else:
+            _cur = db.execute(
+                "UPDATE panel_keys SET name=? WHERE server_id=? "
+                "AND name=?", (_live, _sid, _old)).rowcount
+            changed += _cur or 0
+    # 2. every surviving panel record for the live name on this
+    # backend takes the final terms under WWW. source='add' is what
+    # panel_issuers reads — and a still-credit key stays excluded
+    # from sales by the v6.2.51 panel_credits guard
+    # (credit_sids_on_backend), never by panel_keys source, so
+    # flipping it cannot book a credit as a sale before Paid.
+    _cur = db.execute(
+        "UPDATE panel_keys SET issuer='www93', actual_price_ks=25000, "
+        "source='add' WHERE name=? AND server_id IN (%s)" % _ph,
+        (_live, *_sids)).rowcount
+    changed += _cur or 0
+    # 3. no panel record at all (staging-only): create the record
+    # the scan's issuer lookup needs, on WWW's entry — but ONLY
+    # when the sale/debt actually exists in this DB (a Dec 7
+    # staged/frozen row or a pending credit for either name).
+    # Without that evidence there is nothing to fix, and the
+    # migration must stay a no-op: a fresh/pre-Aung DB must never
+    # gain a fabricated panel record for a key that isn't there.
+    _exists = db.execute(
+        "SELECT 1 FROM panel_keys WHERE name=? AND server_id "
+        "IN (%s)" % _ph, (_live, *_sids)).fetchone()
+    if not _exists and _www_sid is not None:
+        _evidence = (
+            db.execute(
+                "SELECT 1 FROM sold_stage WHERE sale_date=? AND "
+                "name IN (?, ?) AND server_id IN (%s)" % _ph,
+                (_day, _live, _old, *_sids)).fetchone()
+            or db.execute(
+                "SELECT 1 FROM sold_ledger WHERE sale_date=? AND "
+                "name IN (?, ?) AND server_id IN (%s)" % _ph,
+                (_day, _live, _old, *_sids)).fetchone()
+            or db.execute(
+                "SELECT 1 FROM panel_credits WHERE name IN (?, ?) "
+                "AND server_id IN (%s)" % _ph,
+                (_live, _old, *_sids)).fetchone())
+        if _evidence:
+            db.execute(
+                "INSERT INTO panel_keys(server_id, name, created_at, "
+                "source, issuer, actual_price_ks) VALUES(?, ?, ?, "
+                "'add', 'www93', 25000)",
+                (_www_sid, _live, _created))
+            changed += 1
+    # 4. panel_credits — same unification (a still-unpaid Aung
+    # keeps its debt under WWW at the final terms).
+    for _sid in _sids:
+        _has_live = db.execute(
+            "SELECT 1 FROM panel_credits WHERE server_id=? AND name=?",
+            (_sid, _live)).fetchone()
+        if _has_live:
+            _cur = db.execute(
+                "DELETE FROM panel_credits WHERE server_id=? AND name=?",
+                (_sid, _old)).rowcount
+            changed += _cur or 0
+        else:
+            _cur = db.execute(
+                "UPDATE panel_credits SET name=? WHERE server_id=? "
+                "AND name=?", (_live, _sid, _old)).rowcount
+            changed += _cur or 0
+    _cur = db.execute(
+        "UPDATE panel_credits SET owner='www93', months=6, gb=1550, "
+        "price_ks=25000 WHERE name=? AND server_id IN (%s)" % _ph,
+        (_live, *_sids)).rowcount
+    changed += _cur or 0
+    # 5. sold_stage + sold_ledger — Dec 7 rows for BOTH names on ALL
+    # backend entries: exactly ONE row survives per table, under
+    # WWW, at 6M / 25,000 Ks, named with the live name. (The PK is
+    # (sale_date, server_id, name), so a move across entries is
+    # DELETE + INSERT; a same-slot fix is an UPDATE.)
+    for _tbl in ("sold_stage", "sold_ledger"):
+        _rows = db.execute(
+            "SELECT server_id, name FROM %s WHERE sale_date=? "
+            "AND name IN (?, ?) AND server_id IN (%s)" % (_tbl, _ph),
+            (_day, _live, _old, *_sids)).fetchall()
+        if not _rows:
+            continue
+        _target = None
+        if _www_sid is not None:
+            _target = db.execute(
+                "SELECT server_id FROM %s WHERE sale_date=? "
+                "AND server_id=? AND name=?" % _tbl,
+                (_day, _www_sid, _live)).fetchone()
+        if _target is not None:
+            db.execute(
+                "UPDATE %s SET owner='www93', months=6, "
+                "price_ks=25000 WHERE sale_date=? AND server_id=? "
+                "AND name=?" % _tbl, (_day, _www_sid, _live))
+            changed += 1
+            for _rr in _rows:
+                if (_rr[0], _rr[1]) != (_www_sid, _live):
+                    db.execute(
+                        "DELETE FROM %s WHERE sale_date=? AND "
+                        "server_id=? AND name=?" % _tbl,
+                        (_day, _rr[0], _rr[1]))
+                    changed += 1
+        else:
+            _keep = None
+            for _rr in _rows:
+                if _rr[1] == _live:
+                    _keep = _rr
+                    break
+            if _keep is None:
+                _keep = _rows[0]
+            for _rr in _rows:
+                if (_rr[0], _rr[1]) != (_keep[0], _keep[1]):
+                    db.execute(
+                        "DELETE FROM %s WHERE sale_date=? AND "
+                        "server_id=? AND name=?" % _tbl,
+                        (_day, _rr[0], _rr[1]))
+                    changed += 1
+            if _www_sid is not None and _keep[0] != _www_sid:
+                _src = db.execute(
+                    "SELECT country, server_name, created_at, "
+                    "protocol, gb FROM %s WHERE sale_date=? "
+                    "AND server_id=? AND name=?" % _tbl,
+                    (_day, _keep[0], _keep[1])).fetchone()
+                db.execute(
+                    "DELETE FROM %s WHERE sale_date=? AND "
+                    "server_id=? AND name=?" % _tbl,
+                    (_day, _keep[0], _keep[1]))
+                db.execute(
+                    "INSERT INTO %s(sale_date, owner, server_id, "
+                    "name, months, country, server_name, created_at, "
+                    "protocol, gb, price_ks) VALUES(?, 'www93', ?, "
+                    "?, 6, ?, ?, ?, ?, ?, 25000)" % _tbl,
+                    (_day, _www_sid, _live, _src["country"],
+                     _www_name, _src["created_at"], _src["protocol"],
+                     _src["gb"]))
+                changed += 1
+            else:
+                db.execute(
+                    "UPDATE %s SET owner='www93', months=6, "
+                    "price_ks=25000, name=? WHERE sale_date=? "
+                    "AND server_id=? AND name=?" % _tbl,
+                    (_live, _day, _keep[0], _keep[1]))
+                changed += 1
+    if changed:
+        print("v6.2.55 Aung/Aungw fix: %d rows corrected to www93 / "
+              "6M / 25000 Ks" % changed, file=sys.stderr, flush=True)
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('aung_fix_v6255', '1')")
     return (changed,)
 
 
