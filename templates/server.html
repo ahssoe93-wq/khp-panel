@@ -99,14 +99,13 @@
            customer paid a different amount. The sale records this. -->
       <label>Actual price (Ks)</label>
       <input id="add-price" type="number" min="1" step="1" placeholder="Preset price">
-      <p class="muted small">Preset price. Change it only if the customer paid a different amount.</p>
       <label>Custom GB</label>
       <input id="add-gb" type="number" min="1" step="1" placeholder="e.g. 750 — overrides the preset above">
       <label>Custom expiry date</label>
-      <input id="add-date" type="date">
-      <label>Custom expiry time</label>
-      <input id="add-time" type="time">
-      <p class="muted small">Leave both blank to use the preset. A custom date also sets the key name's date. A time only applies with a custom date.</p>
+      <!-- v6.2.58 (item 6): day-first text field — the native date
+           picker renders mm/dd/yyyy in this Chromium, so the date
+           is typed dd / mm / yyyy and parsed in app.js. -->
+      <input id="add-date" type="text" inputmode="numeric" placeholder="dd / mm / yyyy" autocomplete="off">
       <div style="height:16px"></div>
       <!-- v6.2.49 (item 4): Credit — INSIDE the single Add Key form
            (still ONE Add Key button, never two). A credit key is
@@ -114,6 +113,12 @@
       <label class="credit-check"><input type="checkbox" id="add-credit">
         <span><b>Credit — customer pays later</b><br>
         <span class="muted small">Not counted as a sale until Paid.</span></span></label>
+      <!-- v6.2.58 (item 4): Don't count — directly below Credit,
+           same purple-bordered box style. Not mutually exclusive
+           with Credit: if both are ticked, Don't-count wins. -->
+      <label class="credit-check" style="margin-top:10px"><input type="checkbox" id="add-dont-count">
+        <span><b>Don't count this key as a sale</b><br>
+        <span class="muted small">It won't appear in any sales list.</span></span></label>
       <!-- v6.2.57 (item 2): where the customer came from — TG /
            VIBER for the minority; nothing ticked = Facebook (the
            majority). Same purple-bordered box style as Credit. -->
@@ -221,6 +226,8 @@ document.querySelectorAll('#sort-chips .chip-btn').forEach(b => b.addEventListen
 document.querySelectorAll('#add-months button').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('#add-months button').forEach(x => x.classList.remove('sel'));
   b.classList.add('sel');
+  // v6.2.58 (item 7): remember the picked tier (fallback buttons).
+  if (typeof presetRemember === 'function') presetRemember('add-months');
 }));
 document.querySelectorAll('#add-proto button').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('#add-proto button').forEach(x => x.classList.remove('sel'));
