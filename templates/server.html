@@ -18,6 +18,10 @@
     </div>
     <span class="dot" id="srv-dot"></span>
   </div>
+  {# v6.2.52 (item 7): "Server Usage: <used> / <limits>" — filled
+     by renderServerUsage() from the clients payload; hidden until
+     the clients load (never a fake number). #}
+  <div class="muted small" id="srv-usage" style="text-align:right;display:none"></div>
 </div>
 
 <div class="row" style="margin-bottom:16px">
