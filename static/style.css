@@ -1192,20 +1192,23 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
    Collapsed: title + totals subtitle + pinned rows. Expanded: ALL
    servers flat, 60px finger-friendly rows (item 10). The pin is a
    button at the far left (lime fill when pinned, outline when
-   not); the gold Sales Badge ("N sales") shows only on pinned
-   servers; the subtitle's down count is light red. Same blue in
-   both themes, white text throughout — like the solid sales box. */
+   not); the gold "sales" word pill shows only on pinned servers
+   (v6.2.52 item 2 — the word only, never a count); the subtitle
+   is the online-dot green #22C55E (v6.2.52 item 5) and its down
+   count is light red. Same blue in both themes, white text
+   throughout — like the solid sales box. */
 .servers-card { background: #1D4ED8; border-radius: 16px;
   margin: 0 0 10px; overflow: hidden; }
 .servers-head { padding: 12px 14px 10px; cursor: pointer;
   border-bottom: 1px solid rgba(147, 197, 253, .35); }
 .servers-hint { color: #DBEAFE; font-size: 12px;
   padding: 6px 14px 10px; }
+.servers-hint-tap { cursor: pointer; }
 .servers-head-row { display: flex; align-items: center; gap: 8px; }
 .servers-title { color: #fff; font-size: 19px; font-weight: 800;
   text-transform: uppercase; letter-spacing: .5px; }
 .servers-chev { margin-left: auto; color: #DBEAFE; font-size: 18px; }
-.servers-sub { color: #A3E635; font-size: 13px; margin-top: 2px; }
+.servers-sub { color: #22C55E; font-size: 13px; margin-top: 2px; }
 .servers-down { color: #FCA5A5; font-weight: 800; }
 .servers-list { padding: 0 0 8px; }
 .servers-row { display: flex; align-items: center; gap: 8px;
