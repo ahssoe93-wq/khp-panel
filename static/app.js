@@ -6136,6 +6136,16 @@ function movedTagHtml(c) {
     (when ? ' • ' + when : '') + '" onclick="event.stopPropagation();toast(\'Moved from ' +
     esc(origin) + (when ? ' • ' + when : '') + '\')">' + esc(label) + '</span>';
 }
+// v6.2.57 (item 2): the TG / VB source pill on the key card —
+// immediately LEFT of the orange Show / Hide button. TG blue
+// #229ED9 for BOTH (his pick), never orange. Facebook keys
+// (channel '' / missing) show NO pill.
+function srcPillHtml(c) {
+  if (!c || !c.channel) return '';
+  if (c.channel === 'tg') return '<span class="pill-src">TG</span>';
+  if (c.channel === 'viber') return '<span class="pill-src">VB</span>';
+  return '';
+}
 function movedDayPayload(todayP, hist, iso) {
   if (!iso || (todayP && iso === todayP.date)) return todayP;
   const days = (hist && hist.days) || [];
@@ -7637,7 +7647,7 @@ function renderClients() {
         '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
         warnHtml +
         '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
-        '<div class="cc-show"><button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
+        '<div class="cc-show">' + srcPillHtml(c) + '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
         '</div></div>';
       }
       // v6.2.26 (item 14): OPEN card header — the same compact
@@ -7655,7 +7665,7 @@ function renderClients() {
       '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
       warnHtml +
       '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
-      '<div class="cc-hide"><button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
+      '<div class="cc-hide">' + srcPillHtml(c) + '<button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
       '</div>' +
       // v6.2.26 (item 13): FIXED 2-row grid — same order for every
       // protocol. Row 1: Outline | Vless | Sub-info. Row 2:
@@ -8264,6 +8274,11 @@ function openAddKey() {
   if (gd) gd.style.display = 'none';
   const cb = document.getElementById('add-credit');
   if (cb) cb.checked = false;
+  // v6.2.57 (item 2): fresh form — source boxes off (Facebook).
+  const tg = document.getElementById('add-src-tg');
+  if (tg) tg.checked = false;
+  const vb = document.getElementById('add-src-viber');
+  if (vb) vb.checked = false;
   const pe = document.getElementById('add-price');
   if (pe) pe.value = '';
   ADD_PRICE_PREFILLED = null;
@@ -8455,9 +8470,21 @@ async function submitAddKey() {
   // but recorded as credit, NOT staged as a sale.
   const creditEl = document.getElementById('add-credit');
   if (creditEl && creditEl.checked) body.credit = true;
+  // v6.2.57 (item 2): the customer source — TG / VIBER for the
+  // minority; nothing ticked = Facebook (the server default).
+  // Mutual exclusion is enforced by the checkbox wiring in
+  // server.html, so TG wins if both are somehow ticked.
+  const tgEl = document.getElementById('add-src-tg');
+  const vbEl = document.getElementById('add-src-viber');
+  if (tgEl && tgEl.checked) body.channel = 'tg';
+  else if (vbEl && vbEl.checked) body.channel = 'viber';
   const protoBtn = document.querySelector('#add-proto .sel');
   const proto = protoBtn ? protoBtn.dataset.p : 'outline';
   btn.disabled = true; btn.textContent = 'Creating…';
+  // v6.2.57 (item 1): the small top Create button is the SAME
+  // action — it disables and restores with the big button.
+  const btnTop = document.getElementById('add-submit-top');
+  if (btnTop) { btnTop.disabled = true; btnTop.textContent = 'Creating…'; }
   try {
     // v6: VLESS keys go to the vless endpoint (same UUID on every
     // VLESS inbound); Outline keys keep the v5.1 endpoint.
@@ -8511,6 +8538,9 @@ async function submitAddKey() {
         expiry: j.expiry_ts, expiry_h: j.expiry_h, pct: 0,
         created_at: j.created_at || Math.floor(Date.now() / 1000),
         is_new: true, protocol: proto,
+        // v6.2.57 (item 2): the server echoes the channel — the
+        // new card renders its TG/VB pill at once.
+        channel: j.channel || '',
       });
       markCardExpanded(SERVER_ID, proto, j.name);
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
@@ -8520,6 +8550,7 @@ async function submitAddKey() {
     scheduleQuietSync(SERVER_ID);
   } catch (e) { toast('Create failed: ' + e.message); }
   btn.disabled = false; btn.textContent = 'Create key';
+  if (btnTop) { btnTop.disabled = false; btnTop.textContent = 'Create'; }
 }
 
 /* ---------------- instant bottom-nav tabs (v4) ----------------
