@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.59"
+APP_VERSION = "6.2.60"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -7459,6 +7459,23 @@ def api_edit_key(server_id, name):
             _old_rec = None
         _old_terms = _edit_old_terms(server_id, name, _old_rec,
                                      "outline")
+        # v6.2.60 (item 5): a Preset pick in Edit moves the expiry
+        # to the Preset date (edit day + preset months, same as Add
+        # Key's expiry_for) and renames the key's date to match —
+        # exactly as a calendar date change does. Only when the
+        # picked tier DIFFERS from the key's current term months
+        # (a no-change re-save with the same tier must not re-date
+        # the key — v6.2.58 rule 5), only when no explicit date was
+        # given (a typed full-name date or a custom expiry date
+        # wins), and only when the old terms could be read (an
+        # unreadable old state means the tier change cannot be
+        # proven — never move the expiry on a guess). The typed
+        # full name wins verbatim, so a typed name blocks the move.
+        if (months_param is not None and new_date is None
+                and new_full_name is None
+                and _old_terms is not None
+                and months_param != _old_terms["months"]):
+            new_date = expiry_for(months_param)[0]
         gb_bytes = int(gb * 1073741824) if gb is not None else None
         if server["type"] == "xui":
             # v6.1.5: edits BOTH sides of a dual customer (a date
@@ -10556,6 +10573,18 @@ def api_edit_vless_key(server_id, name):
             _old_rec = None
         _old_terms = _edit_old_terms(server_id, name, _old_rec,
                                      "vless")
+        # v6.2.60 (item 5): same Preset-date rule as the Outline
+        # edit endpoint above — a picked tier that differs from the
+        # key's current term months moves the expiry to the Preset
+        # date (edit day + preset months) and renames the key's
+        # date to match; a typed full name or an explicit custom
+        # date wins, and an unreadable old state never moves the
+        # expiry on a guess.
+        if (months_param is not None and new_date is None
+                and new_full_name is None
+                and _old_terms is not None
+                and months_param != _old_terms["months"]):
+            new_date = expiry_for(months_param)[0]
         gb_bytes = int(gb * 1073741824) if gb is not None else None
         rec, new_name = client.edit_vless_client(name, gb_bytes, new_date,
                                                  new_name_base, new_time,
