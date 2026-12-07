@@ -1197,7 +1197,8 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
    not); v6.2.53 (item 6): the gold "sales" word pill is REMOVED
    from pinned rows (v6.2.52 item 2 added it; it squeezed the row
    on the ~390px phone) — the pin itself is the marker. The
-   subtitle is the online-dot green #22C55E (v6.2.52 item 5) and
+   subtitle is the Neon Green #39FF14 (v6.2.57 item 5 — the
+   v6.2.52 #22C55E did not pop enough on the blue) and
    its down count is light red. Same blue in both themes, white
    text throughout — like the solid sales box. */
 .servers-card { background: #1D4ED8; border-radius: 16px;
@@ -1211,7 +1212,7 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
 .servers-title { color: #fff; font-size: 19px; font-weight: 800;
   text-transform: uppercase; letter-spacing: .5px; }
 .servers-chev { margin-left: auto; color: #DBEAFE; font-size: 18px; }
-.servers-sub { color: #22C55E; font-size: 13px; margin-top: 2px; }
+.servers-sub { color: #39FF14; font-size: 13px; margin-top: 2px; }
 .servers-down { color: #FCA5A5; font-weight: 800; }
 .servers-list { padding: 0 0 8px; }
 .servers-row { display: flex; align-items: center; gap: 8px;
@@ -1994,6 +1995,22 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
   cursor: pointer; }
 .credit-check input[type="checkbox"] { width: 20px; height: 20px; flex: none;
   margin-top: 2px; accent-color: #8B5CF6; }
+/* v6.2.57 (item 2) — the TG / VIBER source boxes under the Credit
+   box in the Add Key form: two small square boxes side by side,
+   same purple-bordered style as Credit. */
+.src-row { display: flex; gap: 10px; margin-top: 10px; }
+.src-row .credit-check { flex: 1; align-items: center; }
+/* v6.2.57 (item 1) — the small Create shortcut beside the auto-name
+   line in the Add Key form. */
+.auto-name-row { display: flex; align-items: flex-start; gap: 10px; }
+.auto-name-row p { flex: 1; margin: 0; }
+.auto-name-row .btn.sm { flex: none; }
+/* v6.2.57 (item 2) — the TG / VB pill on the key card, immediately
+   LEFT of the orange Show / Hide button. SAME TG blue #229ED9 for
+   both, never orange. */
+.pill-src { background: #229ED9; color: #fff; font-size: 13px;
+  font-weight: 800; border-radius: 999px; padding: 7px 12px;
+  flex: none; }
 /* v6.2.24 W3: long-press message menu (item 10) + missed call (item 11).
    Solid panel colors (var(--surface) / var(--text) / var(--border)),
    like the attach menu — no dark-card-with-accent-edge. The sheet is
@@ -2112,7 +2129,7 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
 .client .cc-life:empty { display: none; }
 .client .cc-bar { grid-area: bar; min-width: 0; }
 .client .cc-bar .bar { margin-top: 0; }
-.client .cc-show { grid-area: show; display: flex; justify-content: flex-end; }
+.client .cc-show { grid-area: show; display: flex; justify-content: flex-end; gap: 8px; align-items: center; }
 .client .cc-grid .show-strip { margin: 0; }
 /* v6.2.25 (items c+d) — "‹ Back to servers" + "↻ Refresh" row under
    the Sort row on the server key page (per the samples): Back is a
@@ -2378,7 +2395,7 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
    .cc-hide cell takes the grid's "show" area (bottom-right, on
    the usage-bar row, under the 1Month badge). Same pill shape as
    Show (7px 14px, 13px bold, full rounding). */
-.client .cc-hide { grid-area: show; display: flex; justify-content: flex-end; }
+.client .cc-hide { grid-area: show; display: flex; justify-content: flex-end; gap: 8px; align-items: center; }
 .card.client .hide-btn { padding: 7px 14px; font-size: 13px;
   font-weight: 700; border-radius: 999px; }
 /* (14) Open card — the exp line is the SAME size and font as the
