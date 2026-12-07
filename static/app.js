@@ -1654,11 +1654,20 @@ function summaryDrillInHtml(data, viewIso, isToday) {
     '<button type="button" class="summary-drill-navbtn' + (off ? ' off' : '') +
     '" onclick="viewSummaryDate(soldShiftDay(\'' + viewIso + '\', ' + dir + '), event)" aria-label="' +
     (dir < 0 ? 'Previous day' : 'Next day') + '">' + (dir < 0 ? '‹' : '›') + '</button>';
+  // v6.2.61 (item 5): for a RESELLER, the day's "N keys • M mo"
+  // (top-right) and the Ks money (Back row, right) are tap
+  // targets that behave exactly like "< Back" (closeSummaryOwner)
+  // — wherever the reseller taps in the circled area, it goes
+  // back. Admin's own drill-in is UNCHANGED (no handler, no
+  // pointer cursor); the renderer is shared, so the handlers are
+  // scoped with !IS_ADMIN.
+  const drillTappable = !IS_ADMIN
+    ? ' onclick="closeSummaryOwner(event)" aria-label="Back to summary"' : '';
   let h = '<div class="summary-drill-card"><div class="summary-drill-total"><div class="summary-drill-total-head">' +
     '<span class="summary-drill-daynav">' + drillNavBtn(-1, !navState.canPrev) +
     '<span class="summary-drill-daynav-date">' + esc(fmtSoldDate(viewIso).toUpperCase()) + '</span>' +
     drillNavBtn(1, !navState.canNext) + '</span>' +
-    '<span class="summary-drill-total-nums">' + total + ' keys • ' + mo + ' mo</span></div>';
+    '<span class="summary-drill-total-nums' + (!IS_ADMIN ? ' tappable' : '') + '"' + drillTappable + '>' + total + ' keys • ' + mo + ' mo</span></div>';
   // Money — SAME sources and conditions as v6.2.31/33, only
   // repositioned onto the Back row: a RESELLER's drill-in shows
   // their money (today: data.totalMoney off the today_money single
@@ -1698,7 +1707,7 @@ function summaryDrillInHtml(data, viewIso, isToday) {
     '<button type="button" class="summary-drill-backpill" onclick="closeSummaryOwner(event)" aria-label="Back to summary">‹ Back</button>' +
     '<span class="summary-drill-backmid" onclick="closeSummaryOwner(event)" aria-label="Back to summary"></span>' +
     (drillMoney !== null && drillMoney !== undefined
-      ? '<span class="summary-drill-money">' + fmtKs(drillMoney) + '</span>' : '') +
+      ? '<span class="summary-drill-money' + (!IS_ADMIN ? ' tappable' : '') + '"' + drillTappable + '>' + fmtKs(drillMoney) + '</span>' : '') +
     '</div>';
   h += summaryOwnerChipsHtml(summary) + '</div>';
   if (!buyers.length) {
@@ -2497,16 +2506,23 @@ function closeDownView() {
    own expired section (their totals ARE their own sections — no
    TOTAL sections on a reseller dashboard). The EXPIRING card stays
    dead (dashboard.html: stat-dead, no handler). */
-function goExpiredSection(ev) {
+function goExpiredSection(ev, owner) {
   if (ev) ev.preventDefault();
-  const owner = IS_ADMIN ? 'total' : BODY_USER;
-  const k = secKey(owner, 'expired');
-  if (secCollapsed(owner, 'expired')) {
+  // v6.2.61 (item 1): the tile shows the viewing owner's OWN
+  // expired count (v6.2.58 item 2: the top stat cards are
+  // own-only), so it must open the owner's OWN expired section.
+  // Before, the admin tile always opened TOTAL ('total') even
+  // though it showed his own 7 — the tap landed on TOTAL
+  // EXPIRED KEY instead of his own list. A tap from a TOTAL
+  // context passes 'total' explicitly; no such caller exists yet.
+  const o = owner || BODY_USER;
+  const k = secKey(o, 'expired');
+  if (secCollapsed(o, 'expired')) {
     SEC_COLLAPSED[k] = false;
-    localStorage.setItem('khp_sec_' + BODY_USER + '_' + owner + '_expired_collapsed', '0');
+    localStorage.setItem('khp_sec_' + BODY_USER + '_' + o + '_expired_collapsed', '0');
     renderServers();
   }
-  const head = document.querySelector('.sec-head.owner-sec[data-owner="' + owner + '"][data-which="expired"]');
+  const head = document.querySelector('.sec-head.owner-sec[data-owner="' + o + '"][data-which="expired"]');
   if (head) head.scrollIntoView({behavior: 'smooth', block: 'start'});
   return false;
 }
@@ -6501,19 +6517,23 @@ function movePickerHtml(serverId, name) {
   const srcOwner = src ? src.owner : undefined;
   const servers = srcOwner === undefined ? (MOVE_SERVERS || [])
     : (MOVE_SERVERS || []).filter(s => s.owner === srcOwner);
-  // The server NAME rides in small muted text after the country —
-  // an owner can hold several servers in one country, and bare
-  // "SG — Singapore" rows would be identical. The current server
-  // is greyed out and disabled ("Current server").
+  // v6.2.61 (item 2): the FULL server name rides FIRST and bold
+  // (flag + name + country muted, like MY SERVERS) — before, the
+  // name sat in small muted parentheses AFTER the country and
+  // the one-line ellipsis cut it off ("SG — Singapo…"), so an
+  // owner could not tell their servers apart. The idle
+  // "Tap to move here" hint is GONE (user: remove it if space is
+  // needed) — the hint span stays empty until a tap arms the row
+  // ("Tap again to move"). The current server is greyed out and
+  // disabled ("Current server").
   const rows = servers.map(s => {
     const cur = s.id === serverId;
-    const code = (s.country || '').toUpperCase();
     const n = esc(name).replace(/'/g, "\\'");
     return '<button type="button" class="move-pick' + (cur ? ' current' : '') + '"' +
       (cur ? ' disabled' : ' onclick="movePickTap(' + serverId + ', \'' + n + '\', ' + s.id + ', this)"') + '>' +
-      '<span class="move-pick-name"><b>' + esc(code) + '</b> — ' + esc(countryName(s.country)) +
-      ' <span class="muted small">(' + esc(s.name) + ')</span></span>' +
-      '<span class="move-hint">' + (cur ? 'Current server' : 'Tap to move here') + '</span></button>';
+      '<span class="move-pick-name"><span class="move-pick-flag">' + flagFor(s.country) + '</span><b>' + esc(s.name) + '</b>' +
+      ' <span class="muted small">— ' + esc(countryName(s.country)) + '</span></span>' +
+      '<span class="move-hint">' + (cur ? 'Current server' : '') + '</span></button>';
   }).join('');
   return '<div class="move-pick-title">Change server to:</div>' + rows +
     '<div class="move-pick-note">Old key is deleted, new key created with the same name + date, remaining GB.</div>';
@@ -6530,7 +6550,7 @@ function movePickTap(serverId, name, targetId, el) {
   }
   if (MOVE_ARMED_EL && MOVE_ARMED_EL.isConnected) {
     const h = MOVE_ARMED_EL.querySelector('.move-hint');
-    if (h) h.textContent = 'Tap to move here';
+    if (h) h.textContent = '';
     MOVE_ARMED_EL.classList.remove('armed');
     if (MOVE_ARMED_TIMER) clearTimeout(MOVE_ARMED_TIMER);
   }
@@ -6542,7 +6562,7 @@ function movePickTap(serverId, name, targetId, el) {
   MOVE_ARMED_TIMER = setTimeout(() => {
     if (MOVE_ARMED_EL === el) {
       const hh = el.querySelector('.move-hint');
-      if (hh) hh.textContent = 'Tap to move here';
+      if (hh) hh.textContent = '';
       el.classList.remove('armed');
     }
     MOVE_ARMED_KEY = null; MOVE_ARMED_EL = null; MOVE_ARMED_TIMER = null;
@@ -7235,7 +7255,8 @@ function calEnsureStyles() {
   st.textContent = [
     '.cal-wrap{position:relative;display:flex;gap:8px}',
     '.cal-wrap>input{flex:1;min-width:0}',
-    '.cal-btn{flex:none;width:46px;border:1px solid var(--border);background:var(--surface2);color:var(--text);border-radius:10px;font-size:20px;line-height:1;cursor:pointer}',
+    // v6.2.61 (item 4): the 📅 button is gone — no .cal-btn rule
+    // any more; the date field is full width inside the wrap.
     '.cal-pop{position:absolute;top:calc(100% + 6px);left:0;z-index:80;width:308px;max-width:100%;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px;box-shadow:0 10px 28px rgba(0,0,0,.45);box-sizing:border-box}',
     '.cal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}',
     '.cal-head b{font-size:15px;color:var(--text)}',
@@ -7350,11 +7371,16 @@ function calOpen(inputEl) {
     });
   }
 }
-function bindCalPicker(inputId, btnId) {
-  const btn = document.getElementById(btnId);
+function bindCalPicker(inputId) {
+  // v6.2.61 (item 4): no 📅 button any more — tapping the date
+  // field itself opens the calendar popup (the user asked for
+  // exactly this: the field tap is enough). Click only, never
+  // focus: focus also fires on keyboard tabbing, and binding
+  // both would toggle the popup open-then-closed on one tap.
+  // calOpen toggles: a tap while the popup is open closes it.
   const input = document.getElementById(inputId);
-  if (!btn || !input) return;
-  btn.addEventListener('click', (ev) => {
+  if (!input) return;
+  input.addEventListener('click', (ev) => {
     ev.stopPropagation();
     calOpen(input);
   });
@@ -7474,8 +7500,9 @@ async function loadServerPage() {
   // price on a tier/protocol change any more.
   // v6.2.58 (item 6): the custom date is typed day-first.
   bindDMYInput(document.getElementById('add-date'));
-  // v6.2.59 (item 3): the calendar popup on the date field.
-  bindCalPicker('add-date', 'add-cal-btn');
+  // v6.2.59 (item 3) + v6.2.61 (item 4): the calendar popup on
+  // the date field — opened by tapping the field itself now.
+  bindCalPicker('add-date');
   // v6.2.58 (item 7): focus on any custom field turns the preset
   // green off; green returns when all customs are back at preset.
   bindPresetCustomFields('add-months',
@@ -8400,7 +8427,6 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
     // custom popup as Add Key (see calOpen); typing still works.
     '<div class="cal-wrap">' +
     '<input id="edit-date" type="text" inputmode="numeric" placeholder="dd / mm / yyyy" autocomplete="off" value="' + isoToDMY(dateVal) + '">' +
-    '<button type="button" class="cal-btn" id="edit-cal-btn" aria-label="Open calendar">📅</button>' +
     '</div>' +
     '<label>Custom expiry time</label>' +
     '<input id="edit-time" type="time">' +
@@ -8490,8 +8516,9 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   // custom field turns the preset green off, green returns when
   // all customs are back at the values the dialog opened with.
   bindDMYInput(document.getElementById('edit-date'));
-  // v6.2.59 (item 3): the calendar popup on the date field.
-  bindCalPicker('edit-date', 'edit-cal-btn');
+  // v6.2.59 (item 3) + v6.2.61 (item 4): the calendar popup on
+  // the date field — opened by tapping the field itself now.
+  bindCalPicker('edit-date');
   bindPresetCustomFields('edit-months',
     {price: 'edit-price', gb: 'edit-gb', date: 'edit-date'},
     () => EDIT_PROTO);
