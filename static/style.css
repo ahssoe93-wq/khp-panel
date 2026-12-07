@@ -561,6 +561,14 @@ nav.bottom a.on { color: var(--emerald); font-weight: 700; }
 }
 .chip-btn.sel { background: var(--emerald); color: var(--bg); border-color: var(--emerald); }
 .chip-btn.sel.blue { background: #38bdf8; border-color: #38bdf8; }
+/* v6.2.61 (item 3): the Sort chips are OUTLINE chips like the
+   Outline / Vless action-button group — blue #2563EB frame by
+   default, green #22C55E frame while SELECTED (the green is the
+   persistent selected state, not just :active). The old solid
+   emerald fill is gone for the sort row. Scoped to #sort-chips
+   only: the filter chips keep their own .chip-btn.sel rules. */
+#sort-chips .chip-btn { background: var(--surface2); color: var(--text); border: 1px solid #2563EB; }
+#sort-chips .chip-btn.sel { background: var(--surface2); color: var(--text); border-color: #22C55E; }
 
 /* v6.1.10: key-card action buttons in a 3-column grid — link
    buttons (Outline / Vless-WS / Vless-X) on row 1, Renew /
@@ -1882,6 +1890,12 @@ button, .nav-pill, .sale-badge,
   border-radius: 10px; cursor: pointer; text-align: left; }
 .move-pick:last-of-type { margin-bottom: 0; }
 .move-pick-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* v6.2.61 (item 2): the flag in a picker row — same 30x22 as the
+   approved sample, inline with the bold name. The name comes
+   FIRST now, so the ellipsis cuts the country (at the end) before
+   it ever cuts the name. */
+.move-pick-flag { display: inline-block; width: 30px; height: 22px; vertical-align: -5px; margin-right: 8px; }
+.move-pick-flag svg { width: 100%; height: 100%; display: block; border-radius: 3px; }
 .move-pick .move-hint { flex: none; font-size: 13px; font-weight: 700; color: var(--muted); }
 .move-pick.current { opacity: 0.55; cursor: default; }
 .move-pick.current .move-hint { color: var(--muted); }
@@ -2846,6 +2860,10 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
    money stays right; the row's layout is identical, only the
    empty area becomes a Back tap target. */
 .summary-drill-backmid { flex: 1 1 auto; min-width: 0; align-self: stretch; cursor: pointer; }
+/* v6.2.61 (item 5): the reseller drill-in's "N keys • M mo" and
+   Ks money are Back tap targets too (the .tappable class is only
+   ever rendered for a reseller — the admin's spans stay dead). */
+.summary-drill-total-nums.tappable, .summary-drill-money.tappable { cursor: pointer; }
 .summary-drill-backpill { background: #BFFF00; color: #111827; border: 0;
   border-radius: 999px; padding: 8px 16px; font-size: 15px; font-weight: 800;
   cursor: pointer; white-space: nowrap; }
