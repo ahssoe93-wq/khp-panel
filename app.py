@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.60"
+APP_VERSION = "6.2.61"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2372,11 +2372,11 @@ def check_key_issues(name, created, expiry, used, limit, protocol, gb,
     the OLD key's remaining days, so the name-date / term checks
     would misfire on it by design. Every other key gets the plain
     key_warnings list.
-    v6.2.51 (item 1): the scope filter runs FIRST — a key outside
-    the GB 2000+ AND term 7M+ scope returns NO issues at all, not
+    v6.2.51 (item 1) as corrected by the user 2026-12-08 (OR, not
+    AND): the scope filter runs FIRST — a key outside the GB 2000+
+    OR term-over-6-months scope returns NO issues at all, not
     even the change line (a *change key is only a change worth
-    flagging when it is a big long key). The count drops a lot;
-    that is the point."""
+    flagging when it is a big or long key)."""
     if not check_keys_in_scope(name, created, expiry, limit, gb):
         return []
     if is_change_key(name):
@@ -2428,9 +2428,12 @@ def is_free_key(name):
 
 
 def check_keys_in_scope(name, created, expiry, limit, gb=None):
-    """v6.2.51 (item 1): CHECK KEYS counts ONLY manually-issued
-    keys with GB 2000+ AND term 7M+ (both). Anything else is a
-    normal key and is NOT counted, however broken it looks.
+    """v6.2.51 (item 1) as CORRECTED by the user 2026-12-08 ~02:43
+    ("GB 2000 or exp more than 6 month", reaffirmed 03:09 "or"):
+    CHECK KEYS counts manually-issued keys with GB 2000+ OR term
+    over 6 months — EITHER side alone is enough. It is NOT a
+    both-conditions rule. A key with NEITHER side is a normal key
+    and is NOT counted, however broken it looks.
     * Test/free keys are never in scope.
     * GB = totalGB in bytes (>= 2000 x 2^30). `limit` is the
       caller-supplied totalGB in BYTES (from the client record);
@@ -2446,8 +2449,10 @@ def check_keys_in_scope(name, created, expiry, limit, gb=None):
       the EXPIRY date (Name__DD_MM_YYYY), so name-date-minus-
       expiry is always ~0 and would empty CHECK KEYS entirely.
       created-first is the only order that keeps a 7M key
-      (created Dec, expiring Jul) in scope. If start is UNKNOWN
-      the key is NOT counted.
+      (created Dec, expiring Jul) in scope. Term over 6 months
+      is months_for_duration(start, expiry) > 6. If start is
+      UNKNOWN the TERM side cannot be judged — the GB side
+      alone still decides.
     Returns True when the key is in scope."""
     if is_test_key(name) or is_free_key(name):
         return False
@@ -2457,20 +2462,17 @@ def check_keys_in_scope(name, created, expiry, limit, gb=None):
         gb_val = float(gb)
     else:
         gb_val = None
-    if gb_val is None or gb_val < 2000:
-        return False
-    if not expiry:
-        return False
-    start = created or 0
-    if not start:
-        _base, nd = parse_name_date(name)
-        if nd:
-            start = int(datetime(nd.year, nd.month, nd.day, tzinfo=MM).timestamp())
-    if not start:
-        return False
-    if months_for_duration(start, expiry) < 7:
-        return False
-    return True
+    gb_big = gb_val is not None and gb_val >= 2000
+    term_long = False
+    if expiry:
+        start = created or 0
+        if not start:
+            _base, nd = parse_name_date(name)
+            if nd:
+                start = int(datetime(nd.year, nd.month, nd.day, tzinfo=MM).timestamp())
+        if start:
+            term_long = months_for_duration(start, expiry) > 6
+    return gb_big or term_long
 
 
 def is_change_key(name):
