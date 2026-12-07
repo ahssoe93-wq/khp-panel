@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.58"
+APP_VERSION = "6.2.59"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -5144,6 +5144,496 @@ def invalidate_overview():
     SEARCH_ONLINE_CACHE.clear()
 
 
+# ---------------------------------------------------------------- v6.2.59 (item 2): lists update IMMEDIATELY after a mutation
+# Diagnosis (verified in code 2026-12-07): the dashboard/sales lists
+# come from /api/key-overview, cached 60s per worker (OVERVIEW_CACHE,
+# _OVERVIEW_FULL_CACHE, _SOLD_DAY_CACHE). Mutations called
+# invalidate_overview(), which cleared the caches — so the next fetch
+# triggered a FULL scan of all 62 backends (~1-2 min in production)
+# while the UI kept showing the old data (no spinner after the first
+# load). Worse, gunicorn runs 4 workers and the caches are per-worker
+# memory: a mutation on worker A cleared only A's cache, so a fetch
+# landing on worker B could serve B's stale pre-mutation payload for
+# up to 60s — and the stale-on-failure rule could serve a
+# pre-mutation payload for up to 10 minutes. /api/credits is
+# DB-direct (already instant), so CREDIT and TODAY'S SALES disagreed
+# during the window: a credit key sat in BOTH lists, a Paid key in
+# NEITHER, and a credit key already in CREDIT seemed to flicker
+# against the stale sales list.
+# Fix (backend only, no frontend change): mutations that change the
+# sales/credit lists (Add, Edit, Paid) no longer clear the overview
+# caches. Instead they (a) maintain today's sold_stage rows eagerly
+# (the staging table the scan itself uses), (b) bump a DB-backed
+# mutation sequence (meta: overview_mutation_seq — the DB is the only
+# state shared by all 4 workers), and (c) patch the local worker's
+# cached payloads in place from local-DB state only (no backend
+# scan). A fetch on any worker whose cached payload lags the sequence
+# patches it the same way before serving — a stale payload can never
+# overwrite a newer mutation. The patch touches ONLY today's sold
+# sections (sold / sold_by_owner / sold_history-today / today_money /
+# today_vs_yesterday-today, plus unfrozen past history days in a FULL
+# payload, drop-only); frozen past days (sold_ledger) are never
+# touched, and expiring / low_gb / expired / stats keep the scan's
+# values until the next scan (at most the accepted 60s TTL).
+_OVERVIEW_MUTATION_KEY = "overview_mutation_seq"
+
+
+def _overview_mutation_seq(db=None):
+    """Current overview mutation sequence (0 when never mutated)."""
+    db = db or get_db()
+    row = db.execute("SELECT value FROM meta WHERE key=?",
+                     (_OVERVIEW_MUTATION_KEY,)).fetchone()
+    try:
+        return int((row["value"] if row else 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _bump_overview_mutation_seq():
+    """Atomically bump the sequence (one UPDATE under SQLite's write
+    lock, so two workers bumping at once cannot lose one)."""
+    db = get_db()
+    db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?, '0')",
+               (_OVERVIEW_MUTATION_KEY,))
+    db.execute("UPDATE meta SET value = CAST(value AS INTEGER) + 1 "
+               "WHERE key=?", (_OVERVIEW_MUTATION_KEY,))
+    db.commit()
+    return _overview_mutation_seq(db)
+
+
+def _stage_sale_today(server_id, name, owner, months, created_at,
+                      protocol, gb, price_ks):
+    """Record one of TODAY's sales in sold_stage the moment the
+    mutation happens (the scan's stage_and_freeze_sold writes the
+    same table on every scan, so a later scan replaces this row with
+    the live-derived one — the scan stays the eventual authority).
+    ON CONFLICT updates: the table's PK is (sale_date, server_id,
+    name), so an upsert keeps the owner / terms current when a sale
+    flips issuer. Never touches sold_ledger (frozen days) or any
+    other date."""
+    srv = get_server(server_id)
+    db = get_db()
+    db.execute(
+        "INSERT INTO sold_stage(sale_date, owner, server_id, name, "
+        "months, country, server_name, created_at, protocol, gb, "
+        "price_ks) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(sale_date, server_id, name) DO UPDATE SET "
+        "owner=excluded.owner, months=excluded.months, "
+        "country=excluded.country, server_name=excluded.server_name, "
+        "created_at=excluded.created_at, protocol=excluded.protocol, "
+        "gb=excluded.gb, price_ks=excluded.price_ks",
+        (today_mm_date().isoformat(), owner, server_id, name,
+         int(months or 0), (srv.get("country") or "") if srv else "",
+         (srv["name"] if srv else ""), int(created_at or time.time()),
+         protocol or "", gb, price_ks or 0))
+    db.commit()
+
+
+def _unstage_sale_today(name, server_id=None):
+    """Drop TODAY's staged row(s) for a key — a Don't-count tick, a
+    flip back to credit, or a rename (the old name can never be a
+    sale again). Today only; frozen days and other keys are
+    untouched. A no-op when nothing is staged."""
+    db = get_db()
+    if server_id is not None:
+        db.execute("DELETE FROM sold_stage WHERE sale_date=? AND "
+                   "name=? AND server_id=?",
+                   (today_mm_date().isoformat(), name, server_id))
+    else:
+        db.execute("DELETE FROM sold_stage WHERE sale_date=? AND "
+                   "name=?", (today_mm_date().isoformat(), name))
+    db.commit()
+
+
+def _overview_patch_state(db=None):
+    """Local-DB inputs for patching a cached overview payload to the
+    current mutation state — no backend scan, only small indexed
+    reads. staged: today's staged sales per owner (the add-step);
+    frozen: ledger-backed dates per owner (history days that must
+    never be patched); swap_or_credit: (server_id, name) panel rows
+    whose source proves the key is not a sale; dc / credits: the
+    backend-wide Don't-count / pending-credit maps; backend_sids:
+    server_id -> the entry ids sharing its backend."""
+    db = db or get_db()
+    today = today_mm_date()
+    groups = backend_entry_ids()
+    _servers = {r["id"]: dict(r) for r in db.execute(
+        "SELECT id, type, base_url, panel_path FROM servers").fetchall()}
+    _sid_backend = {}
+    for _sid, _s in _servers.items():
+        _sid_backend[_sid] = sorted(groups.get(backend_key(_s), {_sid}))
+
+    def _backend_sids(sid):
+        return _sid_backend.get(sid) or [sid]
+
+    staged = {}
+    for r in db.execute(
+            "SELECT owner, server_id, name, months, country, "
+            "server_name, created_at, protocol, gb, price_ks "
+            "FROM sold_stage WHERE sale_date=?", (today.isoformat(),)):
+        staged.setdefault(r["owner"], []).append({
+            "name": strip_key_date(r["name"]),
+            "months": r["months"], "country": r["country"],
+            "server": r["server_name"], "server_id": r["server_id"],
+            "key": r["name"], "created_at": r["created_at"],
+            "protocol": r["protocol"] or "", "gb": r["gb"],
+            "price_ks": r["price_ks"] or 0})
+    frozen = {}
+    for r in db.execute(
+            "SELECT DISTINCT owner, sale_date FROM sold_ledger "
+            "WHERE sale_date>=? AND sale_date<?",
+            ((today - timedelta(days=29)).isoformat(),
+             today.isoformat())).fetchall():
+        frozen.setdefault(r["owner"], set()).add(
+            datetime.fromisoformat(r["sale_date"]).date())
+    swap_or_credit = {
+        (r["server_id"], r["name"]) for r in db.execute(
+            "SELECT server_id, name FROM panel_keys "
+            "WHERE source IN ('swap', 'credit')").fetchall()}
+    return {"today": today, "backend_sids": _backend_sids,
+            "staged": staged, "frozen": frozen,
+            "swap_or_credit": swap_or_credit,
+            "dc": dont_count_owners(db),
+            "credits": panel_credit_owners(db)}
+
+
+def _overview_patch_row_excluded(state, row):
+    """True when a sold buyer row must NOT be in any sales list under
+    the CURRENT local-DB state — the same exclusions the live scan
+    applies, restricted to what the DB can prove without a backend:
+    a change / credit-tagged name, a Don't-count flag or a pending
+    credit anywhere on the row's backend, or a panel row whose source
+    is 'swap' / 'credit' on the row's server. A missing panel row
+    proves nothing (native keys have none; a moved sale's source row
+    is gone) — those rows are kept, exactly like the scan's move-out
+    re-add keeps them."""
+    key = (row or {}).get("key") or (row or {}).get("name") or ""
+    if not key:
+        return False
+    if is_change_key(key) or is_credit_tagged(key):
+        return True
+    sids = state["backend_sids"](row.get("server_id"))
+    if dont_count_sids_on_backend(key, sids, state["dc"]):
+        return True
+    if credit_sids_on_backend(key, sids, state["credits"]):
+        return True
+    if (row.get("server_id"), key) in state["swap_or_credit"]:
+        return True
+    return False
+
+
+def _patch_day_payload(day, owner, state, add_staged=True):
+    """A day payload rebuilt from the cached one: drop every buyer
+    row the current DB state excludes, add today's staged sales for
+    this owner that are not already listed, and re-derive summary /
+    total / money surgically (total and summary start from the
+    cached values, so a list capped at 200 rows keeps its TRUE
+    total — only visible rows are adjusted). Returns a NEW dict;
+    the cached day object is never mutated (the slim and full
+    caches can share it). Money is adjusted only when the cached
+    day carries it; otherwise the summary fallback in _day_money
+    stays consistent on its own. A past day keeps its own date."""
+    today = state["today"]
+    buyers = list((day or {}).get("buyers") or [])
+    total = (day or {}).get("total", len(buyers))
+    summary = {}
+    for s in (day or {}).get("summary") or []:
+        summary[s["months"]] = summary.get(s["months"], 0) + s["count"]
+    money = (day or {}).get("money")
+    _presets = [None]
+
+    def _price(row):
+        if _presets[0] is None:
+            _presets[0] = get_user_presets(owner)
+        return _price_for_row(owner, row, _presets[0])
+
+    kept = []
+    for b in buyers:
+        if _overview_patch_row_excluded(state, b):
+            total -= 1
+            _m = b.get("months")
+            if _m in summary:
+                summary[_m] -= 1
+                if summary[_m] <= 0:
+                    del summary[_m]
+            if money is not None:
+                money -= _price(b)
+            continue
+        kept.append(b)
+    if add_staged:
+        have = {(b.get("key") or b.get("name")) for b in kept}
+        for st in state["staged"].get(owner, []):
+            if st["key"] in have:
+                continue
+            if _overview_patch_row_excluded(state, st):
+                continue
+            kept.append(st)
+            have.add(st["key"])
+            total += 1
+            summary[st["months"]] = summary.get(st["months"], 0) + 1
+            if money is not None:
+                money += _price(st)
+    kept.sort(key=lambda b: (-b["created_at"], b["name"]))
+    out = {"date": (day or {}).get("date") or today.isoformat(),
+           "buyers": kept[:200],
+           "summary": [{"months": m, "count": summary[m]}
+                       for m in sorted(summary)],
+           "total": total}
+    if money is not None:
+        out["money"] = money
+    return out
+
+
+def _patch_overview_payload(payload, state, today, slim, caller_owner):
+    """Patch one cached overview payload (slim or full) to the
+    current mutation state, in place (its day-payload slots are
+    replaced with fresh dicts; the old day objects are never
+    mutated). Only today's sold sections change; expiring / low_gb /
+    expired / stats / per-server counts keep the scan's values until
+    the next scan. Returns the payload."""
+    me = caller_owner
+
+    def _day_months_total(day):
+        return sum(s["months"] * s["count"]
+                   for s in (day or {}).get("summary") or [])
+
+    def _patch_full_history(history, owner, today_day):
+        days = list((history or {}).get("days") or [])
+        frozen = state["frozen"].get(owner, set())
+        new_days = []
+        total30 = 0
+        _has_today = False
+        for d in days:
+            try:
+                _dd = datetime.fromisoformat(d["date"]).date()
+            except (TypeError, ValueError):
+                _dd = None
+            if _dd == today:
+                _has_today = True
+                nd = today_day
+            elif _dd is not None and _dd not in frozen:
+                nd = _patch_day_payload(d, owner, state,
+                                        add_staged=False)
+            else:
+                nd = d
+            new_days.append(nd)
+            total30 += nd.get("total", 0)
+        if not _has_today and today_day.get("total", 0) > 0:
+            new_days.append(today_day)
+            new_days.sort(key=lambda x: x["date"], reverse=True)
+            total30 += today_day.get("total", 0)
+        out = dict(history or {})
+        out["days"] = new_days
+        out["total30"] = total30
+        return out
+
+    def _patch_slim_history(history, owner, today_day, old_today_total):
+        out = dict(history or {})
+        index = []
+        _has_today = False
+        for e in (history or {}).get("index") or []:
+            if e.get("date") == today.isoformat():
+                _has_today = True
+                index.append({"date": e["date"],
+                              "total": today_day.get("total", 0),
+                              "months": _day_months_total(today_day)})
+            else:
+                index.append(dict(e))
+        if not _has_today and today_day.get("total", 0) > 0:
+            index.append({"date": today.isoformat(),
+                          "total": today_day.get("total", 0),
+                          "months": _day_months_total(today_day)})
+            index.sort(key=lambda x: x["date"], reverse=True)
+        out["index"] = index
+        out["days"] = [today_day]
+        out["total30"] = ((history or {}).get("total30", 0)
+                          - old_today_total
+                          + today_day.get("total", 0))
+        return out
+
+    old_sold = payload.get("sold") or {}
+    new_sold = _patch_day_payload(old_sold, me, state, add_staged=True)
+    payload["sold"] = new_sold
+    if slim:
+        payload["sold_history"] = _patch_slim_history(
+            payload.get("sold_history"), me, new_sold,
+            old_sold.get("total", 0))
+    else:
+        payload["sold_history"] = _patch_full_history(
+            payload.get("sold_history"), me, new_sold)
+    sbo = payload.get("sold_by_owner")
+    if sbo:
+        for owner, d in sbo.items():
+            old_t = (d or {}).get("total", 0)
+            nd = _patch_day_payload(d, owner, state, add_staged=True)
+            d["date"] = nd["date"]
+            d["buyers"] = nd["buyers"]
+            d["summary"] = nd["summary"]
+            d["total"] = nd["total"]
+            if "money" in nd:
+                d["money"] = nd["money"]
+            if slim:
+                d["history"] = _patch_slim_history(
+                    d.get("history"), owner, nd, old_t)
+            else:
+                d["history"] = _patch_full_history(
+                    d.get("history"), owner, nd)
+    tm = payload.get("today_money")
+    if tm:
+        by_owner = {me: new_sold}
+        if sbo:
+            for owner, d in sbo.items():
+                by_owner[owner] = d
+        for r in tm.get("rows") or []:
+            day = by_owner.get(r["owner"])
+            if day is None:
+                continue
+            r["keys"] = day.get("total", 0)
+            r["months"] = _day_months_total(day)
+            if isinstance(day.get("money"), int):
+                r["money"] = day["money"]
+            else:
+                r["money"] = _day_money(day, r["owner"])
+        tm["total_keys"] = sum(r["keys"] for r in tm.get("rows") or [])
+        tm["total_months"] = sum(r["months"]
+                                 for r in tm.get("rows") or [])
+        tm["total_money"] = sum(r["money"] for r in tm.get("rows") or [])
+    tvy = payload.get("today_vs_yesterday")
+    if tvy:
+        if slim:
+            _t = new_sold.get("total", 0)
+            _m = _day_months_total(new_sold)
+            if sbo:
+                for d in sbo.values():
+                    _t += d.get("total", 0)
+                    _m += _day_months_total(d)
+            tvy["today"] = _t
+            tvy["today_months"] = _m
+            # Yesterday keeps the cached (frozen) values — the slim
+            # payload carries no past-day rows to recompute it from.
+        else:
+            tvy["today"] = _day_totals(payload, today, today)
+            tvy["yesterday"] = _day_totals(
+                payload, today - timedelta(days=1), today)
+            tvy["today_months"] = _day_months(payload, today, today)
+            tvy["yesterday_months"] = _day_months(
+                payload, today - timedelta(days=1), today)
+    return payload
+
+
+def _patch_day_response(resp, state, today, caller_owner):
+    """Patch a cached /api/key-overview?day=<today> response to the
+    current mutation state (same surgical day-payload patch as the
+    main payload). Past-day responses are never patched here — their
+    days are frozen or re-scanned, never rewritten from a mutation.
+    Returns the response dict."""
+    try:
+        _day = datetime.fromisoformat(resp.get("date")).date()
+    except (TypeError, ValueError):
+        return resp
+    if _day != today:
+        return resp
+    resp["sold"] = _patch_day_payload(resp.get("sold"), caller_owner,
+                                      state, add_staged=True)
+    sbo = resp.get("sold_by_owner")
+    if sbo:
+        for owner, d in sbo.items():
+            nd = _patch_day_payload(d, owner, state, add_staged=True)
+            d["date"] = nd["date"]
+            d["buyers"] = nd["buyers"]
+            d["summary"] = nd["summary"]
+            d["total"] = nd["total"]
+            if "money" in nd:
+                d["money"] = nd["money"]
+    if "day_money" in resp:
+        resp["day_money"] = {"date": resp["date"],
+                             "money": _day_money(resp["sold"],
+                                                 caller_owner)}
+    if resp.get("day_money_by_owner") is not None:
+        by_owner = {caller_owner: resp["sold"]}
+        if sbo:
+            by_owner.update(sbo)
+        _adm = {}
+        for owner in list(resp.get("day_money_by_owner") or {}):
+            _adm[owner] = _day_money(by_owner.get(owner), owner)
+        resp["day_money_by_owner"] = _adm
+        resp["day_money_total"] = sum(_adm.values())
+    tvy = resp.get("today_vs_yesterday")
+    if tvy:
+        _t = resp["sold"].get("total", 0)
+        _m = sum(s["months"] * s["count"]
+                 for s in resp["sold"].get("summary") or [])
+        if sbo:
+            for d in sbo.values():
+                _t += d.get("total", 0)
+                _m += sum(s["months"] * s["count"]
+                          for s in d.get("summary") or [])
+        tvy["today"] = _t
+        tvy["today_months"] = _m
+    return resp
+
+
+def _patch_all_overview_caches(seq):
+    """Patch every cached overview payload on THIS worker to the
+    current DB state (see the v6.2.59 note above). Past-day
+    _SOLD_DAY_CACHE entries are only re-stamped, never rewritten."""
+    state = _overview_patch_state()
+    today = today_mm_date()
+    for key, ent in list(OVERVIEW_CACHE.items()):
+        OVERVIEW_CACHE[key] = [ent[0], _patch_overview_payload(
+            ent[1], state, today, True, key), seq]
+    for key, ent in list(_OVERVIEW_FULL_CACHE.items()):
+        _OVERVIEW_FULL_CACHE[key] = [ent[0], _patch_overview_payload(
+            ent[1], state, today, False, key), seq]
+    for key, ent in list(_SOLD_DAY_CACHE.items()):
+        _okey, _day_arg = key
+        try:
+            _d = datetime.fromisoformat(_day_arg).date()
+        except (TypeError, ValueError):
+            continue
+        if _d == today:
+            _SOLD_DAY_CACHE[key] = [ent[0], _patch_day_response(
+                ent[1], state, today, _okey), seq]
+        else:
+            _SOLD_DAY_CACHE[key] = [ent[0], ent[1], seq]
+
+
+def refresh_overview_after_mutation():
+    """v6.2.59 (item 2): what Add / Edit / Paid call INSTEAD of
+    invalidate_overview(). Bumps the shared mutation sequence,
+    patches this worker's cached overview payloads in place (the
+    sales/credit lists are correct on the very next fetch, no
+    scan), and clears the search + expiring caches (those feeds
+    re-read live, as before). Delete / swap / move / renew keep
+    invalidate_overview() — their effect is not derivable from the
+    local DB (no tombstone for a deleted key), so the next fetch
+    re-scans for them, exactly as before."""
+    seq = _bump_overview_mutation_seq()
+    _patch_all_overview_caches(seq)
+    EXPIRING_CACHE.clear()
+    SEARCH_CACHE.clear()
+    SEARCH_ONLINE_CACHE.clear()
+    return seq
+
+
+def _overview_cache_entry():
+    """This viewer's cached slim overview, patched to the current
+    mutation sequence when it lags it (local DB only, no scan), or
+    None when there is no entry fresh enough to serve."""
+    ent = OVERVIEW_CACHE.get(owner_key())
+    if not ent or time.time() - ent[0] >= 60:
+        return None
+    seq = _overview_mutation_seq()
+    if len(ent) >= 3 and ent[2] == seq:
+        return ent
+    state = _overview_patch_state()
+    patched = _patch_overview_payload(ent[1], state, today_mm_date(),
+                                      True, owner_key())
+    ent = [ent[0], patched, seq]
+    OVERVIEW_CACHE[owner_key()] = ent
+    return ent
+
+
 def backend_key(server):
     """v6.2.12: what identifies ONE panel backend. Several server
     entries can point at the same backend — TH-XI / SBH-TH / WWW-TH /
@@ -5840,6 +6330,19 @@ def api_add_key(server_id):
     _audit("key_created", "Outline key %s created (%dM)%s" % (
         name, months, " — credit" if is_credit else ""),
         target=name, server_id=server_id)
+    # v6.2.59 (item 2): stage a fresh sale dated today at once (the
+    # scan's own guards: not a credit, not Don't-count, not a test
+    # key, a real term of 15+ days) and refresh the overview caches
+    # in place — the next fetch shows the key without a full scan.
+    _now = int(time.time())
+    _scan_months = months_for_duration(_now, exp_ts) if exp_ts else 0
+    if (not is_credit and not dont_count and exp_ts and _scan_months
+            and (exp_ts - _now) >= 15 * 86400
+            and not is_test_key(name)):
+        _stage_sale_today(server_id, name,
+                          current_user()["username"], _scan_months,
+                          _now, "outline", None, actual_price or 0)
+    refresh_overview_after_mutation()
     HEALTH_CACHE.pop(server_id, None)
     gb_disp = str(int(gb)) if float(gb).is_integer() else str(gb)
     if is_preset and custom_date is None:
@@ -5970,7 +6473,7 @@ def _edit_terms_changed(old_terms, gb, months_param, actual_price,
 def _apply_edit_terms(server_id, old_name, new_name, protocol,
                       months_param, actual_price_param, credit_param,
                       final_gb, final_expiry_ts, terms_changed=True,
-                      dont_count_param=None):
+                      dont_count_param=None, channel_param=None):
     """v6.2.53 (item 2): after an Edit, refresh the panel record to the
     FINAL edited state under the EDITOR. Called AFTER the server edit
     and AFTER note_key_renamed, so it works on the NEW name.
@@ -5995,6 +6498,11 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
         as a sale" flag, None to leave it (v6.2.58 item 4). It is
         stored independently of terms_changed — ticking the box
         alone must not flip the issuer either.
+      channel_param: '' / 'tg' / 'viber' to set the TG/VIBER
+        channel, None to leave it (v6.2.59 item 1 — the Edit
+        dialog's TG/VIBER boxes). Stored independently of
+        terms_changed, exactly like dont_count_param — a
+        channel-only change must not flip the issuer or the price.
     An edit UPDATES the existing sale/credit record (never a second
     one — no double-count); an already-counted sale keeps its
     created_at (frozen days never move); a credit stays a credit
@@ -6117,6 +6625,18 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
                    "dont_count=excluded.dont_count",
                    (server_id, new_name, 1 if dont_count_param else 0))
         _dc_stored = bool(dont_count_param)
+    # v6.2.59 (item 1): the channel is stored on its own too — a
+    # channel-only change never flips the issuer or the price, and a
+    # key with no panel row gets a 'renew' row (created_at=0, never
+    # a sale) carrying the channel, so the card can show the pill.
+    _ch_stored = None
+    if channel_param is not None:
+        db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
+                   "source, channel) VALUES(?, ?, 0, 'renew', ?) "
+                   "ON CONFLICT(server_id, name) DO UPDATE SET "
+                   "channel=excluded.channel",
+                   (server_id, new_name, channel_param))
+        _ch_stored = channel_param
     # Record the editor + final price on the panel row (never
     # fabricates a sale — see note_key_edited). v6.2.58 (item 3,
     # rule 5): ONLY when the terms actually changed, or when the
@@ -6134,11 +6654,50 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
             "WHERE server_id=? AND name=?",
             (server_id, new_name)).fetchone()
         _dc_stored = bool(_dc_row[0]) if _dc_row else False
+    if _ch_stored is None:
+        _ch_row = db.execute(
+            "SELECT COALESCE(channel, '') FROM panel_keys "
+            "WHERE server_id=? AND name=?",
+            (server_id, new_name)).fetchone()
+        _ch_stored = _ch_row[0] if _ch_row else ""
+    # v6.2.59 (item 2): keep today's staged sale in step with the
+    # edit, so the next overview fetch (patched from the local DB)
+    # shows the edit at once instead of waiting for a full scan.
+    # A rename unstages the old name (it can never be a sale again);
+    # a Don't-count tick or a flip back to credit unstages the new
+    # name; a sale dated today is (re-)staged under its current
+    # issuer whenever the edit renamed it, changed its terms, flipped
+    # its credit state, or unticked Don't-count. A sale dated on an
+    # earlier day is never staged here — frozen days stay frozen and
+    # the scan governs its history.
+    if old_name != new_name:
+        _unstage_sale_today(old_name)
+    _row2 = db.execute(
+        "SELECT created_at, source, COALESCE(issuer, '') AS issuer, "
+        "COALESCE(dont_count, 0) AS dont_count FROM panel_keys "
+        "WHERE server_id=? AND name=?",
+        (server_id, new_name)).fetchone()
+    _sale_today = False
+    if _row2 and _row2["source"] == "add" and _row2["created_at"]:
+        _sale_today = (datetime.fromtimestamp(
+            _row2["created_at"], MM).date() == today_mm_date())
+    if credit_param is True or (_row2 and _row2["dont_count"]):
+        _unstage_sale_today(new_name)
+    elif _sale_today and (old_name != new_name or terms_changed
+                          or _credit_state_changed
+                          or dont_count_param is False):
+        _unstage_sale_today(new_name)
+        _stage_sale_today(server_id, new_name,
+                          _row2["issuer"] or editor,
+                          final_months, _row2["created_at"], protocol,
+                          final_gb if protocol == "vless" else None,
+                          final_price)
     db.commit()
     return {"months": final_months, "price_ks": final_price,
             "credit": bool(credit_param) if credit_param is not None
             else _was_credit,
-            "dont_count": _dc_stored}
+            "dont_count": _dc_stored,
+            "channel": _ch_stored}
 
 
 def _merged_links(client, rec):
@@ -6693,11 +7252,24 @@ def api_credits_paid():
     db.execute("DELETE FROM panel_credits WHERE server_id=? AND name=?",
                (server_id, name))
     db.commit()
+    # v6.2.59 (item 2): stage the sale dated the PAYMENT day at once
+    # (months / GB / price ride the credit row), so the next overview
+    # fetch shows it in today's sales without a full scan.
+    # Don't-count wins over Credit — a dont_count key never stages.
+    _dc = db.execute(
+        "SELECT COALESCE(dont_count, 0) FROM panel_keys "
+        "WHERE server_id=? AND name=?", (server_id, name)).fetchone()
+    if not (_dc and _dc[0]):
+        _stage_sale_today(
+            server_id, name, row["owner"], row["months"], now,
+            row["protocol"] or "outline",
+            row["gb"] if (row["protocol"] or "outline") == "vless"
+            else None, row["price_ks"])
     _audit("credit_paid",
            "Credit key %s paid (%s Ks) — sale dated %s"
            % (name, row["price_ks"], today_mm_date().isoformat()),
            target=name, server_id=server_id)
-    invalidate_overview()
+    refresh_overview_after_mutation()
     return jsonify({"ok": True, "name": name, "server_id": server_id,
                     "price_ks": row["price_ks"],
                     "paid_date": today_mm_date().isoformat()})
@@ -6855,10 +7427,21 @@ def api_edit_key(server_id, name):
     dont_count = None
     if "dont_count" in data:
         dont_count = bool(data.get("dont_count"))
+    # v6.2.59 (item 1): channel — TG/VIBER boxes in the Edit dialog,
+    # same rule as Add Key ('' = Facebook, 'tg', 'viber'). None when
+    # the caller did not send it (leave it).
+    channel = None
+    if "channel" in data:
+        channel = (data.get("channel") or "").strip().lower()
+        if channel not in ("", "tg", "viber"):
+            return jsonify({"ok": False,
+                            "error": "channel must be '', 'tg' or "
+                                     "'viber'"}), 400
     if (gb is None and new_date is None and new_name_base is None
             and new_time is None and new_full_name is None
             and months_param is None and actual_price is None
-            and credit is None and dont_count is None):
+            and credit is None and dont_count is None
+            and channel is None):
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
@@ -6920,7 +7503,8 @@ def api_edit_key(server_id, name):
                                     months_param, actual_price, credit,
                                     _final_gb, rec.get("expiry") or 0,
                                     terms_changed=_terms_changed,
-                                    dont_count_param=dont_count)
+                                    dont_count_param=dont_count,
+                                    channel_param=channel)
     # v6.2.57 (item 4): a GB edit changes the key's terms — the
     # carried lifetime display no longer applies, so the latest
     # move record's carried values are cleared (the key keeps its
@@ -6934,8 +7518,11 @@ def api_edit_key(server_id, name):
             "DESC, id DESC LIMIT 1)",
             (server_id, new_name))
         get_db().commit()
-    invalidate_overview()  # v6.2.53: an edit can move a sale between
-    # owners (issuer) — never serve the 60s stale overview.
+    # v6.2.59 (item 2): an edit can move a sale between owners
+    # (issuer) — the overview caches are patched in place instead of
+    # cleared, so the next fetch shows the edit at once instead of
+    # waiting for a full scan.
+    refresh_overview_after_mutation()
     HEALTH_CACHE.pop(server_id, None)
     _audit("key_edited", "Key %s edited -> %s" % (name, new_name), target=new_name, server_id=server_id)
     resp = {"ok": True, "old_name": name, "name": new_name,
@@ -6948,7 +7535,8 @@ def api_edit_key(server_id, name):
             "months": _edit_terms["months"],
             "price_ks": _edit_terms["price_ks"],
             "credit": _edit_terms["credit"],
-            "dont_count": _edit_terms["dont_count"]}
+            "dont_count": _edit_terms["dont_count"],
+            "channel": _edit_terms["channel"]}
     if links:
         resp["links"] = links
     if server["type"] == "xui":
@@ -7356,10 +7944,22 @@ def _full_overview_payload():
     now = time.time()
     hit = _OVERVIEW_FULL_CACHE.get(owner_key())
     if hit and now - hit[0] < 60:
-        return hit[1], False
+        # v6.2.59 (item 2): a cached full payload that lags the
+        # mutation sequence is patched from the local DB (no scan)
+        # before it is served — a stale payload must never overwrite
+        # a newer mutation.
+        seq = _overview_mutation_seq()
+        if len(hit) >= 3 and hit[2] == seq:
+            return hit[1], False
+        state = _overview_patch_state()
+        patched = _patch_overview_payload(
+            hit[1], state, today_mm_date(), False, owner_key())
+        _OVERVIEW_FULL_CACHE[owner_key()] = [hit[0], patched, seq]
+        return patched, False
     payload, any_failed = _compute_overview_payload()
     if not any_failed:
-        _OVERVIEW_FULL_CACHE[owner_key()] = [now, payload]
+        _OVERVIEW_FULL_CACHE[owner_key()] = [
+            now, payload, _overview_mutation_seq()]
     return payload, any_failed
 
 
@@ -7508,15 +8108,15 @@ def api_key_overview():
     on ?check=1. The 60s cache + stale-on-failure rules from v6.2.12
     are unchanged; the scan itself lives in _compute_overview_payload."""
     if request.args.get("check") == "1":
-        cache = OVERVIEW_CACHE.get(owner_key())
-        if not cache:
+        ent = _overview_cache_entry()
+        if not ent:
             return jsonify({"ok": True, "stale": True,
                             "version": APP_VERSION})
         etag = hashlib.sha256(
-            json.dumps(cache[1], sort_keys=True,
+            json.dumps(ent[1], sort_keys=True,
                        ensure_ascii=False).encode()).hexdigest()[:16]
         return jsonify({"ok": True, "stale": False,
-                        "checked_at": cache[0],
+                        "checked_at": ent[0],
                         "version": APP_VERSION, "etag": etag})
     day_arg = request.args.get("day")
     if day_arg:
@@ -7532,21 +8132,38 @@ def api_key_overview():
         key = (owner_key(), day_arg)
         hit = _SOLD_DAY_CACHE.get(key)
         if hit and now - hit[0] < 60:
+            # v6.2.59 (item 2): a cached day response that lags the
+            # mutation sequence is patched from the local DB (today
+            # only — past days are never rewritten) before it is
+            # served; a past-day response is only re-stamped.
+            seq = _overview_mutation_seq()
+            if len(hit) < 3 or hit[2] != seq:
+                if day == today:
+                    state = _overview_patch_state()
+                    resp = _patch_day_response(
+                        hit[1], state, today, owner_key())
+                else:
+                    resp = hit[1]
+                _SOLD_DAY_CACHE[key] = [hit[0], resp, seq]
+                return jsonify(resp)
             return jsonify(hit[1])
         if day == today:
             # Today rides the main payload's 60s cache when fresh —
             # a ‹ › tap back to today never re-scans the backends.
-            main = OVERVIEW_CACHE.get(owner_key())
-            if main and now - main[0] < 60:
+            # v6.2.59 (item 2): the entry helper patches a
+            # mutation-lagging payload from the local DB first.
+            ent = _overview_cache_entry()
+            if ent:
+                main = ent[1]
                 resp = {"ok": True, "date": day_arg,
-                        "sold": main[1]["sold"],
+                        "sold": main["sold"],
                         "sold_by_owner": None, "partial": False,
                         # v6.2.30 (item 5): today rides the main
                         # payload, so its tvy rides along too — the
                         # main bar's Today/Yesterday, unchanged.
                         "today_vs_yesterday":
-                            main[1].get("today_vs_yesterday")}
-                if main[1].get("sold_by_owner"):
+                            main.get("today_vs_yesterday")}
+                if main.get("sold_by_owner"):
                     resp["sold_by_owner"] = {
                         o: {"date": d["date"], "buyers": d["buyers"],
                             "summary": d["summary"], "total": d["total"],
@@ -7556,7 +8173,7 @@ def api_key_overview():
                             # field — .get keeps old cached payloads
                             # working via the summary fallback).
                             "money": d.get("money")}
-                        for o, d in main[1]["sold_by_owner"].items()}
+                        for o, d in main["sold_by_owner"].items()}
                 # v6.2.31 (item 5): the caller's money for the viewed
                 # day, off the SAME day payload the box renders
                 # (reseller only — admin keeps the v6.2.30 shape,
@@ -7574,7 +8191,7 @@ def api_key_overview():
                     if _adm is not None:
                         resp["day_money_by_owner"] = _adm["by_owner"]
                         resp["day_money_total"] = _adm["total"]
-                _SOLD_DAY_CACHE[key] = [now, resp]
+                _SOLD_DAY_CACHE[key] = [now, resp, ent[2]]
                 return jsonify(resp)
         payload, any_failed = _compute_overview_payload()
         resp = {"ok": True, "date": day_arg,
@@ -7604,12 +8221,15 @@ def api_key_overview():
             if _adm is not None:
                 resp["day_money_by_owner"] = _adm["by_owner"]
                 resp["day_money_total"] = _adm["total"]
-        _SOLD_DAY_CACHE[key] = [now, resp]
+        _SOLD_DAY_CACHE[key] = [now, resp, _overview_mutation_seq()]
         return jsonify(resp)
     now = time.time()
-    cache = OVERVIEW_CACHE.get(owner_key())
-    if cache and now - cache[0] < 60:
-        return jsonify(cache[1])
+    # v6.2.59 (item 2): the entry helper serves a fresh cached
+    # payload — patched from the local DB when it lags a mutation —
+    # with no backend scan at all.
+    ent = _overview_cache_entry()
+    if ent:
+        return jsonify(ent[1])
     # v6.2.34 (item 3): the scan is shared with the on-demand
     # /api/key-overview/lists endpoint — one scan per 60s serves
     # both, and the full payload is cached for the lists endpoint.
@@ -7628,10 +8248,18 @@ def api_key_overview():
     # all counted 0 that round. Serve the previous payload instead;
     # only with no usable previous payload do we cache the fresh
     # partial.
+    # v6.2.59 (item 2): the previous payload is patched to the
+    # current mutation state first — a stale payload must never
+    # overwrite a newer mutation.
     prev = OVERVIEW_CACHE.get(owner_key())
     if any_failed and prev and now - prev[0] <= STALE_MAX_OVERVIEW:
-        return jsonify(prev[1])
-    OVERVIEW_CACHE[owner_key()] = [now, slim]
+        seq = _overview_mutation_seq()
+        state = _overview_patch_state()
+        patched = _patch_overview_payload(
+            prev[1], state, today_mm_date(), True, owner_key())
+        OVERVIEW_CACHE[owner_key()] = [prev[0], patched, seq]
+        return jsonify(patched)
+    OVERVIEW_CACHE[owner_key()] = [now, slim, _overview_mutation_seq()]
     return jsonify(slim)
 
 
@@ -7680,7 +8308,14 @@ def api_key_overview_lists():
     if any_failed:
         prev = _OVERVIEW_FULL_CACHE.get(owner_key())
         if prev and now - prev[0] <= STALE_MAX_OVERVIEW:
-            payload = prev[1]
+            # v6.2.59 (item 2): patch the stale full payload to the
+            # current mutation state before serving it.
+            seq = _overview_mutation_seq()
+            state = _overview_patch_state()
+            payload = _patch_overview_payload(
+                prev[1], state, today_mm_date(), False, owner_key())
+            _OVERVIEW_FULL_CACHE[owner_key()] = [
+                prev[0], payload, seq]
     if owner:
         bucket = (payload.get("by_owner") or {}).get(owner)
         if not bucket:
@@ -9345,6 +9980,19 @@ def api_add_vless_key(server_id):
     _audit("key_created", "VLESS key %s created (%dM)%s" % (
         name, months, " — credit" if is_credit else ""),
         target=name, server_id=server_id)
+    # v6.2.59 (item 2): stage a fresh sale dated today at once (the
+    # scan's own guards, as in the Outline route) and refresh the
+    # overview caches in place — the next fetch shows the key
+    # without a full scan.
+    _now = int(time.time())
+    _scan_months = months_for_duration(_now, exp_ts) if exp_ts else 0
+    if (not is_credit and not dont_count and exp_ts and _scan_months
+            and (exp_ts - _now) >= 15 * 86400
+            and not is_test_key(name)):
+        _stage_sale_today(server_id, name,
+                          current_user()["username"], _scan_months,
+                          _now, "vless", int(gb), actual_price or 0)
+    refresh_overview_after_mutation()
     return jsonify({"ok": True, "name": name, "links": links,
                     "link": links["primary"],
                     "expiry": exp_date.isoformat(), "expiry_ts": exp_ts,
@@ -9880,10 +10528,21 @@ def api_edit_vless_key(server_id, name):
     dont_count = None
     if "dont_count" in data:
         dont_count = bool(data.get("dont_count"))
+    # v6.2.59 (item 1): channel — TG/VIBER boxes in the Edit dialog,
+    # same rule as Add Key ('' = Facebook, 'tg', 'viber'). None when
+    # the caller did not send it (leave it).
+    channel = None
+    if "channel" in data:
+        channel = (data.get("channel") or "").strip().lower()
+        if channel not in ("", "tg", "viber"):
+            return jsonify({"ok": False,
+                            "error": "channel must be '', 'tg' or "
+                                     "'viber'"}), 400
     if (gb is None and new_date is None and new_name_base is None
             and new_time is None and new_full_name is None
             and months_param is None and actual_price is None
-            and credit is None and dont_count is None):
+            and credit is None and dont_count is None
+            and channel is None):
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
@@ -9923,7 +10582,8 @@ def api_edit_vless_key(server_id, name):
                                     months_param, actual_price, credit,
                                     _final_gb, rec.get("expiry") or 0,
                                     terms_changed=_terms_changed,
-                                    dont_count_param=dont_count)
+                                    dont_count_param=dont_count,
+                                    channel_param=channel)
     # v6.2.57 (item 4): a GB edit clears the carried lifetime
     # display (see the Outline edit above).
     if gb is not None:
@@ -9934,8 +10594,11 @@ def api_edit_vless_key(server_id, name):
             "DESC, id DESC LIMIT 1)",
             (server_id, new_name))
         get_db().commit()
-    invalidate_overview()  # v6.2.53: an edit can move a sale between
-    # owners (issuer) — never serve the 60s stale overview.
+    # v6.2.59 (item 2): an edit can move a sale between owners
+    # (issuer) — the overview caches are patched in place instead of
+    # cleared, so the next fetch shows the edit at once instead of
+    # waiting for a full scan.
+    refresh_overview_after_mutation()
     HEALTH_CACHE.pop(server_id, None)
     resp = _vless_action_response(new_name, rec, links)
     resp["old_name"] = name
@@ -9943,6 +10606,7 @@ def api_edit_vless_key(server_id, name):
     resp["price_ks"] = _edit_terms["price_ks"]
     resp["credit"] = _edit_terms["credit"]
     resp["dont_count"] = _edit_terms["dont_count"]
+    resp["channel"] = _edit_terms["channel"]
     _audit("key_edited", "VLESS key %s edited -> %s" % (name, new_name), target=new_name, server_id=server_id)
     return jsonify(resp)
 
