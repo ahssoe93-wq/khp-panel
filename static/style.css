@@ -2148,8 +2148,13 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
   background: #2563EB; color: #fff; border: 0; text-align: center;
   text-decoration: none; padding: 10px 6px; font-size: 15px;
   font-weight: 800; border-radius: 10px; }
-.back-refresh-row .refresh-btn { flex: none; background: transparent;
-  color: #38BDF8; border: 1px solid #38BDF8; border-radius: 10px;
+/* v6.2.60 (item 1): the Refresh box is a LIME SOLID box now —
+   Neon Lime #39FF14 (the same lime as the MY SERVERS subtitle,
+   v6.2.57), dark text #052e12 — NOT the regular panel green
+   #22c55e. Same size, position and re-fetch behaviour; the ghost
+   class is gone from the button in server.html. */
+.back-refresh-row .refresh-btn { flex: none; background: #39FF14;
+  color: #052e12; border: 0; border-radius: 10px;
   padding: 10px 14px; font-size: 15px; font-weight: 800; }
 
 /* ---- v6.2.25 (W2, items f/g/j/u) ---- */
