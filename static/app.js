@@ -290,16 +290,28 @@ function applyCredits(j) {
 // one-card, from /api/server-pins. PINS is the ordered pin list
 // (the order the user pinned them in); PIN_SET is its membership
 // set. A pinned server moves to the TOP of the expanded list AND
-// shows on the collapsed dashboard card, with a gold Sales Badge.
+// shows on the collapsed dashboard card, with a gold "sales"
+// word pill (v6.2.52 item 2 — the word only, never a count).
 // Pins are per login user, persisted server-side, never automatic
-// (no auto-pin). DEC_SALES is the current month's sales per
-// server id, from /api/server-december-sales — the badge count.
+// (no auto-pin).
+// v6.2.52 (item 3 — the pin-loss bug): TWO defects made pins
+// vanish on refresh. (a) applyPins trusted ANY payload — a 200
+// response with a body that is not JSON (api() then returns {})
+// or that lacks a pins array wiped PINS to [] and re-rendered
+// the card pin-less; now only a real pins ARRAY is applied, and
+// anything else keeps the last known set (same as a failed
+// fetch). (b) pins were never in the sessionStorage snapshot, so
+// the first render after ANY dashboard re-entry (reload, tab
+// swap, snapshot restore) painted with PINS=[] until the pins
+// fetch landed — now persistTabCache carries them and the
+// restore block below puts them back before the first render.
 let PINS = [], PIN_SET = new Set(), PINS_LOADED = false;
-let DEC_SALES = {}, DEC_SALES_LOADED = false;
 function applyPins(j) {
+  if (!j || !Array.isArray(j.pins)) return; // malformed: keep last known
   PINS_LOADED = true;
-  PINS = (j && j.pins) || [];
+  PINS = j.pins;
   PIN_SET = new Set(PINS);
+  try { scheduleTabCacheWrite(); } catch (e) { /* snapshot best-effort */ }
   if (document.getElementById('server-list')) renderServers();
 }
 async function loadPins() {
@@ -308,18 +320,6 @@ async function loadPins() {
     applyPins(j);
   } catch (e) { /* a failed pins fetch leaves the last known set */ }
   return PINS;
-}
-function applyDecemberSales(j) {
-  DEC_SALES_LOADED = true;
-  DEC_SALES = (j && j.sales) || {};
-  if (document.getElementById('server-list')) renderServers();
-}
-async function loadDecemberSales() {
-  try {
-    const j = await api('/api/server-december-sales');
-    applyDecemberSales(j);
-  } catch (e) { /* a failed fetch leaves the last known set */ }
-  return DEC_SALES;
 }
 // v6.2.25 (W4, r) + v6.2.26 (W5, items 17+18): the notices visible
 // to the caller ([] = none / not loaded). Each: {text, updated_at,
@@ -452,6 +452,15 @@ try {
     SUMMARY_DATE = _s.summaryDate || null;
     SUMMARY_OWNER = _s.summaryOwner || null;
     EXPANDED = new Set(_s.expanded || []);
+    // v6.2.52 (item 3): pins restore with the snapshot, so the
+    // first render after a reload/tab swap already shows them.
+    // (A snapshot written before v6.2.52 has no pins key — the
+    // pins fetch then fills them, as before.)
+    if (Array.isArray(_s.pins)) {
+      PINS = _s.pins;
+      PIN_SET = new Set(PINS);
+      PINS_LOADED = true;
+    }
     // v6.2.34 (fix): the snapshot carries the map (persistTabCache
     // stores expCounts) — a restored slimmed preview must not be
     // re-counted from its 5 rows. An old snapshot without it falls
@@ -501,6 +510,9 @@ function persistTabCache() {
       ovTvy: OV_TVY, ovTodayMoney: OV_TODAY_MONEY, // v6.2.28 (W1)
       summaryDate: SUMMARY_DATE, summaryOwner: SUMMARY_OWNER, // v6.2.29 (W2)
       expanded: [...EXPANDED],
+      pins: PINS, // v6.2.52 (item 3): pins survive a reload — the
+      // first render after a restore already has them, instead of
+      // painting pin-less until the pins fetch lands.
       // v6.2.34 (fix): the per-server expiring-count map — a
       // restored snapshot must not re-count the slimmed preview.
       expCounts: EXP_COUNTS});
@@ -558,6 +570,17 @@ function fmtGB(n) {
   if (!n) return '0 GB';
   return Math.round(n / 1073741824).toLocaleString('en-US') + ' GB';
 }
+function fmtGBBig(n) {
+  // v6.2.52 (item 7): the Server Usage line — GB below 1 TB,
+  // TB with 2 decimals above ("12.93 TB / 69.97 TB"). fmtGB
+  // itself stays GB-only: it is used on key cards and dashboard
+  // rows, where a TB switch would change surfaces nobody asked
+  // to change ("2,300 GB" on a key card stays "2,300 GB").
+  if (!n) return '0 GB';
+  const gb = n / 1073741824;
+  if (gb < 1024) return Math.round(gb).toLocaleString('en-US') + ' GB';
+  return (n / 1099511627776).toFixed(2) + ' TB';
+}
 function fmtTime(ts) {
   if (!ts) return 'never';
   return new Date(ts * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
@@ -606,7 +629,6 @@ async function loadDashboard(force) {
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const creditsP = api('/api/credits').catch(() => null); // v6.2.49 (item 4)
     const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
-    const decP = loadDecemberSales().catch(() => null); // v6.2.51 (item 7)
     const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const sj = await api('/api/servers');
@@ -661,16 +683,15 @@ async function loadDashboard(force) {
     // first load, not only on the next refresh.
     const cj = await creditsP;
     if (cj) applyCredits(cj);
-    // v6.2.51 (item 7): pins + December sales landed in parallel
-    // too — apply them so the SERVERS card shows pinned rows and
-    // Sales Badges on the first load, not only on the next refresh.
+    // v6.2.51 (item 7): pins landed in parallel too — apply
+    // them so the SERVERS card shows pinned rows on the first
+    // load, not only on the next refresh.
     await pinsP;
-    await decP;
     // v6.2.26 (item 4): a Main Back landing collapses every dashboard
     // section (consumes the one-shot flag; also finalizes the
     // collapse now that SERVERS is fresh — see
     // maybeCollapseAllDashboard).
-    if (typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard();
+    if (typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard(true);
     renderServers(); // v6.2.34 (W2, item 2): THE one render of the load.
     snapshotTab('/dashboard');
     // v6.2.20 (item f): a return from a SALE server lands on the
@@ -678,7 +699,7 @@ async function loadDashboard(force) {
     if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
     // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
     // card (consumes the one-shot flag set by backToServersFromServer).
-    if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard();
+    if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard(true);
     // v6.2.26 (W5, item 16): a return from the Settings ‹ Back
     // button lands at the dashboard BOTTOM (Settings pill spot).
     maybeScrollSettingsBack();
@@ -705,7 +726,6 @@ async function refreshDashboardQuiet() {
     const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
     const creditsP = api('/api/credits').catch(() => null); // v6.2.49 (item 4)
     const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
-    const decP = loadDecemberSales().catch(() => null); // v6.2.51 (item 7)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const h = await healthP;
     if (h) {
@@ -732,7 +752,6 @@ async function refreshDashboardQuiet() {
     const cj2 = await creditsP; // v6.2.49 (item 4): same, for credits
     if (cj2) applyCredits(cj2);
     await pinsP; // v6.2.51 (item 7): same, for pins
-    await decP; // v6.2.51 (item 7): same, for December sales
     await noticeP; // v6.2.25 (W4, r): a new/edited notice shows up within 60s
     await labelsP; // v6.2.34 (W2, item 2): rows carry the caller's own names
     renderServers(); // v6.2.34 (W2, item 2): THE one render of the tick.
@@ -889,6 +908,7 @@ async function refreshServerKeys(btn) {
     const dot = document.getElementById('srv-dot');
     if (dot) dot.className = 'dot on';
     renderClients();
+    renderServerUsage(); // v6.2.52 (item 7)
     toast('Keys refreshed');
   } catch (e) { toast('Refresh failed: ' + e.message); }
   if (b) b.disabled = false;
@@ -4505,12 +4525,14 @@ function renderServersByOwner(el, list, f) {
    reseller's own dashboard — the card key is that, or 'own' for
    the reseller case. Collapsed: title + totals subtitle + the
    PINNED rows only. Expanded: ALL servers FLAT (no country
-   grouping), 60px rows (pin | flag | name | [gold Sales Badge] |
+   grouping), 60px rows (pin | flag | name | [gold "sales" pill] |
    N keys | online dot). Pinned rows move to the TOP of the
    expanded list, in pin order. The pin state is MANUAL, per user,
    server-side (user_server_pins); NO auto-pin, NO "MAIN" label.
-   The badge ("N sales") is the server's current-month sales from
-   the panel's own ledger — only on pinned servers. */
+   v6.2.52 (item 2): the pill is the word "sales" only — the
+   count badge is gone. (item 4) the title is "MY SERVERS".
+   (item 8) the collapsed hint is tappable — it expands the card.
+   (item 1) expanding scrolls the list into view. */
 function serversCardKey(keyPrefix) {
   return keyPrefix || 'own';
 }
@@ -4573,11 +4595,11 @@ function serversCardRowHtml(s, showPin) {
   const h = HEALTH[s.id] || {};
   const online = h.online === true;
   const pinned = PIN_SET.has(s.id);
-  // The gold Sales Badge ("N sales") ONLY on a pinned server —
-  // and only once the December-sales feed has landed (no badge
-  // before that, never a fake 0).
-  const badge = (pinned && DEC_SALES_LOADED) ?
-    '<span class="sale-badge">' + (DEC_SALES[String(s.id)] || 0) + ' sales</span>' : '';
+  // v6.2.52 (item 2): the gold pill on a pinned server is the
+  // WORD "sales" ONLY — no number. The count badge ("N sales")
+  // is gone: "sales" is NOT the sold-key count; a pinned server
+  // is one he will sell from TODAY, and the pill marks it.
+  const badge = pinned ? '<span class="sale-badge">sales</span>' : '';
   const keys = (h.clients != null) ?
     '<span class="servers-keys">' + h.clients.toLocaleString('en-US') + ' keys</span>' : '';
   // The pin button shows ONLY in the expanded list (the approved
@@ -4603,14 +4625,47 @@ function serversCardHtml(servers, f, keyPrefix) {
   const k = esc(key).replace(/'/g, "\\'");
   let html = '<div class="servers-card" data-servers-key="' + esc(key) + '">' +
     '<div class="servers-head" onclick="toggleServersCard(\'' + k + '\')">' +
-    '<div class="servers-head-row"><span class="servers-title">SERVERS</span>' +
+    '<div class="servers-head-row"><span class="servers-title">MY SERVERS</span>' +
     '<span class="servers-chev">' + chev + '</span></div>' +
     '<div class="servers-sub">' + serversCardSub(servers) + '</div></div>';
   if (shown.length) html += '<div class="servers-list">' + shown.map(s => serversCardRowHtml(s, open)).join('') + '</div>';
   // The hint (the approved samples): collapsed — how to see them
-  // all; expanded — how to pin.
-  html += '<div class="servers-hint">' + (open ? 'Tap the pin to pin a server' : 'Tap ▼ to see all ' + servers.length + ' servers') + '</div>';
+  // all; expanded — how to pin. v6.2.52 (item 8): the collapsed
+  // hint is TAPPABLE — it expands the card, exactly like the
+  // header/chevron (the user found it did nothing when tapped).
+  // The expanded hint stays an instruction, not a button.
+  html += open ? '<div class="servers-hint">Tap the pin to pin a server</div>'
+    : '<div class="servers-hint servers-hint-tap" onclick="toggleServersCard(\'' + k + '\')">Tap ▼ to see all ' + servers.length + ' servers</div>';
   return html + '</div>';
+}
+function scrollServersCardIntoView(key) {
+  // v6.2.52 (items 1 + 6): land on the SERVERS card FULLY IN
+  // VIEW — the card's top at the viewport top, never the page top
+  // with the card cut off. key = the card key ('own',
+  // 'owner:admin', 'owner:<owner>'); with no key, the first card
+  // in the DOM (the reseller's own card, or the admin's MINE
+  // card). When the card itself is not rendered (its owner group
+  // is collapsed), the group's header is the anchor — the card
+  // sits directly under it, one tap away. Returns false only
+  // when nothing to land on is in the DOM.
+  let head = null;
+  try {
+    if (key) {
+      head = document.querySelector('.servers-card[data-servers-key="' + key + '"]')
+        || document.querySelector('.group-h[data-group="' + key + '"]')
+        || document.querySelector('.person-h[data-group="' + key + '"]');
+    } else {
+      head = document.querySelector('.servers-card')
+        || document.querySelector('.group-h[data-group="owner:admin"]');
+    }
+  } catch (e) { head = null; }
+  if (!head) return false;
+  try {
+    if (head.scrollIntoView) head.scrollIntoView({block: 'start'});
+  } catch (e) {
+    try { head.scrollIntoView(); } catch (e2) { return false; }
+  }
+  return true;
 }
 function toggleServersCard(key) {
   // One open SERVERS card at a time (the same accordion rule as
@@ -4623,6 +4678,11 @@ function toggleServersCard(key) {
     else localStorage.setItem('khp_servers_' + BODY_USER + '_open', key);
   } catch (e) {}
   renderServers();
+  // v6.2.52 (item 1): expanding must show the list SCROLLED INTO
+  // VIEW (the full list filling the screen), not the card expanded
+  // with the page stuck at the top showing only a couple of rows.
+  // Scroll AFTER the re-render (innerHTML was just replaced).
+  if (!wasOpen) scrollServersCardIntoView(key);
   snapshotTab('/dashboard');
 }
 async function togglePin(serverId, ev) {
@@ -4632,6 +4692,9 @@ async function togglePin(serverId, ev) {
       {method: 'POST', headers: {'Content-Type': 'application/json'},
        body: JSON.stringify({server_id: serverId})});
     if (j && j.pins) { PINS = j.pins; PIN_SET = new Set(PINS); PINS_LOADED = true; }
+    // v6.2.52 (item 3): a pin/unpin is captured in the snapshot
+    // at once, so a refresh right after pinning still shows it.
+    try { scheduleTabCacheWrite(); } catch (e) { /* best-effort */ }
     // No toast on success — the pin fills lime at once, which IS
     // the feedback; a toast would be noise on every tap.
     renderServers();
@@ -5132,33 +5195,34 @@ function serversCardKeyFor(owner) {
   if (!owner || owner === 'admin') return 'owner:admin';
   return 'owner:' + owner;
 }
-function maybeOpenServersCard() {
-  // v6.2.51 (item 9): the Back-to-Servers landing — consume the
-  // one-shot flag set by backToServersFromServer and open that
-  // SERVERS card (plus its owner/channel ancestors), then scroll
-  // to it. Mirrors maybeReturnToServerGroup, which the country
-  // accordion used.
+function maybeOpenServersCard(final) {
+  // v6.2.51 (item 9) + v6.2.52 (item 6): the Back-to-Servers
+  // landing — consume the one-shot flag set by
+  // backToServersFromServer and open that SERVERS card (plus its
+  // owner/channel ancestors), then scroll to it. Mirrors
+  // maybeReturnToServerGroup, which the country accordion used.
+  // The flag is consumed ONLY once the card is actually found
+  // and scrolled to: the swapMain call runs before the dashboard
+  // data has loaded (the card may not be in the DOM yet), and
+  // consuming there lost the scroll — the picture-3 landing
+  // (page at the top, card cut off). A failed non-final attempt
+  // leaves the flag for the loadDashboard call, which is the
+  // final attempt (final=true consumes it either way, so a flag
+  // for a deleted server can never linger past one load).
   let key = null;
   try {
     if (typeof sessionStorage === 'undefined') return false;
     key = sessionStorage.getItem('khp_servers_open');
     if (!key) return false;
-    sessionStorage.removeItem('khp_servers_open');
   } catch (e) { return false; }
   closeAllDashboardSectionsExcept('servers', key);
   try { if (typeof persistTabCache === 'function') persistTabCache(); } catch (e) {}
   if (typeof renderServers === 'function') renderServers();
-  let head = null;
-  try {
-    head = document.querySelector('.servers-card[data-servers-key="' + key + '"]');
-  } catch (e) { return false; }
-  if (!head) return false;
-  try {
-    if (head.scrollIntoView) head.scrollIntoView({block: 'start'});
-  } catch (e) {
-    try { head.scrollIntoView(); } catch (e2) { /* scroll is best-effort */ }
+  const ok = scrollServersCardIntoView(key);
+  if (ok || final) {
+    try { sessionStorage.removeItem('khp_servers_open'); } catch (e) {}
   }
-  return true;
+  return ok;
 }
 /* v6.2.26 (item 4): the top MAIN "‹ Back" button (C -> A).
    Clears the expanded cards, DROPS the return-memory flags (this
@@ -5391,7 +5455,7 @@ function resetDashboardCollapseState() {
    to the very top. Returns true only when it landed; a normal
    dashboard arrival finds no flag and this is a no-op — the
    return-memory landing (maybeReturnToServerGroup) is untouched. */
-function maybeCollapseAllDashboard() {
+function maybeCollapseAllDashboard(final) {
   let pending = false;
   try { pending = MAIN_BACK_PENDING === true; } catch (e) {}
   try {
@@ -5399,10 +5463,6 @@ function maybeCollapseAllDashboard() {
         sessionStorage.getItem('khp_main_back_landing')) pending = true;
   } catch (e) {}
   if (!pending) return false;
-  MAIN_BACK_PENDING = false;
-  try {
-    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('khp_main_back_landing');
-  } catch (e) {}
   collapseAllDashboardSections();
   try {
     if (typeof renderServers === 'function' && document.getElementById('server-list')) renderServers();
@@ -5411,8 +5471,25 @@ function maybeCollapseAllDashboard() {
   try { if (typeof renderTodayMoneyBox === 'function') renderTodayMoneyBox(); } catch (e) {}
   try { if (typeof renderSoldKeyBox === 'function') renderSoldKeyBox(); } catch (e) {}
   try { if (typeof renderOver90Strip === 'function') renderOver90Strip(); } catch (e) {}
-  try { window.scrollTo(0, 0); } catch (e) {}
-  return true;
+  // v6.2.52 (item 6): a Main Back landing must land with the
+  // SERVERS card FULLY IN VIEW (his picture 2), never at the page
+  // top with the card cut off (picture 3). The old scrollTo(0, 0)
+  // here did exactly the picture-3 landing. The card is closed
+  // here (all sections collapsed) but still rendered for a
+  // reseller; for the admin the MINE group header is the anchor
+  // (the card itself is hidden while the group is closed — one
+  // tap opens it). Like maybeOpenServersCard, the flag is
+  // consumed only once the scroll lands; a failed non-final
+  // attempt leaves it for the loadDashboard call (final=true
+  // consumes it either way).
+  const ok = scrollServersCardIntoView();
+  if (ok || final) {
+    MAIN_BACK_PENDING = false;
+    try {
+      if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('khp_main_back_landing');
+    } catch (e) {}
+  }
+  return ok;
 }
 function salesBoxInner(title, rowsHtml, open, key, canManage, emptyText) {
   // Shared bar + list for the owner box and the TOTAL box.
@@ -6897,6 +6974,7 @@ async function silentReloadServer(serverId) {
       ALL_CLIENTS = j.clients;
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
       renderClients();
+      renderServerUsage(); // v6.2.52 (item 7)
       // v6.1.5: the list is MERGED, so one re-fetch covers both
       // protocols — no separate VLESS sync any more.
     } else if (document.getElementById('server-list')) {
@@ -7072,6 +7150,30 @@ function selectedTier(containerId) {
   return b ? {months: parseInt(b.dataset.m, 10),
               gb: parseFloat(b.dataset.gb)} : null;
 }
+/* v6.2.52 (item 7): the "Server Usage" line on the server page
+   header — "Server Usage: <used> / <limits>", right-aligned under
+   the "SG • 3X-UI • N clients" line. The numbers are the SAME
+   sums the health scan reports (used vs sum of clients' GB
+   limits — see panels.py health(): sum of merged clients'
+   used/limit), computed here from the clients payload the page
+   already fetched, so no extra scan runs. No clients, or no
+   usage and no limits at all: the line is hidden, never a fake
+   number. Works for 3X-UI and Marzban alike (both payloads
+   carry used/limit per client). */
+function renderServerUsage() {
+  const el = document.getElementById('srv-usage');
+  if (!el) return;
+  const clients = (typeof ALL_CLIENTS !== 'undefined' && ALL_CLIENTS) || [];
+  let used = 0, limit = 0;
+  clients.forEach(c => { used += (c.used || 0); limit += (c.limit || 0); });
+  if (!clients.length || (!used && !limit)) {
+    el.style.display = 'none';
+    el.textContent = '';
+    return;
+  }
+  el.textContent = 'Server Usage: ' + fmtGBBig(used) + ' / ' + fmtGBBig(limit);
+  el.style.display = '';
+}
 async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   bindClientListTap(); // v6.2.49 (items 3 + 8): instant 1-tap Show/Hide
@@ -7118,6 +7220,7 @@ async function loadServerPage() {
     const hk = new URLSearchParams(location.search).get('key');
     if (hk) { HIGHLIGHT_NAME = hk; HIGHLIGHT_SCROLLED = false; }
     renderClients();
+    renderServerUsage(); // v6.2.52 (item 7)
     // v6: VLESS section (3X-UI only) — shown when the server has a
     // VLESS inbound; the Add Key modal gets the Outline/VLESS switch.
     if (j.vless && j.vless.length) {
@@ -7130,6 +7233,10 @@ async function loadServerPage() {
   } catch (e) {
     document.getElementById('srv-status').textContent = 'offline — ' + e.message;
     document.getElementById('srv-dot').className = 'dot off';
+    // v6.2.52 (item 7): no client data — the usage line is
+    // hidden, never a stale or fake number.
+    const su = document.getElementById('srv-usage');
+    if (su) { su.style.display = 'none'; su.textContent = ''; }
     document.getElementById('client-list').innerHTML =
       '<div class="error">Could not load keys: ' + esc(e.message) + '</div>';
   }
@@ -8551,7 +8658,7 @@ function initDashboardSmart() {
     if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
     // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
     // card (consumes the one-shot flag set by backToServersFromServer).
-    if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard();
+    if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard(true);
   } else {
     initDashboard();
     fillLastChecked(); // v6.2.49 (item 2): fresh-load entry
@@ -8638,11 +8745,11 @@ function swapMain(url, data, push) {
   // v6.2.26 (item 4): a Main Back landing collapses every dashboard
   // section (consumes the one-shot flag set by mainBackFromServer);
   // a normal arrival finds no flag and this is a no-op.
-  if (url === '/dashboard' && typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard();
+  if (url === '/dashboard' && typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard(false);
   // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
   // card (consumes the one-shot flag set by backToServersFromServer);
   // a normal arrival finds no flag and this is a no-op.
-  if (url === '/dashboard' && typeof maybeOpenServersCard === 'function') maybeOpenServersCard();
+  if (url === '/dashboard' && typeof maybeOpenServersCard === 'function') maybeOpenServersCard(false);
   return true;
 }
 async function goTab(url, push) {
