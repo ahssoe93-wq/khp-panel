@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.51"
+APP_VERSION = "6.2.52"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4180,37 +4180,12 @@ def api_server_pins_toggle():
     return jsonify({"ok": True, "pinned": pinned, "pins": pins})
 
 
-@app.route("/api/server-december-sales")
-@login_required
-def api_server_december_sales():
-    """v6.2.51 (item 7): this month's sales per visible server —
-    the gold Sales Badge count ("N sales") on pinned servers.
-    Reads the panel's own record: frozen sold_ledger for the
-    month so far (up to yesterday) plus today's staged sold_stage
-    rows. In December that IS the December sales; in any other
-    month it is that month's sales (the badge always shows the
-    current selling month). A server with no sales returns 0,
-    never a missing key."""
-    today = today_mm_date()
-    month_start = date(today.year, today.month, 1).isoformat()
-    today_iso = today.isoformat()
-    db = get_db()
-    out = {}
-    for s in list_servers():
-        n = db.execute(
-            "SELECT COUNT(*) FROM sold_ledger WHERE server_id=? "
-            "AND owner=? AND sale_date>=? AND sale_date<?",
-            (s["id"], s["owner"], month_start,
-             today_iso)).fetchone()[0]
-        n += db.execute(
-            "SELECT COUNT(*) FROM sold_stage WHERE server_id=? "
-            "AND owner=? AND sale_date=?",
-            (s["id"], s["owner"], today_iso)).fetchone()[0]
-        out[str(s["id"])] = n
-    return jsonify({"ok": True, "month": month_start[:7],
-                    "sales": out})
-
-
+# v6.2.52 (item 2): /api/server-december-sales is GONE — the
+# "N sales" count badge is removed (the user corrected the
+# meaning: "sales" is NOT the sold-key count; pinned servers are
+# the ones he will sell from today, marked with a gold "sales"
+# word pill, no number, rendered by the frontend alone). No
+# caller remains; the ledger queries are deleted with it.
 def _today_sales_ids_from(data):
     """Validated server ids from a POST body: ints only, deduped,
     capped at 100 (a reseller owns at most 14 servers today)."""
