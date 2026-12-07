@@ -7468,14 +7468,10 @@ async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   bindClientListTap(); // v6.2.49 (items 3 + 8): instant 1-tap Show/Hide
   bindFloatingRefresh(); // v6.2.49 (item 8): lime refresh button
-  // v6.2.49 (item 9): the Actual price box re-prefills when the
-  // tier or the protocol changes (only while the user has not
-  // typed their own price — see prefillAddPrice).
-  const am = document.getElementById('add-months');
-  if (am) am.addEventListener('click', () => prefillAddPrice());
-  const ap = document.getElementById('add-proto');
-  if (ap) ap.addEventListener('click', () =>
-    setTimeout(() => prefillAddPrice(), 0));
+  // v6.2.60 (item 2): the Actual price pre-fill is GONE — a
+  // Preset pick leaves ALL custom fields empty (blank = the
+  // preset's values, see submitAddKey). No listener refills the
+  // price on a tier/protocol change any more.
   // v6.2.58 (item 6): the custom date is typed day-first.
   bindDMYInput(document.getElementById('add-date'));
   // v6.2.59 (item 3): the calendar popup on the date field.
@@ -8611,8 +8607,10 @@ function openAddKey() {
   document.getElementById('add-result').style.display = 'none';
   const xw = document.getElementById('add-result-xhttp-wrap');
   if (xw) xw.style.display = 'none';
-  // v6.2.49 (items 4 + 9 + 10): fresh form — credit off, price
-  // pre-filled from the preset, guard dialog hidden.
+  // v6.2.49 (items 4 + 10): fresh form — credit off, guard dialog
+  // hidden. v6.2.60 (item 2): the Actual price box is left EMPTY
+  // (blank = the preset price — the sale still records it); the
+  // v6.2.49 pre-fill is gone, so nothing refills it here.
   const gd = document.getElementById('add-guard');
   if (gd) gd.style.display = 'none';
   const cb = document.getElementById('add-credit');
@@ -8630,8 +8628,6 @@ function openAddKey() {
   if (tm) tm.value = '';
   const pe = document.getElementById('add-price');
   if (pe) pe.value = '';
-  ADD_PRICE_PREFILLED = null;
-  prefillAddPrice();
   document.getElementById('add-modal').classList.add('open');
   document.getElementById('add-name').focus();
 }
@@ -8639,33 +8635,20 @@ function closeAddKey() {
   calClose();
   document.getElementById('add-modal').classList.remove('open');
 }
-/* v6.2.49 (item 9): the Actual price box pre-fill — the selected
-   tier's preset price. Refilled when the tier/protocol changes,
-   but ONLY while the user has not typed their own price (a custom
-   price is never overwritten by a tier switch). */
-let ADD_PRICE_PREFILLED = null;
-function presetPriceForAdd() {
-  const tier = selectedTier('add-months');
-  if (!tier || !MY_PRESETS) return null;
-  const tiers = MY_PRESETS[currentAddProto()] || [];
-  const t = tiers.find(x => x.months === tier.months && x.gb === tier.gb);
-  return t ? t.price : null;
-}
-function prefillAddPrice() {
-  const el = document.getElementById('add-price');
-  if (!el) return;
-  const price = presetPriceForAdd();
-  if (price === null) return;
-  const cur = (el.value || '').trim();
-  if (cur === '' || cur === String(ADD_PRICE_PREFILLED)) {
-    el.value = price;
-    ADD_PRICE_PREFILLED = price;
-  }
-}
-/* v6.2.53 (item 1): the Edit dialog's Actual price pre-fill — the
-   same rule as prefillAddPrice (the selected tier's preset price,
-   refilled on a tier change only while the user has not typed their
-   own price). EDIT_PROTO is the dialog's protocol (outline/vless),
+/* v6.2.60 (item 2): the v6.2.49 (item 9) Actual price pre-fill
+   is REMOVED — presetPriceForAdd / prefillAddPrice /
+   ADD_PRICE_PREFILLED are gone. A Preset pick leaves the Actual
+   price box EMPTY (blank = the preset price, the backend falls
+   back to the tier price — see api_add_key); the field becomes
+   "active" only when the user types a price. The Edit dialog's
+   own pre-fill (prefillEditPrice — the key's EXISTING values) is
+   untouched. */
+/* v6.2.53 (item 1): the Edit dialog's Actual price pre-fill —
+   the selected tier's preset price, refilled on a tier change
+   only while the user has not typed their own price. (The Add
+   dialog's equivalent was removed in v6.2.60 item 2; Edit keeps
+   it because Edit shows the key's EXISTING values.)
+   EDIT_PROTO is the dialog's protocol (outline/vless),
    set by openEditModal. */
 let EDIT_PRICE_PREFILLED = null;
 let EDIT_PROTO = 'outline';
