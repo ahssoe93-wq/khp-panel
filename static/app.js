@@ -6997,7 +6997,7 @@ async function silentReloadServer(serverId) {
   } catch (e) { /* ignore — local rows already show the result */ }
 }
 function applyKeyPatch(serverId, oldName, patch, skipRender) {
-  // patch: {name?, expiry?, expiry_h?, gb?, limit?, used?, enable?, status?, created_at?, remove?}
+  // patch: {name?, expiry?, expiry_h?, gb?, limit?, used?, enable?, status?, created_at?, channel?, remove?}
   // skipRender (v6.1.2): the expired-section bulk delete patches many
   // keys at once and re-renders once itself — per-key re-renders would
   // rebuild the whole dashboard list for every deleted key.
@@ -7025,6 +7025,9 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
         if (patch.enable != null) c.enable = patch.enable;
         if (patch.status) c.status = patch.status;
         if (patch.created_at != null) c.created_at = patch.created_at;
+        // v6.2.59 (item 1): a channel change re-renders the TG/VB
+        // pill on the key card at once.
+        if (patch.channel != null) c.channel = patch.channel;
         // v6.2.18 (item 1): a renewal lights the New badge at once.
         if (patch.is_new != null) c.is_new = patch.is_new;
       }
@@ -7209,6 +7212,153 @@ function bindDMYInput(el) {
   if (!el) return;
   el.addEventListener('input', () => formatDMYInput(el));
 }
+/* v6.2.59 (item 3): the calendar is BACK, day-first. A native
+   <input type="date"> follows the phone/browser locale and showed
+   month-first (that is why v6.2.58 replaced it with a typed box),
+   so this is a small custom popup: a plain month grid, the header
+   and the filled value always DD / MM / YYYY. Picking a day fills
+   the text field ("dd / mm / yyyy") and fires input + change on
+   it, so the typed-date path (parseDMY) and the preset-green-off
+   wiring (bindPresetCustomFields) see exactly what typing would.
+   The time field stays a native <input type="time"> (HH:MM — no
+   locale order to get wrong). */
+const CAL_MONTHS = ['January', 'February', 'March', 'April', 'May',
+  'June', 'July', 'August', 'September', 'October', 'November',
+  'December'];
+const CAL_DOW = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+let CAL_POP = null, CAL_INPUT = null, CAL_VIEW = null,
+    CAL_OUTSIDE_BOUND = false;
+function calEnsureStyles() {
+  if (document.getElementById('cal-pop-css')) return;
+  const st = document.createElement('style');
+  st.id = 'cal-pop-css';
+  st.textContent = [
+    '.cal-wrap{position:relative;display:flex;gap:8px}',
+    '.cal-wrap>input{flex:1;min-width:0}',
+    '.cal-btn{flex:none;width:46px;border:1px solid var(--border);background:var(--surface2);color:var(--text);border-radius:10px;font-size:20px;line-height:1;cursor:pointer}',
+    '.cal-pop{position:absolute;top:calc(100% + 6px);left:0;z-index:80;width:308px;max-width:100%;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px;box-shadow:0 10px 28px rgba(0,0,0,.45);box-sizing:border-box}',
+    '.cal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}',
+    '.cal-head b{font-size:15px;color:var(--text)}',
+    '.cal-nav{background:var(--surface2);border:1px solid var(--border);color:var(--text);border-radius:8px;width:32px;height:32px;font-size:16px;line-height:1;cursor:pointer}',
+    '.cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px}',
+    '.cal-dow{font-size:11px;color:var(--muted);text-align:center;padding:4px 0;font-weight:700}',
+    '.cal-day{background:transparent;border:1px solid transparent;color:var(--text);border-radius:8px;height:36px;font-size:14px;cursor:pointer;padding:0}',
+    '.cal-day.today{border-color:var(--emerald)}',
+    '.cal-day.sel{background:var(--emerald);color:#052e12;font-weight:700;border-color:var(--emerald)}',
+  ].join('\n');
+  document.head.appendChild(st);
+}
+function calMonthGrid(year, month) {
+  // month: 0-based. Weeks start Sunday; a cell is a day number or null.
+  const first = new Date(year, month, 1).getDay();
+  const days = new Date(year, month + 1, 0).getDate();
+  const weeks = [];
+  let week = [];
+  for (let i = 0; i < first; i++) week.push(null);
+  for (let d = 1; d <= days; d++) {
+    week.push(d);
+    if (week.length === 7) { weeks.push(week); week = []; }
+  }
+  if (week.length) {
+    while (week.length < 7) week.push(null);
+    weeks.push(week);
+  }
+  return weeks;
+}
+function calSetDate(inputEl, y, m, d) {
+  // m: 0-based. Fills "dd / mm / yyyy" (day-first, never mm/dd)
+  // and notifies listeners, like typing would.
+  if (!inputEl) return;
+  const iso = y + '-' + String(m + 1).padStart(2, '0') + '-' +
+              String(d).padStart(2, '0');
+  inputEl.value = isoToDMY(iso);
+  inputEl.dispatchEvent(new Event('input', {bubbles: true}));
+  inputEl.dispatchEvent(new Event('change', {bubbles: true}));
+}
+function calClose() {
+  if (CAL_POP) CAL_POP.remove();
+  CAL_POP = null; CAL_INPUT = null; CAL_VIEW = null;
+}
+function calIsOpen() {
+  return !!(CAL_POP && CAL_POP.isConnected);
+}
+function calRender() {
+  if (!CAL_POP || !CAL_VIEW) return;
+  const y = CAL_VIEW.y, m = CAL_VIEW.m;
+  const today = new Date();
+  const selIso = CAL_INPUT ? parseDMY(CAL_INPUT.value || '') : '';
+  const sel = selIso ? {y: +selIso.slice(0, 4), m: +selIso.slice(5, 7) - 1,
+                        d: +selIso.slice(8, 10)} : null;
+  let h = '<div class="cal-head">' +
+    '<button type="button" class="cal-nav" data-nav="-1" aria-label="Previous month">‹</button>' +
+    '<b>' + CAL_MONTHS[m] + ' ' + y + '</b>' +
+    '<button type="button" class="cal-nav" data-nav="1" aria-label="Next month">›</button></div>' +
+    '<div class="cal-grid">' +
+    CAL_DOW.map(d => '<span class="cal-dow">' + d + '</span>').join('');
+  calMonthGrid(y, m).forEach(week => {
+    week.forEach(d => {
+      if (d == null) { h += '<span></span>'; return; }
+      const cls = ['cal-day'];
+      if (d === today.getDate() && m === today.getMonth() &&
+          y === today.getFullYear()) cls.push('today');
+      if (sel && sel.y === y && sel.m === m && sel.d === d) cls.push('sel');
+      h += '<button type="button" class="' + cls.join(' ') +
+           '" data-day="' + d + '">' + d + '</button>';
+    });
+  });
+  h += '</div>';
+  CAL_POP.innerHTML = h;
+  CAL_POP.querySelectorAll('.cal-nav').forEach(b =>
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const nm = new Date(y, m + parseInt(b.dataset.nav, 10), 1);
+      CAL_VIEW = {y: nm.getFullYear(), m: nm.getMonth()};
+      calRender();
+    }));
+  CAL_POP.querySelectorAll('.cal-day').forEach(b =>
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      calSetDate(CAL_INPUT, y, m, parseInt(b.dataset.day, 10));
+      calClose();
+    }));
+}
+function calOpen(inputEl) {
+  calEnsureStyles();
+  if (!inputEl) return;
+  if (calIsOpen() && CAL_INPUT === inputEl) { calClose(); return; }
+  calClose();
+  const wrap = (inputEl.closest && inputEl.closest('.cal-wrap')) ||
+               inputEl.parentElement;
+  const pop = document.createElement('div');
+  pop.className = 'cal-pop';
+  (wrap || document.body).appendChild(pop);
+  CAL_POP = pop; CAL_INPUT = inputEl;
+  const iso = parseDMY(inputEl.value || '');
+  const base = iso ? new Date(+iso.slice(0, 4), +iso.slice(5, 7) - 1, 1)
+                   : new Date();
+  CAL_VIEW = {y: base.getFullYear(), m: base.getMonth()};
+  calRender();
+  if (!CAL_OUTSIDE_BOUND) {
+    CAL_OUTSIDE_BOUND = true;
+    document.addEventListener('click', (ev) => {
+      if (!calIsOpen()) return;
+      if (CAL_POP.contains(ev.target)) return;
+      const w = CAL_INPUT && CAL_INPUT.closest &&
+                CAL_INPUT.closest('.cal-wrap');
+      if (w && w.contains(ev.target)) return;
+      calClose();
+    });
+  }
+}
+function bindCalPicker(inputId, btnId) {
+  const btn = document.getElementById(btnId);
+  const input = document.getElementById(inputId);
+  if (!btn || !input) return;
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    calOpen(input);
+  });
+}
 /* v6.2.58 (item 7): preset green goes OFF when a custom field is
    touched. Focus/tap on ANY custom field (price / GB / date)
    clears the green from ALL preset boxes in that dialog at once;
@@ -7328,6 +7478,8 @@ async function loadServerPage() {
     setTimeout(() => prefillAddPrice(), 0));
   // v6.2.58 (item 6): the custom date is typed day-first.
   bindDMYInput(document.getElementById('add-date'));
+  // v6.2.59 (item 3): the calendar popup on the date field.
+  bindCalPicker('add-date', 'add-cal-btn');
   // v6.2.58 (item 7): focus on any custom field turns the preset
   // green off; green returns when all customs are back at preset.
   bindPresetCustomFields('add-months',
@@ -8216,6 +8368,7 @@ function baseNameOf(name) {
   return (name || '').replace(/__\d{1,2}[_-]\d{1,2}[-_]\d{4}$/, '');
 }
 function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
+  calClose();
   let gbVal = gbPrefill, dateVal = datePrefill;
   // v6.2.5: the Edit box holds the FULL key name (item 7) — it
   // needs the record, so look it up whenever it is around.
@@ -8247,7 +8400,14 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
       '<button type="button" onclick="document.getElementById(\'edit-gb\').value=' + gb + '">' + gb + ' GB</button>'
     ).join('') + '</div>' +
     '<label>Custom expiry date</label>' +
+    // v6.2.59 (item 3): the calendar is back, day-first — same
+    // custom popup as Add Key (see calOpen); typing still works.
+    '<div class="cal-wrap">' +
     '<input id="edit-date" type="text" inputmode="numeric" placeholder="dd / mm / yyyy" autocomplete="off" value="' + isoToDMY(dateVal) + '">' +
+    '<button type="button" class="cal-btn" id="edit-cal-btn" aria-label="Open calendar">📅</button>' +
+    '</div>' +
+    '<label>Custom expiry time</label>' +
+    '<input id="edit-time" type="time">' +
     '<div style="height:12px"></div>' +
     '<label class="credit-check"><input type="checkbox" id="edit-credit">' +
     '<span><b>Credit — customer pays later</b><br>' +
@@ -8255,6 +8415,15 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
     '<label class="credit-check" style="margin-top:10px"><input type="checkbox" id="edit-dont-count">' +
     '<span><b>Don\'t count this key as a sale</b><br>' +
     '<span class="muted small">It won\'t appear in any sales list.</span></span></label>' +
+    // v6.2.59 (item 1): TG / VIBER, same as Add Key — below
+    // Don't count, mutually exclusive, pre-filled from the
+    // stored channel (nothing ticked = Facebook).
+    '<div class="src-row">' +
+    '<label class="credit-check src-check"><input type="checkbox" id="edit-src-tg">' +
+    '<span><b>TG</b></span></label>' +
+    '<label class="credit-check src-check"><input type="checkbox" id="edit-src-viber">' +
+    '<span><b>VIBER</b></span></label>' +
+    '</div>' +
     '<div style="height:12px"></div>' +
     '<div class="row"><button class="btn" id="edit-save" style="flex:1" onclick="submitEdit(' + serverId + ', \'' + esc(name).replace(/'/g, "\\'") + '\', this, \'' + (proto || 'outline') + '\')">Save changes</button>' +
     '<button class="btn ghost" style="flex:1" onclick="closeActionModal()">Cancel</button></div>');
@@ -8308,10 +8477,25 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   // v6.2.58 (item 4): Don't count — the key's stored value.
   const dc = document.getElementById('edit-dont-count');
   if (dc) dc.checked = !!(c && c.dont_count);
+  // v6.2.59 (item 1): TG / VIBER — the key's stored channel.
+  const tgE = document.getElementById('edit-src-tg');
+  const vbE = document.getElementById('edit-src-viber');
+  if (tgE) tgE.checked = !!(c && c.channel === 'tg');
+  if (vbE) vbE.checked = !!(c && c.channel === 'viber');
+  // Mutually exclusive, like Add (server.html): ticking one
+  // unticks the other; unticking both = Facebook.
+  if (tgE) tgE.addEventListener('change', () => {
+    if (tgE.checked && vbE) vbE.checked = false;
+  });
+  if (vbE) vbE.addEventListener('change', () => {
+    if (vbE.checked && tgE) tgE.checked = false;
+  });
   // v6.2.58 (items 6+7): day-first date typing; focus on any
   // custom field turns the preset green off, green returns when
   // all customs are back at the values the dialog opened with.
   bindDMYInput(document.getElementById('edit-date'));
+  // v6.2.59 (item 3): the calendar popup on the date field.
+  bindCalPicker('edit-date', 'edit-cal-btn');
   bindPresetCustomFields('edit-months',
     {price: 'edit-price', gb: 'edit-gb', date: 'edit-date'},
     () => EDIT_PROTO);
@@ -8338,6 +8522,21 @@ async function submitEdit(serverId, name, btn, proto) {
     if (!isoDate) { toast('Pick a valid date'); return; }
     if (isoDate !== nameDateISO(name)) body.expiry_date = isoDate;
   }
+  // v6.2.59 (item 3): the custom expiry time is back — same rule
+  // as Bulk Create: it only applies with a custom date. The field
+  // opens BLANK on purpose (the stored expiry keeps the panel
+  // default when untouched — a 3X-UI key's stored time is the
+  // midnight AFTER its date, so pre-filling it would shorten the
+  // key by a day); a time-only change moves the expiry without
+  // renaming (see _edit_target_and_expiry in panels.py).
+  const timeRaw = (document.getElementById('edit-time').value || '').trim();
+  if (timeRaw !== '' && dateRaw === '') {
+    toast('Pick a custom date to go with the time'); return;
+  }
+  if (timeRaw !== '') {
+    if (!/^\d{2}:\d{2}$/.test(timeRaw)) { toast('Pick a valid time'); return; }
+    body.expiry_time = timeRaw;
+  }
   // v6.2.53 (items 1+2): the Preset / Actual Price / Credit fields.
   // months = the picked preset tier (the server recomputes the term
   // from the edit day when no tier is picked); actual_price = the
@@ -8356,6 +8555,13 @@ async function submitEdit(serverId, name, btn, proto) {
   // unticking re-includes the key in the sales lists.
   const dcEl = document.getElementById('edit-dont-count');
   if (dcEl) body.dont_count = dcEl.checked;
+  // v6.2.59 (item 1): source — ALWAYS sent, like Credit /
+  // dont_count, so switching back to Facebook (both unticked)
+  // sticks. TG wins if both are somehow ticked.
+  const tgEl = document.getElementById('edit-src-tg');
+  const vbEl = document.getElementById('edit-src-viber');
+  body.channel = (tgEl && tgEl.checked) ? 'tg'
+    : (vbEl && vbEl.checked) ? 'viber' : '';
   if (!body.gb && !body.expiry_date && !body.full_name && !body.months && !body.actual_price && body.credit === undefined && body.dont_count === undefined) { toast('Change the name, GB, date, preset, price, credit or don\'t-count first'); return; }
   btn.disabled = true; btn.textContent = 'Saving…';
   try {
@@ -8392,12 +8598,14 @@ async function submitEdit(serverId, name, btn, proto) {
       nameDateISO(j.name) > nameDateISO(name);
     applyKeyPatch(serverId, name, {name: j.name, expiry: j.expiry,
       expiry_h: j.expiry_h, limit: j.gb * 1073741824,
+      channel: body.channel,
       is_new: _ext ? true : undefined});
     scheduleQuietSync(serverId);
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false; btn.textContent = 'Save changes';
 }
 function openAddKey() {
+  calClose();
   renderPresetButtons('add-months', currentAddProto());
   document.getElementById('add-form').style.display = '';
   document.getElementById('add-result').style.display = 'none';
@@ -8417,6 +8625,9 @@ function openAddKey() {
   if (tg) tg.checked = false;
   const vb = document.getElementById('add-src-viber');
   if (vb) vb.checked = false;
+  // v6.2.59 (item 3): fresh form — the custom time off too.
+  const tm = document.getElementById('add-time');
+  if (tm) tm.value = '';
   const pe = document.getElementById('add-price');
   if (pe) pe.value = '';
   ADD_PRICE_PREFILLED = null;
@@ -8425,6 +8636,7 @@ function openAddKey() {
   document.getElementById('add-name').focus();
 }
 function closeAddKey() {
+  calClose();
   document.getElementById('add-modal').classList.remove('open');
 }
 /* v6.2.49 (item 9): the Actual price box pre-fill — the selected
@@ -8568,6 +8780,7 @@ async function submitAddKey() {
   // v4: optional custom GB / custom expiry date override the preset.
   const gbRaw = (document.getElementById('add-gb').value || '').trim();
   const dateRaw = (document.getElementById('add-date').value || '').trim();
+  const timeRaw = (document.getElementById('add-time').value || '').trim();
   const body = {name, months};
   if (gbRaw !== '') {
     const gb = parseFloat(gbRaw);
@@ -8583,14 +8796,23 @@ async function submitAddKey() {
     body.gb = tier.gb;
   }
   if (dateRaw !== '') {
-    // v6.2.58 (item 6): typed day-first (dd / mm / yyyy); no time
-    // field any more — expiry uses the panel's default time.
+    // v6.2.58 (item 6): typed day-first (dd / mm / yyyy) — or
+    // picked from the calendar, which fills the same format.
     const isoDate = parseDMY(dateRaw);
     if (!isoDate) { toast('Pick a valid date'); return; }
     const picked = new Date(isoDate + 'T00:00:00');
     const today = new Date(); today.setHours(0, 0, 0, 0);
     if (picked < today) { toast('Expiry date is in the past'); return; }
     body.expiry_date = isoDate;
+  }
+  // v6.2.59 (item 3): the custom expiry time is back — same rule
+  // as Bulk Create: it only applies with a custom date.
+  if (timeRaw !== '' && dateRaw === '') {
+    toast('Pick a custom date to go with the time'); return;
+  }
+  if (dateRaw !== '' && timeRaw !== '') {
+    if (!/^\d{2}:\d{2}$/.test(timeRaw)) { toast('Pick a valid time'); return; }
+    body.expiry_time = timeRaw;
   }
   // v6.2.49 (item 9): the ACTUAL price paid — the pre-filled preset
   // price unless the reseller changed it (empty = preset).
@@ -8657,11 +8879,12 @@ async function submitAddKey() {
     document.getElementById('add-name').value = '';
     document.getElementById('add-gb').value = '';
     document.getElementById('add-date').value = '';
+    document.getElementById('add-time').value = '';
     // v6.2.49 (items 4 + 9): the price + credit are NOT cleared
     // here — openAddKey resets them on the next open (price
     // re-prefills, credit unchecks), so the success path keeps
-    // exactly the three clears the v6.2.27 test counts (name, GB,
-    // date — the time field is gone in v6.2.58, item 6).
+    // exactly the four clears the v6.2.27 test counts (name, GB,
+    // date, time).
     // v4: the new key appears at the top AT ONCE (Newest sort + NEW badge)
     // — no waiting for a full list re-fetch.
     // v6.1.5: new keys (either protocol) join the MERGED list.
