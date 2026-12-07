@@ -7148,8 +7148,11 @@ function renderPresetButtons(id, protocol) {
   el.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
     el.querySelectorAll('button').forEach(x => x.classList.remove('sel'));
     b.classList.add('sel');
+    // v6.2.58 (item 7): a picked tier is the tier to re-light.
+    presetRemember(id);
   }));
   el.querySelector('button').classList.add('sel');
+  presetRemember(id);
 }
 function currentAddProto() {
   const b = document.querySelector('#add-proto .sel');
@@ -7163,6 +7166,129 @@ function selectedTier(containerId) {
   const b = document.querySelector('#' + containerId + ' button.sel');
   return b ? {months: parseInt(b.dataset.m, 10),
               gb: parseFloat(b.dataset.gb)} : null;
+}
+/* v6.2.58 (item 6): the custom expiry date is typed DAY-FIRST
+   (dd / mm / yyyy) — the native date picker renders mm/dd/yyyy
+   in this Chromium, so the field is a text input and the date is
+   parsed here. parseDMY returns 'YYYY-MM-DD' or '' (invalid);
+   isoToDMY is the reverse, for pre-filling the Edit dialog from
+   the key name's date. */
+function dmyParts(v) {
+  let parts = (v || '').split(/\D+/).filter(Boolean);
+  if (parts.length === 1 && parts[0].length > 2) {
+    const s = parts[0];
+    parts = [s.slice(0, 2), s.slice(2, 4), s.slice(4, 8)].filter(Boolean);
+  }
+  return parts.slice(0, 3).map((p, i) => p.slice(0, i < 2 ? 2 : 4));
+}
+function parseDMY(s) {
+  const parts = dmyParts(s);
+  if (parts.length !== 3 || parts[2].length !== 4) return '';
+  const d = parseInt(parts[0], 10), m = parseInt(parts[1], 10),
+        y = parseInt(parts[2], 10);
+  if (!d || !m || !y || m < 1 || m > 12 || d < 1 || d > 31) return '';
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 ||
+      dt.getDate() !== d) return '';
+  return y + '-' + String(m).padStart(2, '0') + '-' +
+         String(d).padStart(2, '0');
+}
+function isoToDMY(iso) {
+  const m = (iso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return '';
+  return m[3] + ' / ' + m[2] + ' / ' + m[1];
+}
+// v6.2.58 (item 6): while the user types digits, group them as
+// "DD / MM / YYYY" (slashes they type themselves are kept).
+function formatDMYInput(el) {
+  if (!el) return;
+  const next = dmyParts(el.value).join(' / ');
+  if (next !== el.value) el.value = next;
+}
+function bindDMYInput(el) {
+  if (!el) return;
+  el.addEventListener('input', () => formatDMYInput(el));
+}
+/* v6.2.58 (item 7): preset green goes OFF when a custom field is
+   touched. Focus/tap on ANY custom field (price / GB / date)
+   clears the green from ALL preset boxes in that dialog at once;
+   green returns only when every custom field is back at its preset
+   value (price = tier price, GB empty, date empty — in Edit, the
+   values the dialog opened with count as preset too). The
+   remembered tier is the months+GB of the box that was green, so
+   the same tier re-lights. UI state only — the preset/custom
+   precedence in the request bodies is unchanged. */
+const PRESET_STATE = {}; // containerId -> {months, gb, openPrice, openGb, openDate}
+function presetRemember(containerId) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const b = el.querySelector('button.sel');
+  if (!b) return;
+  const st = PRESET_STATE[containerId] || (PRESET_STATE[containerId] = {});
+  st.months = b.dataset.m; st.gb = b.dataset.gb;
+}
+function presetCaptureOpen(containerId, fieldIds) {
+  const st = PRESET_STATE[containerId] || (PRESET_STATE[containerId] = {});
+  const v = (id) => { const e = document.getElementById(id);
+    return e ? (e.value || '').trim() : ''; };
+  st.openPrice = v(fieldIds.price);
+  st.openGb = v(fieldIds.gb);
+  st.openDate = v(fieldIds.date);
+}
+function presetOff(containerId) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  presetRemember(containerId);
+  el.querySelectorAll('button').forEach(b => b.classList.remove('sel'));
+}
+function presetRestore(containerId) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const st = PRESET_STATE[containerId];
+  if (!st || st.months == null) return;
+  let found = null;
+  el.querySelectorAll('button').forEach(b => {
+    if (b.dataset.m === String(st.months) &&
+        b.dataset.gb === String(st.gb)) found = b;
+  });
+  if (!found) return;
+  el.querySelectorAll('button').forEach(b => b.classList.remove('sel'));
+  found.classList.add('sel');
+}
+function customsAtPreset(containerId, fieldIds, proto) {
+  const st = PRESET_STATE[containerId];
+  if (!st || st.months == null) return false;
+  const tiers = (MY_PRESETS && MY_PRESETS[proto]) || [];
+  const t = tiers.find(x => String(x.months) === String(st.months) &&
+                            String(x.gb) === String(st.gb));
+  const v = (id) => { const e = document.getElementById(id);
+    return e ? (e.value || '').trim() : ''; };
+  const price = v(fieldIds.price), gb = v(fieldIds.gb),
+        date = v(fieldIds.date);
+  const priceOk = price === '' || (t && price === String(t.price)) ||
+                  price === (st.openPrice || '');
+  const gbOk = gb === '' || (t && Number(gb) === Number(t.gb)) ||
+               gb === (st.openGb || '');
+  const dateOk = date === '' || date === (st.openDate || '');
+  return priceOk && gbOk && dateOk;
+}
+function presetSync(containerId, fieldIds, proto) {
+  if (customsAtPreset(containerId, fieldIds, proto))
+    presetRestore(containerId);
+  else presetOff(containerId);
+}
+function bindPresetCustomFields(containerId, fieldIds, protoFn) {
+  ['price', 'gb', 'date'].forEach(k => {
+    const el = document.getElementById(fieldIds[k]);
+    if (!el) return;
+    el.addEventListener('focus', () => presetOff(containerId));
+    el.addEventListener('input', () =>
+      presetSync(containerId, fieldIds, protoFn()));
+    el.addEventListener('change', () =>
+      presetSync(containerId, fieldIds, protoFn()));
+    el.addEventListener('blur', () =>
+      presetSync(containerId, fieldIds, protoFn()));
+  });
 }
 /* v6.2.52 (item 7): the "Server Usage" line on the server page
    header — "Server Usage: <used> / <limits>", right-aligned under
@@ -7200,6 +7326,13 @@ async function loadServerPage() {
   const ap = document.getElementById('add-proto');
   if (ap) ap.addEventListener('click', () =>
     setTimeout(() => prefillAddPrice(), 0));
+  // v6.2.58 (item 6): the custom date is typed day-first.
+  bindDMYInput(document.getElementById('add-date'));
+  // v6.2.58 (item 7): focus on any custom field turns the preset
+  // green off; green returns when all customs are back at preset.
+  bindPresetCustomFields('add-months',
+    {price: 'add-price', gb: 'add-gb', date: 'add-date'},
+    () => currentAddProto());
   loadMyPresets();
   // v6.2.25 (W4, k): the caller's own server label replaces
   // the page header name in THEIR panel only (admin keeps the
@@ -8082,38 +8215,19 @@ function baseNameOf(name) {
   // suffix (a dateless name is its own base name).
   return (name || '').replace(/__\d{1,2}[_-]\d{1,2}[-_]\d{4}$/, '');
 }
-/* v6.2.5 (item 5): the exact hour this key actually expires, in the
-   browser's local (Myanmar) time — '' when the key uses the panel
-   default (3X-UI: named date +1 day 00:00; Marzban: 23:59), so the
-   time box stays blank and re-saving keeps the default. */
-function expiryTimePrefill(c, name) {
-  if (!c || !c.expiry) return '';
-  const d = new Date(c.expiry * 1000);
-  const iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-  if (iso !== nameDateISO(name)) return '';
-  const hh = d.getHours(), mm = d.getMinutes();
-  const isMarzban = (typeof SERVER_TYPE !== 'undefined' && SERVER_TYPE === 'marzban');
-  if (isMarzban && hh === 23 && mm === 59) return '';
-  return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
-}
 function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   let gbVal = gbPrefill, dateVal = datePrefill;
-  let timeVal = '';
-  // v6.2.5: the Edit box holds the FULL key name (item 7) and the
-  // time box is pre-filled with the key's exact expiry hour (item 5)
-  // — both need the record, so look it up whenever it is around.
+  // v6.2.5: the Edit box holds the FULL key name (item 7) — it
+  // needs the record, so look it up whenever it is around.
   const list = (typeof ALL_CLIENTS !== 'undefined' ? ALL_CLIENTS : []);
   const c = list.find(x => x.name === name) || findClientRecord(serverId, name);
   if (c) {
     if (gbVal == null) gbVal = Math.round((c.limit || 0) / 1073741824) || 400;
     if (!dateVal) dateVal = nameDateISO(name);
-    timeVal = expiryTimePrefill(c, name);
   }
   if (gbVal == null) gbVal = 400;
   if (!dateVal) dateVal = '';
   openActionModal('Edit key — ' + name,
-    '<p class="muted">Preset sets the months, GB and price; change the price only if the customer paid a different amount. A new expiry date renames the key to that date; used traffic is kept. The name box holds the full key name — what you type is the new name.</p>' +
-    '<div style="height:12px"></div>' +
     '<label>Customer name</label>' +
     '<input id="edit-name" type="text" value="' + esc(name) + '">' +
     '<div style="height:12px"></div>' +
@@ -8126,22 +8240,21 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
     '<div class="seg" id="edit-months"></div>' +
     '<label>Actual price (Ks)</label>' +
     '<input id="edit-price" type="number" min="1" step="1" placeholder="Preset price">' +
-    '<p class="muted small">Preset price. Change it only if the customer paid a different amount.</p>' +
     '<label>GB limit</label>' +
     '<input id="edit-gb" type="number" min="1" step="1" value="' + gbVal + '">' +
     '<div class="seg" style="margin:8px 0 14px">' +
     [400, 500, 1000, 1500].map(gb =>
       '<button type="button" onclick="document.getElementById(\'edit-gb\').value=' + gb + '">' + gb + ' GB</button>'
     ).join('') + '</div>' +
-    '<label>Expiry date</label>' +
-    '<input id="edit-date" type="date" value="' + dateVal + '">' +
-    '<label>Expiry time</label>' +
-    '<input id="edit-time" type="time" value="' + timeVal + '">' +
-    '<p class="muted small">Leave the time blank for the default (midnight after the date / 23:59). A time only applies with a date.</p>' +
+    '<label>Custom expiry date</label>' +
+    '<input id="edit-date" type="text" inputmode="numeric" placeholder="dd / mm / yyyy" autocomplete="off" value="' + isoToDMY(dateVal) + '">' +
     '<div style="height:12px"></div>' +
     '<label class="credit-check"><input type="checkbox" id="edit-credit">' +
     '<span><b>Credit — customer pays later</b><br>' +
     '<span class="muted small">Not counted as a sale until Paid.</span></span></label>' +
+    '<label class="credit-check" style="margin-top:10px"><input type="checkbox" id="edit-dont-count">' +
+    '<span><b>Don\'t count this key as a sale</b><br>' +
+    '<span class="muted small">It won\'t appear in any sales list.</span></span></label>' +
     '<div style="height:12px"></div>' +
     '<div class="row"><button class="btn" id="edit-save" style="flex:1" onclick="submitEdit(' + serverId + ', \'' + esc(name).replace(/'/g, "\\'") + '\', this, \'' + (proto || 'outline') + '\')">Save changes</button>' +
     '<button class="btn ghost" style="flex:1" onclick="closeActionModal()">Cancel</button></div>');
@@ -8164,6 +8277,14 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
       const btns = em.querySelectorAll('button');
       if (btns[idx]) btns[idx].classList.add('sel');
     }
+    // v6.2.58 (item 7): remember the tier that is green NOW, so
+    // presetRestore re-lights this tier (not a stale one from a
+    // previous Edit); a custom key (no tier) remembers none.
+    presetRemember('edit-months');
+    if (idx < 0 && PRESET_STATE['edit-months']) {
+      PRESET_STATE['edit-months'].months = null;
+      PRESET_STATE['edit-months'].gb = null;
+    }
     em.addEventListener('click', () => prefillEditPrice());
   }
   // Actual price: the recorded price wins; else the tier price.
@@ -8184,21 +8305,26 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   // Credit: the key's current credit state.
   const ec = document.getElementById('edit-credit');
   if (ec) ec.checked = !!(c && c.is_credit);
+  // v6.2.58 (item 4): Don't count — the key's stored value.
+  const dc = document.getElementById('edit-dont-count');
+  if (dc) dc.checked = !!(c && c.dont_count);
+  // v6.2.58 (items 6+7): day-first date typing; focus on any
+  // custom field turns the preset green off, green returns when
+  // all customs are back at the values the dialog opened with.
+  bindDMYInput(document.getElementById('edit-date'));
+  bindPresetCustomFields('edit-months',
+    {price: 'edit-price', gb: 'edit-gb', date: 'edit-date'},
+    () => EDIT_PROTO);
+  presetCaptureOpen('edit-months',
+    {price: 'edit-price', gb: 'edit-gb', date: 'edit-date'});
 }
 async function submitEdit(serverId, name, btn, proto) {
   clearQuietSync();
   const gbRaw = document.getElementById('edit-gb').value;
-  const dateRaw = document.getElementById('edit-date').value;
-  const timeRaw = (document.getElementById('edit-time').value || '').trim();
+  const dateRaw = (document.getElementById('edit-date').value || '').trim();
   const gb = parseFloat(gbRaw);
   const body = {};
   if (gbRaw !== '' && !isNaN(gb) && gb > 0) body.gb = gb;
-  // v6.2.5 (item 5): an exact hour — a time-only change moves the
-  // expiry without renaming. Only sent when set.
-  if (timeRaw !== '') {
-    if (!/^\d{2}:\d{2}$/.test(timeRaw)) { toast('Pick a valid time'); return; }
-    body.expiry_time = timeRaw;
-  }
   // v6.2.5 (item 7): the box holds the FULL name — what is typed is
   // the new name, verbatim. The date field is only sent when it
   // differs from the name's own date (a date-only change renames the
@@ -8206,7 +8332,12 @@ async function submitEdit(serverId, name, btn, proto) {
   // disagrees with the field, the typed name wins.
   const nameRaw = (document.getElementById('edit-name').value || '').trim();
   if (nameRaw && nameRaw !== name) body.full_name = nameRaw;
-  if (dateRaw && /^\d{4}-\d{2}-\d{2}$/.test(dateRaw) && dateRaw !== nameDateISO(name)) body.expiry_date = dateRaw;
+  // v6.2.58 (item 6): the date is typed day-first (dd / mm / yyyy).
+  if (dateRaw !== '') {
+    const isoDate = parseDMY(dateRaw);
+    if (!isoDate) { toast('Pick a valid date'); return; }
+    if (isoDate !== nameDateISO(name)) body.expiry_date = isoDate;
+  }
   // v6.2.53 (items 1+2): the Preset / Actual Price / Credit fields.
   // months = the picked preset tier (the server recomputes the term
   // from the edit day when no tier is picked); actual_price = the
@@ -8221,7 +8352,11 @@ async function submitEdit(serverId, name, btn, proto) {
   }
   const creditEl = document.getElementById('edit-credit');
   if (creditEl) body.credit = creditEl.checked;
-  if (!body.gb && !body.expiry_date && !body.full_name && !body.expiry_time && !body.months && !body.actual_price && body.credit === undefined) { toast('Change the name, GB, date, time, preset, price or credit first'); return; }
+  // v6.2.58 (item 4): Don't count — always sent, like credit, so
+  // unticking re-includes the key in the sales lists.
+  const dcEl = document.getElementById('edit-dont-count');
+  if (dcEl) body.dont_count = dcEl.checked;
+  if (!body.gb && !body.expiry_date && !body.full_name && !body.months && !body.actual_price && body.credit === undefined && body.dont_count === undefined) { toast('Change the name, GB, date, preset, price, credit or don\'t-count first'); return; }
   btn.disabled = true; btn.textContent = 'Saving…';
   try {
     const base = proto === 'vless'
@@ -8274,6 +8409,9 @@ function openAddKey() {
   if (gd) gd.style.display = 'none';
   const cb = document.getElementById('add-credit');
   if (cb) cb.checked = false;
+  // v6.2.58 (item 4): fresh form — Don't-count off.
+  const dcb = document.getElementById('add-dont-count');
+  if (dcb) dcb.checked = false;
   // v6.2.57 (item 2): fresh form — source boxes off (Facebook).
   const tg = document.getElementById('add-src-tg');
   if (tg) tg.checked = false;
@@ -8430,7 +8568,6 @@ async function submitAddKey() {
   // v4: optional custom GB / custom expiry date override the preset.
   const gbRaw = (document.getElementById('add-gb').value || '').trim();
   const dateRaw = (document.getElementById('add-date').value || '').trim();
-  const timeRaw = (document.getElementById('add-time').value || '').trim();
   const body = {name, months};
   if (gbRaw !== '') {
     const gb = parseFloat(gbRaw);
@@ -8446,18 +8583,14 @@ async function submitAddKey() {
     body.gb = tier.gb;
   }
   if (dateRaw !== '') {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateRaw)) { toast('Pick a valid date'); return; }
-    const picked = new Date(dateRaw + 'T00:00:00');
+    // v6.2.58 (item 6): typed day-first (dd / mm / yyyy); no time
+    // field any more — expiry uses the panel's default time.
+    const isoDate = parseDMY(dateRaw);
+    if (!isoDate) { toast('Pick a valid date'); return; }
+    const picked = new Date(isoDate + 'T00:00:00');
     const today = new Date(); today.setHours(0, 0, 0, 0);
     if (picked < today) { toast('Expiry date is in the past'); return; }
-    body.expiry_date = dateRaw;
-    // v6.2.5: an exact hour applies only with a custom date.
-    if (timeRaw !== '') {
-      if (!/^\d{2}:\d{2}$/.test(timeRaw)) { toast('Pick a valid time'); return; }
-      body.expiry_time = timeRaw;
-    }
-  } else if (timeRaw !== '') {
-    toast('Pick a custom date to go with the time'); return;
+    body.expiry_date = isoDate;
   }
   // v6.2.49 (item 9): the ACTUAL price paid — the pre-filled preset
   // price unless the reseller changed it (empty = preset).
@@ -8470,6 +8603,9 @@ async function submitAddKey() {
   // but recorded as credit, NOT staged as a sale.
   const creditEl = document.getElementById('add-credit');
   if (creditEl && creditEl.checked) body.credit = true;
+  // v6.2.58 (item 4): Don't count — never appears in any sales list.
+  const dcEl = document.getElementById('add-dont-count');
+  if (dcEl && dcEl.checked) body.dont_count = true;
   // v6.2.57 (item 2): the customer source — TG / VIBER for the
   // minority; nothing ticked = Facebook (the server default).
   // Mutual exclusion is enforced by the checkbox wiring in
@@ -8521,11 +8657,11 @@ async function submitAddKey() {
     document.getElementById('add-name').value = '';
     document.getElementById('add-gb').value = '';
     document.getElementById('add-date').value = '';
-    document.getElementById('add-time').value = '';
     // v6.2.49 (items 4 + 9): the price + credit are NOT cleared
     // here — openAddKey resets them on the next open (price
     // re-prefills, credit unchecks), so the success path keeps
-    // exactly the four clears the v6.2.27 test counts.
+    // exactly the three clears the v6.2.27 test counts (name, GB,
+    // date — the time field is gone in v6.2.58, item 6).
     // v4: the new key appears at the top AT ONCE (Newest sort + NEW badge)
     // — no waiting for a full list re-fetch.
     // v6.1.5: new keys (either protocol) join the MERGED list.
@@ -8541,6 +8677,8 @@ async function submitAddKey() {
         // v6.2.57 (item 2): the server echoes the channel — the
         // new card renders its TG/VB pill at once.
         channel: j.channel || '',
+        // v6.2.58 (item 4): the server echoes dont_count.
+        dont_count: !!(j && j.dont_count),
       });
       markCardExpanded(SERVER_ID, proto, j.name);
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
