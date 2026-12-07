@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.53"
+APP_VERSION = "6.2.54"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1047,6 +1047,20 @@ def ensure_schema():
                     _fix_aung_v6253(db)
                 except Exception as exc:  # noqa: BLE001
                     print("v6.2.53 Aung fix failed: %r" % (exc,),
+                          file=sys.stderr, flush=True)
+            # v6.2.54 (item 1): one-time correction of the Aung/Aungw
+            # case (see _fix_aung_v6254) — the v6.2.53 fix matched
+            # only "Aung__7_6_2027", but WWW renamed the key to
+            # "Aungw" before it ran. Gated by its OWN flag, so it
+            # runs even though aung_fix_v6253 is already set.
+            # Same never-abort rule.
+            if not db.execute(
+                    "SELECT value FROM meta WHERE key="
+                    "'aung_fix_v6254'").fetchone():
+                try:
+                    _fix_aung_v6254(db)
+                except Exception as exc:  # noqa: BLE001
+                    print("v6.2.54 Aung/Aungw fix failed: %r" % (exc,),
                           file=sys.stderr, flush=True)
             db.commit()
         finally:
@@ -2897,6 +2911,120 @@ def _fix_aung_v6253(db):
               "25000 Ks" % changed, file=sys.stderr, flush=True)
     db.execute("INSERT OR IGNORE INTO meta(key, value) "
                "VALUES('aung_fix_v6253', '1')")
+    return (changed,)
+
+
+def _fix_aung_v6254(db):
+    """v6.2.54 (item 1): one-time correction of the Aung/Aungw case —
+    SUPERSEDES the v6.2.53 fix. WWW renamed the key to "Aungw"
+    (adding the W tag, 11:07 AM Dec 7) BEFORE v6.2.53 was installed,
+    so _fix_aung_v6253 — which matches ONLY "Aung__7_6_2027" — found
+    no rows, set its flag, and never re-ran; the renamed key stayed
+    booked as ADMIN's Dec 7 sale (a bare trailing 'w' is NOT a WWW
+    tag — the tag rule is unchanged). This fix matches BOTH names and
+    is gated by its OWN flag, so it runs even though aung_fix_v6253
+    is already set. Result: the Dec 7 row moves to WWW's list as 6M
+    / 25,000 Ks, and the panel record takes issuer='www93' + price
+    25,000 so later scans keep it under WWW. The two names are the
+    SAME physical key renamed, so if Dec 7 rows exist under BOTH
+    names in one table, the stale old-name row is dropped — the sale
+    must never count twice. Idempotent and guarded by the meta flag
+    aung_fix_v6254. Does NOT commit — the caller owns the
+    transaction. Returns (rows_changed,)."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key='aung_fix_v6254'"
+            ).fetchone():
+        return (0,)
+    _day = "2026-12-07"
+    _sids = [r[0] for r in db.execute(
+        "SELECT id FROM servers WHERE name LIKE '%SBH-JP-PREMIUM%'"
+        ).fetchall()]
+    changed = 0
+    if _sids:
+        _ph = ",".join("?" for _ in _sids)
+        # WWW's entry on this backend (the tap target for the row).
+        _www = db.execute(
+            "SELECT id, name FROM servers WHERE "
+            "name LIKE '%SBH-JP-PREMIUM%' AND owner='www93'"
+            ).fetchone()
+        _www_sid = _www[0] if _www else None
+        _www_name = _www[1] if _www else ""
+        # The live name first, then the pre-rename name.
+        for _name in ("Aungw", "Aung__7_6_2027"):
+            # The panel record: issuer = WWW, final price 25,000 Ks.
+            _cur = db.execute(
+                "UPDATE panel_keys SET issuer='www93', "
+                "actual_price_ks=25000 WHERE name=? AND server_id "
+                "IN (%s)" % _ph, (_name, *_sids)).rowcount
+            changed += _cur or 0
+            # Still credit: the pending entry takes the final terms
+            # under WWW (months 6, GB 1550, price 25,000).
+            _cur = db.execute(
+                "UPDATE panel_credits SET owner='www93', months=6, "
+                "gb=1550, price_ks=25000 WHERE name=? AND server_id "
+                "IN (%s)" % _ph, (_name, *_sids)).rowcount
+            changed += _cur or 0
+            # Already staged / frozen as Dec 7: re-book under WWW
+            # at 6M / 25,000 Ks (targeted one-row fix only — Dec 7
+            # only, these names only, these servers only). The row
+            # moves to WWW's entry when no row already sits there
+            # (the PK is sale_date, server_id, name); a duplicate
+            # on the other entry is dropped (it would double-count
+            # the same sale). When the LIVE name ("Aungw") already
+            # has a Dec 7 row on WWW's entry, a stale old-name row
+            # for the same key is dropped outright — the rename
+            # already moved the sale, it must never count twice.
+            for _tbl in ("sold_stage", "sold_ledger"):
+                _rows = db.execute(
+                    "SELECT server_id FROM %s WHERE sale_date=? AND "
+                    "name=? AND server_id IN (%s)" % (_tbl, _ph),
+                    (_day, _name, *_sids)).fetchall()
+                for _rr in _rows:
+                    _sid = _rr[0]
+                    if _name == "Aung__7_6_2027" \
+                            and _www_sid is not None:
+                        _live = db.execute(
+                            "SELECT 1 FROM %s WHERE sale_date=? AND "
+                            "server_id=? AND name='Aungw'" % _tbl,
+                            (_day, _www_sid)).fetchone()
+                        if _live:
+                            db.execute(
+                                "DELETE FROM %s WHERE sale_date=? AND "
+                                "server_id=? AND name=?" % _tbl,
+                                (_day, _sid, _name))
+                            changed += 1
+                            continue
+                    if _www_sid is not None and _sid != _www_sid:
+                        _exists = db.execute(
+                            "SELECT 1 FROM %s WHERE sale_date=? AND "
+                            "server_id=? AND name=?" % _tbl,
+                            (_day, _www_sid, _name)).fetchone()
+                        if _exists:
+                            db.execute(
+                                "DELETE FROM %s WHERE sale_date=? AND "
+                                "server_id=? AND name=?" % _tbl,
+                                (_day, _sid, _name))
+                            changed += 1
+                            continue
+                        db.execute(
+                            "UPDATE %s SET server_id=?, server_name=?, "
+                            "owner='www93', months=6, price_ks=25000 "
+                            "WHERE sale_date=? AND server_id=? AND name=?"
+                            % _tbl,
+                            (_www_sid, _www_name, _day, _sid, _name))
+                        changed += 1
+                    else:
+                        db.execute(
+                            "UPDATE %s SET owner='www93', months=6, "
+                            "price_ks=25000 WHERE sale_date=? AND "
+                            "server_id=? AND name=?" % _tbl,
+                            (_day, _sid, _name))
+                        changed += 1
+    if changed:
+        print("v6.2.54 Aung/Aungw fix: %d rows corrected to www93 / "
+              "6M / 25000 Ks" % changed, file=sys.stderr, flush=True)
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('aung_fix_v6254', '1')")
     return (changed,)
 
 
