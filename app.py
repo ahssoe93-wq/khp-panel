@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.57"
+APP_VERSION = "6.2.58"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -949,6 +949,15 @@ def ensure_schema():
             if cols and "channel" not in cols:
                 db.execute("ALTER TABLE panel_keys ADD COLUMN channel "
                            "TEXT NOT NULL DEFAULT ''")
+            # v6.2.58 (item 4): dont_count — "Don't count this key
+            # as a sale" (0/1, default 0). A ticked key never
+            # appears in any sales list (today, history, totals) —
+            # not even after Paid, and it rides along on
+            # Move/Rename/Swap like channel. Same self-heal
+            # pattern as channel above.
+            if cols and "dont_count" not in cols:
+                db.execute("ALTER TABLE panel_keys ADD COLUMN "
+                           "dont_count INTEGER NOT NULL DEFAULT 0")
             # v6.2.15 (item 3): one-time entries for the shared JP
             # servers — ALL-JP2 for xxx09/sbh04/www93 + SBH-JP-PREMIUM
             # for xxx09/www93 — and adoption of the orphaned rows
@@ -1234,6 +1243,11 @@ def init_db():
     if "channel" not in pk_cols:
         db.execute("ALTER TABLE panel_keys ADD COLUMN channel TEXT "
                    "NOT NULL DEFAULT ''")
+    # v6.2.58 (item 4): dont_count — "Don't count this key as a
+    # sale" (0/1, default 0). See ensure_schema.
+    if "dont_count" not in pk_cols:
+        db.execute("ALTER TABLE panel_keys ADD COLUMN dont_count "
+                   "INTEGER NOT NULL DEFAULT 0")
     # v6.2.9: first-sight stamps for keys this panel did NOT create
     # (TG loop / direct panel) — the sold-key box needs a creation date
     # for every live key, but these must NOT live in panel_keys: the
@@ -1466,7 +1480,7 @@ def meta_set(key, value):
 
 # ---------------------------------------------------------------- panel_keys (v4)
 def note_key_created(server_id, name, created_at=None, source="add",
-                     issuer=None, channel=None):
+                     issuer=None, channel=None, dont_count=None):
     """v6.2.53 (item 3): issuer = the panel username that ISSUED the
     key (Add) or moved it (Move, passed through). Recorded on the
     panel row so the scan can bucket the sale to its issuer ONLY.
@@ -1474,30 +1488,46 @@ def note_key_created(server_id, name, created_at=None, source="add",
     v6.2.57 (item 2): channel = where the customer came from
     ('' = Facebook, 'tg', 'viber') — recorded on the panel row so
     the key card can show the TG/VB pill. None = leave the recorded
-    channel alone (Paid flip, swap); a fresh row defaults to ''."""
+    channel alone (Paid flip, swap); a fresh row defaults to ''.
+    v6.2.58 (item 4): dont_count = "Don't count this key as a sale"
+    (True/False) — recorded the same way. None = leave the recorded
+    flag alone (Paid flip, swap); a fresh row defaults to 0. A swap
+    therefore KEEPS the flag (the upsert below only sets the listed
+    columns); a move must pass it explicitly, because the source row
+    is deleted first (see api_move_key)."""
     db = get_db()
-    _ch = ("channel" if channel is not None else None)
+    _extra_cols = ""
+    _extra_vals = ()
+    _extra_upd = ""
+    if channel is not None:
+        _extra_cols += ", channel"
+        _extra_vals += (channel,)
+        _extra_upd += ", channel=excluded.channel"
+    if dont_count is not None:
+        _extra_cols += ", dont_count"
+        _extra_vals += (1 if dont_count else 0,)
+        _extra_upd += ", dont_count=excluded.dont_count"
     if issuer is None:
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
-                   "source" + (", channel" if _ch else "") +
-                   ") VALUES(?, ?, ?, ?" + (", ?" if _ch else "") +
+                   "source" + _extra_cols +
+                   ") VALUES(?, ?, ?, ?" + (", ?" * (len(_extra_vals))) +
                    ") ON CONFLICT(server_id, "
                    "name) DO UPDATE SET created_at=excluded.created_at, "
-                   "source=excluded.source" +
-                   (", channel=excluded.channel" if _ch else ""),
+                   "source=excluded.source" + _extra_upd,
                    (server_id, name, int(created_at or time.time()),
-                    source) + ((channel,) if _ch else ()))
+                    source) + _extra_vals)
     else:
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
-                   "source, issuer" + (", channel" if _ch else "") +
-                   ") VALUES(?, ?, ?, ?, ?" + (", ?" if _ch else "") +
+                   "source, issuer" + _extra_cols +
+                   ") VALUES(?, ?, ?, ?, ?" +
+                   (", ?" * (len(_extra_vals))) +
                    ") "
                    "ON CONFLICT(server_id, name) DO UPDATE SET "
                    "created_at=excluded.created_at, "
                    "source=excluded.source, issuer=excluded.issuer" +
-                   (", channel=excluded.channel" if _ch else ""),
+                   _extra_upd,
                    (server_id, name, int(created_at or time.time()),
-                    source, issuer) + ((channel,) if _ch else ()))
+                    source, issuer) + _extra_vals)
     db.commit()
 
 
@@ -1529,14 +1559,25 @@ def note_key_deleted(server_id, name):
     db.commit()
 
 
-def note_key_renamed(server_id, old_name, new_name):
-    """Keep the original created_at when a key is renamed (renew / edit)."""
+def note_key_renamed(server_id, old_name, new_name,
+                     carry_first_seen=False):
+    """Keep the original created_at when a key is renamed (renew / edit).
+    v6.2.58 (item 3, rule 5): carry_first_seen — a rename-only edit
+    (no term/GB/price change) must NOT re-date the key: the new name
+    would otherwise get a fresh first-sight stamp on the next scan
+    and count as a sale dated the edit day (the RayM bug: a native
+    key renamed Dec 7 counted as a Dec 7 sale). Carrying the old
+    name's key_first_seen row (even a 0 = unknown) keeps the original
+    date. A REAL-change edit and a renewal pass False (the default):
+    the new name is stamped fresh, exactly as before — a changed key
+    is a new sale on the edit day, a renewed key on the renewal day."""
     db = get_db()
     row = db.execute("SELECT created_at, source, "
                      "COALESCE(renewed_at, 0), "
                      "COALESCE(actual_price_ks, 0), "
                      "COALESCE(issuer, ''), "
-                     "COALESCE(channel, '') FROM panel_keys "
+                     "COALESCE(channel, ''), "
+                     "COALESCE(dont_count, 0) FROM panel_keys "
                      "WHERE server_id=? AND name=?",
                      (server_id, old_name)).fetchone()
     if row:
@@ -1553,26 +1594,45 @@ def note_key_renamed(server_id, old_name, new_name):
         # (the v6.2.52 bug: price was dropped on rename).
         # v6.2.57 (item 2): channel rides along too — a renamed
         # TG/VB key keeps its pill.
+        # v6.2.58 (item 4): dont_count rides along too — a renamed
+        # Don't-count key stays excluded from every sales list.
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
                    "source, renewed_at, actual_price_ks, issuer, "
-                   "channel) "
-                   "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                   "channel, dont_count) "
+                   "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) "
                    "ON CONFLICT(server_id, name) "
                    "DO UPDATE SET created_at=excluded.created_at, "
                    "source=excluded.source, "
                    "renewed_at=MAX(renewed_at, excluded.renewed_at), "
                    "actual_price_ks=excluded.actual_price_ks, "
                    "issuer=excluded.issuer, "
-                   "channel=excluded.channel",
+                   "channel=excluded.channel, "
+                   "dont_count=excluded.dont_count",
                    (server_id, new_name, row[0], row[1] or "add",
                     row[2] or 0, row[3] or 0, row[4] or "",
-                    row[5] or ""))
+                    row[5] or "", row[6] or 0))
         # v6.2.49 (item 4): a credit key keeps its pending entry
         # under the new name.
         db.execute("UPDATE panel_credits SET name=? "
                    "WHERE server_id=? AND name=?",
                    (new_name, server_id, old_name))
-        db.commit()
+    if carry_first_seen:
+        # v6.2.58 (item 3, rule 5): see the docstring — the old
+        # name's first-sight stamp moves to the new name (INSERT OR
+        # IGNORE: a stamp already sitting on the new name — a
+        # previous key with that name — is never overwritten).
+        _fs = db.execute(
+            "SELECT first_seen FROM key_first_seen "
+            "WHERE server_id=? AND name=?",
+            (server_id, old_name)).fetchone()
+        if _fs is not None:
+            db.execute("INSERT OR IGNORE INTO key_first_seen"
+                       "(server_id, name, first_seen) VALUES(?, ?, ?)",
+                       (server_id, new_name, _fs[0]))
+            db.execute("DELETE FROM key_first_seen "
+                       "WHERE server_id=? AND name=?",
+                       (server_id, old_name))
+    db.commit()
 
 
 def note_key_renewed(server_id, name, now=None):
@@ -1626,6 +1686,94 @@ def channel_map(server_id):
         "panel_keys WHERE server_id=? AND COALESCE(channel, '') != ''",
         (server_id,)).fetchall()
     return {r["name"]: r["channel"] for r in rows}
+
+
+def dont_count_map(server_id):
+    """v6.2.58 (item 4): name -> True for panel_keys rows on one
+    server ticked "Don't count this key as a sale". A missing name
+    means the key counts (default 0), exactly like a pre-v6.2.58
+    row. The server page reads this for the Edit dialog's
+    pre-fill; the sold scan reads the backend-wide map instead
+    (see dont_count_owners)."""
+    rows = get_db().execute(
+        "SELECT name FROM panel_keys WHERE server_id=? "
+        "AND COALESCE(dont_count, 0) != 0",
+        (server_id,)).fetchall()
+    return {r["name"]: True for r in rows}
+
+
+def dont_count_owners(db=None):
+    """v6.2.58 (item 4): name -> {server_ids} with a panel_keys
+    dont_count=1 row — the mirror of panel_credit_owners, for the
+    same reason: the flag may sit on ANOTHER entry of the same
+    shared backend than the one being scanned, and the key must
+    stay excluded there too. One query for the whole overview scan."""
+    db = db or get_db()
+    owners = {}
+    for r in db.execute(
+            "SELECT name, server_id FROM panel_keys "
+            "WHERE COALESCE(dont_count, 0) != 0"):
+        owners.setdefault(r["name"], set()).add(r["server_id"])
+    return owners
+
+
+def dont_count_sids_on_backend(name, backend_ids, dont_count_owners):
+    """v6.2.58 (item 4): the server ids where `name` is ticked
+    Don't-count, restricted to one shared backend — the mirror of
+    credit_sids_on_backend. [] means the name is no Don't-count
+    key on this backend (it may still be one on an UNRELATED
+    backend, which must never block a sale here)."""
+    if not backend_ids or not name:
+        return []
+    return [sid for sid in dont_count_owners.get(name, ())
+            if sid in backend_ids]
+
+
+def move_path_map(db=None):
+    """v6.2.58 (item 8): key name -> move path ('SG->JP',
+    'SG->JP->TH'). Every panel_moves row for the name, oldest
+    first: the path starts at the FIRST move's source country and
+    appends each move's destination country, in order — every step,
+    no matter how many. Same-country moves show plainly ('SG->SG').
+    Countries come from the server entries (the stored
+    from/to_country is the fallback when the entry is gone — a
+    deleted server). A name with no moves, or with fewer than two
+    known countries, is absent — its sold row keeps the single
+    country. One query per overview scan, shared by the live loop
+    and the move-out re-add."""
+    db = db or get_db()
+    _countries = {r["id"]: (r["country"] or "") for r in db.execute(
+        "SELECT id, country FROM servers").fetchall()}
+    _parts = {}
+    for r in db.execute(
+            "SELECT key_name, from_server_id, to_server_id, "
+            "from_country, to_country FROM panel_moves "
+            "ORDER BY moved_at ASC, id ASC").fetchall():
+        _p = _parts.setdefault(r["key_name"], [])
+        if not _p:
+            _p.append((_countries.get(r["from_server_id"])
+                       or r["from_country"] or "").upper())
+        _p.append((_countries.get(r["to_server_id"])
+                   or r["to_country"] or "").upper())
+    return {n: "->".join(p for p in parts if p)
+            for n, parts in _parts.items()
+            if len([p for p in parts if p]) > 1}
+
+
+def latest_move_dest_map(db=None):
+    """v6.2.58 (item 8): key name -> to_server_id of the LATEST
+    move (moved_at, id order — last wins). The sold row's tap
+    target jumps to the key's CURRENT server, which is the latest
+    move's destination — not the source server the sale re-adds
+    from (the key no longer lives there). One query per overview
+    scan, shared by the re-add below."""
+    db = db or get_db()
+    out = {}
+    for r in db.execute(
+            "SELECT key_name, to_server_id FROM panel_moves "
+            "ORDER BY moved_at ASC, id ASC").fetchall():
+        out[r["key_name"]] = r["to_server_id"]
+    return out
 
 
 def _with_carried(c, move_row):
@@ -2548,7 +2696,9 @@ def clean_misattributed_stage_rows(db=None):
     v6.2.50 (items 1+2+5): also delete staged rows that can never be
     sales — a *change / credit-tagged name (any owner), and an
     untagged name on a SHARED backend under anyone but admin (his
-    2026-12-04 rule: untagged = KHP's). Runs BEFORE the freeze inside
+    2026-12-04 rule: untagged = KHP's). v6.2.58 (item 4): also delete
+    staged rows for Don't-count keys (any owner — a key staged, then
+    ticked in Edit, must drop before the freeze books it). Runs BEFORE the freeze inside
     stage_and_freeze_sold, on every complete overview scan, so a
     leaked day is repaired before midnight books it into the ledger.
     Idempotent: once the fixed scan re-stages correctly there is
@@ -2580,6 +2730,11 @@ def clean_misattributed_stage_rows(db=None):
     # shared backend). The credit entry is any entry of the
     # backend the staged row points at.
     _credit_owners = panel_credit_owners(db)
+    # v6.2.58 (item 4): names ticked "Don't count this key as a
+    # sale" — a staged row for one, under ANY owner, is a leak the
+    # next scan must drop before the freeze (the key was staged,
+    # then ticked in Edit — or staged by an older scan).
+    _dc_owners = dont_count_owners(db)
     # v6.2.53 (item 3): panel-recorded issuers, for the check below
     # — 'add' rows keyed by (server_id, name), and 'move' rows
     # reached through the move record (a moved sale's staged row
@@ -2612,6 +2767,20 @@ def clean_misattributed_stage_rows(db=None):
         _srv = _servers.get(r["server_id"])
         if _srv is not None and credit_sids_on_backend(
                 _name, _shared.get(backend_key(_srv), ()), _credit_owners):
+            doomed.append((r["sale_date"], r["owner"],
+                           r["server_id"], _name))
+            continue
+        # v6.2.58 (item 4): a Don't-count key is never a sale —
+        # same backend-scoped check as the credit rule above. An
+        # unknown server id (deleted server) cannot be proven
+        # shared, so only its own row is checked.
+        _dc_doomed = False
+        if _srv is not None:
+            _dc_doomed = bool(dont_count_sids_on_backend(
+                _name, _shared.get(backend_key(_srv), ()), _dc_owners))
+        elif r["server_id"] in _dc_owners.get(_name, ()):
+            _dc_doomed = True
+        if _dc_doomed:
             doomed.append((r["sale_date"], r["owner"],
                            r["server_id"], _name))
             continue
@@ -5034,7 +5203,8 @@ def server_all_clients(server):
 
 
 def public_client(server_id, c, created=None, is_new=False, moved=None,
-                  actual_price_ks=None, is_credit=None, channel=None):
+                  actual_price_ks=None, is_credit=None, channel=None,
+                  dont_count=None):
     """Client dict safe for JSON (no password, no raw link unless asked).
     v6.2.22 (W3, U1): the panel's per-client subId is deliberately NOT
     copied here — it lives only in the server-side merged records and
@@ -5044,7 +5214,13 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
     pre-fill) — absent elsewhere, so no other payload grows.
     v6.2.57 (item 2): channel rides along the same way ('tg' /
     'viber') — the key card shows the TG/VB pill from it; absent
-    (None) = Facebook / pre-v6.2.57, no pill."""
+    (None) = Facebook / pre-v6.2.57, no pill.
+    v6.2.58 (item 4): dont_count rides along the same way — the Edit
+    dialog reads it to pre-fill the "Don't count this key as a sale"
+    box. Unlike channel it is a real boolean: present (True/False)
+    whenever the caller passes it, so unchecked is distinguishable
+    from unknown; absent (None) = the caller did not ask (overview
+    rows)."""
     d = {
         "name": c["name"],
         "server_id": server_id,
@@ -5087,6 +5263,11 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
     # the caller passes it ('' is never passed: Facebook = no pill).
     if channel:
         d["channel"] = channel
+    # v6.2.58 (item 4): the Don't-count flag — present whenever the
+    # caller passes it (True or False), so the Edit dialog can
+    # pre-fill the box checked or unchecked.
+    if dont_count is not None:
+        d["dont_count"] = bool(dont_count)
     # v6.2.22 (W2, item 2): the moved-key tag — the latest move
     # INTO this server for this key, if any. from/to are country
     # CODES only (the tag reads "SG → JP"); the full origin server
@@ -5407,6 +5588,9 @@ def api_clients(server_id):
     # v6.2.57 (item 2): the TG/VB channel per key ('' = Facebook,
     # no pill) — one query for this server only.
     _channels = channel_map(server_id)
+    # v6.2.58 (item 4): the Don't-count flag per key — one query
+    # for this server only; the Edit dialog pre-fills its box
+    # from it (True = ticked, False = counts as a sale).
     # v6.2.49 (item 5): the card warning strip — the same
     # check_key_issues the overview scan uses for the CHECK KEYS bar,
     # so the strip and the bar always agree. Test keys are skipped
@@ -5431,6 +5615,7 @@ def api_clients(server_id):
     _credits = {r["name"] for r in get_db().execute(
         "SELECT name FROM panel_credits WHERE server_id=?",
         (server_id,)).fetchall()}
+    _dont_count = dont_count_map(server_id)
     _clients_out = []
     for c in clients:
         # v6.2.57 (item 4): a moved key's card shows its LIFETIME
@@ -5444,7 +5629,9 @@ def api_clients(server_id):
                             _moves.get(c["name"]),
                             actual_price_ks=_prices.get(c["name"], 0),
                             is_credit=c["name"] in _credits,
-                            channel=_channels.get(c["name"]))
+                            channel=_channels.get(c["name"]),
+                            dont_count=_dont_count.get(c["name"],
+                                                       False))
         if is_test_key(c["name"]):
             _pc["warnings"] = []
         else:
@@ -5560,6 +5747,10 @@ def api_add_key(server_id):
         return jsonify({"ok": False,
                         "error": "channel must be '', 'tg' or "
                                  "'viber'"}), 400
+    # v6.2.58 (item 4): Don't count this key as a sale — the key
+    # never appears in any sales list, even after Paid (when it is
+    # also a credit key). Stored on the panel row, like channel.
+    dont_count = bool(data.get("dont_count"))
     # v6.1.6 (v6.2.45): the GB comes from the SERVER OWNER's preset
     # tier for this protocol — an admin creating a key on a reseller's
     # server must get the reseller's GB, not the admin's own tier. A
@@ -5618,7 +5809,10 @@ def api_add_key(server_id):
                      issuer=current_user()["username"],
                      # v6.2.57 (item 2): the channel rides on the
                      # panel row ('' = Facebook).
-                     channel=channel)
+                     channel=channel,
+                     # v6.2.58 (item 4): Don't-count rides on the
+                     # panel row too (never a sale, even after Paid).
+                     dont_count=dont_count)
     # v6.2.49 (item 9): store the actual price paid — the scan
     # prices this sale from it instead of the preset.
     _price = actual_price
@@ -5662,7 +5856,7 @@ def api_add_key(server_id):
                                   or custom_date is not None),
                     "summary": summary,
                     "credit": is_credit, "price_ks": _price,
-                    "channel": channel})
+                    "channel": channel, "dont_count": dont_count})
 
 
 @app.route("/api/server/<int:server_id>/delete-key", methods=["POST"])
@@ -5696,9 +5890,87 @@ def _key_action_server(server_id):
     return _owned_server(server_id)
 
 
+def _edit_old_terms(server_id, name, old_rec, protocol):
+    """v6.2.58 (item 3, rule 5): the key's terms BEFORE an edit, for
+    telling a no-change edit from a real one. Returns
+    {gb, expiry, months, price} or None when the old live record
+    could not be read (then the edit is treated as a real change —
+    the v6.2.53 behaviour — never assumed to be none).
+      gb: the live limit, rounded the way the Edit dialog pre-fills
+        it (Math.round(limit / 1 GiB)); expiry: the live expiry
+        (unix seconds, 0 = never); months: months_for_duration from
+        the best creation time the panel knows (panel row, native
+        created_at, first-sight stamp — else now, exactly like the
+        dialog's own curMonths pre-fill); price: the recorded actual
+        price, else the EDITOR's preset price for the old terms
+        (the dialog pre-fills the same way: recorded price wins,
+        else the tier price)."""
+    if not old_rec:
+        return None
+    db = get_db()
+    _row = db.execute(
+        "SELECT COALESCE(created_at, 0), COALESCE(actual_price_ks, 0) "
+        "FROM panel_keys WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    _cred = db.execute(
+        "SELECT COALESCE(price_ks, 0) FROM panel_credits "
+        "WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    _fs = db.execute(
+        "SELECT first_seen FROM key_first_seen "
+        "WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    _old_expiry = int(old_rec.get("expiry") or 0)
+    _old_gb = int(round((old_rec.get("limit") or 0) / 1073741824))
+    _created = int(_row[0]) if _row and _row[0] else 0
+    if not _created:
+        _created = int(old_rec.get("created_at") or 0)
+    if not _created and _fs and _fs[0]:
+        _created = int(_fs[0])
+    if not _created:
+        _created = int(time.time())
+    _old_months = (months_for_duration(_created, _old_expiry)
+                   if _old_expiry else 0)
+    _recorded = int(_row[1]) if _row and _row[1] else 0
+    if not _recorded and _cred and _cred[0]:
+        _recorded = int(_cred[0])
+    _editor = current_user()["username"]
+    _old_price = _recorded or (_price_for_row(
+        _editor, {"months": _old_months, "protocol": protocol,
+                  "gb": _old_gb}) or 0)
+    return {"gb": _old_gb, "expiry": _old_expiry,
+            "months": _old_months, "price": int(_old_price)}
+
+
+def _edit_terms_changed(old_terms, gb, months_param, actual_price,
+                        final_expiry_ts):
+    """v6.2.58 (item 3, rule 5): did this edit ACTUALLY change the
+    term, the GB, or the price? Compares the request + the FINAL
+    live state against the pre-edit terms (see _edit_old_terms):
+    a GB typed equal to the live limit, a date/time that leaves the
+    expiry timestamp untouched, a preset tier equal to the current
+    months, a price typed equal to the current price — none of
+    those is a change. None old_terms (unreadable old state) =
+    changed (the safe direction: keep the v6.2.53 behaviour)."""
+    if old_terms is None:
+        return True
+    if gb is not None and int(round(gb)) != old_terms["gb"]:
+        return True
+    if int(final_expiry_ts or 0) != int(old_terms["expiry"] or 0):
+        return True
+    if (months_param is not None
+            and months_param != old_terms["months"]):
+        return True
+    if (actual_price is not None
+            and int(actual_price) != int(old_terms["price"] or 0)):
+        return True
+    return False
+
+
 def _apply_edit_terms(server_id, old_name, new_name, protocol,
                       months_param, actual_price_param, credit_param,
-                      final_gb, final_expiry_ts):
+                      final_gb, final_expiry_ts, terms_changed=True,
+                      dont_count_param=None):
     """v6.2.53 (item 2): after an Edit, refresh the panel record to the
     FINAL edited state under the EDITOR. Called AFTER the server edit
     and AFTER note_key_renamed, so it works on the NEW name.
@@ -5712,13 +5984,27 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
         kept (never zeroed).
       credit_param: True/False to set the credit state, None to leave it.
       final_gb / final_expiry_ts: the key's state after the edit.
+      terms_changed: False when the edit changed NOTHING in the
+        term/GB/price (v6.2.58 item 3, rule 5 — the RayM fix): the
+        recorded issuer and price are then left EXACTLY as they
+        were (a rename-only edit must not flip the sale to the
+        editor, and the first-sight stamp rides along with the
+        rename — see note_key_renamed). True (the default, and the
+        v6.2.53 behaviour) refreshes the record under the editor.
+      dont_count_param: True/False to set the "Don't count this key
+        as a sale" flag, None to leave it (v6.2.58 item 4). It is
+        stored independently of terms_changed — ticking the box
+        alone must not flip the issuer either.
     An edit UPDATES the existing sale/credit record (never a second
     one — no double-count); an already-counted sale keeps its
     created_at (frozen days never move); a credit stays a credit
     until Paid, and un-ticking Credit on a credit key makes it a sale
     dated the edit day (the money arrived today). A key the panel
     never recorded (native key, no sale/credit row) gets its editor +
-    price recorded but NO sale is fabricated — sales accuracy first."""
+    price recorded but NO sale is fabricated — sales accuracy first.
+    A no-change edit records NOTHING except a dont_count toggle:
+    no issuer flip, no price rewrite, no 'renew' row for a native
+    key (the rename already carried its first-sight stamp)."""
     editor = current_user()["username"]
     now = int(time.time())
     db = get_db()
@@ -5761,12 +6047,23 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
         # the editor; the panel row flips to source='credit' (a sale
         # flipped back to credit is un-counted — it is not a sale
         # until Paid).
+        # v6.2.58 (item 3, rule 5): a STILL-credit key edited with
+        # no term/GB/price change keeps its recorded owner — only
+        # the terms refresh (they equal the current ones anyway).
+        # A NEW credit (was a sale) is created under the editor.
         if _cred:
-            db.execute("UPDATE panel_credits SET owner=?, months=?, "
-                       "gb=?, price_ks=?, protocol=?, created_by=? "
-                       "WHERE server_id=? AND name=?",
-                       (editor, final_months, final_gb, final_price,
-                        protocol, editor, server_id, new_name))
+            if terms_changed:
+                db.execute("UPDATE panel_credits SET owner=?, months=?, "
+                           "gb=?, price_ks=?, protocol=?, created_by=? "
+                           "WHERE server_id=? AND name=?",
+                           (editor, final_months, final_gb, final_price,
+                            protocol, editor, server_id, new_name))
+            else:
+                db.execute("UPDATE panel_credits SET months=?, gb=?, "
+                           "price_ks=?, protocol=? "
+                           "WHERE server_id=? AND name=?",
+                           (final_months, final_gb, final_price,
+                            protocol, server_id, new_name))
         else:
             note_credit_created(server_id, new_name, editor,
                                 final_months, final_gb, final_price,
@@ -5792,19 +6089,56 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
                    (server_id, new_name, now))
     elif credit_param is None and _was_credit:
         # Credit untouched, but its terms refresh to the final state
-        # under the editor (months / GB / price).
-        db.execute("UPDATE panel_credits SET owner=?, months=?, gb=?, "
-                   "price_ks=?, protocol=?, created_by=? "
-                   "WHERE server_id=? AND name=?",
-                   (editor, final_months, final_gb, final_price,
-                    protocol, editor, server_id, new_name))
+        # (months / GB / price). v6.2.58 (item 3, rule 5): the owner
+        # only moves to the editor when the terms actually changed —
+        # a no-change edit of a pending credit leaves the owner
+        # alone, exactly like the panel row below.
+        if terms_changed:
+            db.execute("UPDATE panel_credits SET owner=?, months=?, gb=?, "
+                       "price_ks=?, protocol=?, created_by=? "
+                       "WHERE server_id=? AND name=?",
+                       (editor, final_months, final_gb, final_price,
+                        protocol, editor, server_id, new_name))
+        else:
+            db.execute("UPDATE panel_credits SET months=?, gb=?, "
+                       "price_ks=?, protocol=? "
+                       "WHERE server_id=? AND name=?",
+                       (final_months, final_gb, final_price,
+                        protocol, server_id, new_name))
+    # v6.2.58 (item 4): the Don't-count flag is stored on its own —
+    # a tick/untick alone never flips the issuer or the price. A key
+    # with no panel row gets a 'renew' row (created_at=0, never a
+    # sale) carrying the flag, so the scan can exclude it.
+    _dc_stored = None
+    if dont_count_param is not None:
+        db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
+                   "source, dont_count) VALUES(?, ?, 0, 'renew', ?) "
+                   "ON CONFLICT(server_id, name) DO UPDATE SET "
+                   "dont_count=excluded.dont_count",
+                   (server_id, new_name, 1 if dont_count_param else 0))
+        _dc_stored = bool(dont_count_param)
     # Record the editor + final price on the panel row (never
-    # fabricates a sale — see note_key_edited).
-    note_key_edited(server_id, new_name, editor, final_price)
+    # fabricates a sale — see note_key_edited). v6.2.58 (item 3,
+    # rule 5): ONLY when the terms actually changed, or when the
+    # credit state itself changed (a sale flipped to credit, or
+    # Paid — the money arrived today, under the editor). A
+    # no-change edit leaves the recorded issuer and price alone.
+    _credit_state_changed = (
+        (credit_param is True and not _was_credit)
+        or (credit_param is False and _was_credit))
+    if terms_changed or _credit_state_changed:
+        note_key_edited(server_id, new_name, editor, final_price)
+    if _dc_stored is None:
+        _dc_row = db.execute(
+            "SELECT COALESCE(dont_count, 0) FROM panel_keys "
+            "WHERE server_id=? AND name=?",
+            (server_id, new_name)).fetchone()
+        _dc_stored = bool(_dc_row[0]) if _dc_row else False
     db.commit()
     return {"months": final_months, "price_ks": final_price,
             "credit": bool(credit_param) if credit_param is not None
-            else _was_credit}
+            else _was_credit,
+            "dont_count": _dc_stored}
 
 
 def _merged_links(client, rec):
@@ -6022,6 +6356,16 @@ def api_move_key(server_id, name):
             (server_id, name)).fetchone()
         _moved_channel = (_moved_channel_row[0]
                           if _moved_channel_row else "") or ""
+        # v6.2.58 (item 4): Don't-count rides along too — a moved
+        # Don't-count key stays excluded on the destination (the
+        # source row is deleted below, so the flag must be passed
+        # explicitly, exactly like the channel).
+        _moved_dc_row = get_db().execute(
+            "SELECT COALESCE(dont_count, 0) FROM panel_keys "
+            "WHERE server_id=? AND name=?",
+            (server_id, name)).fetchone()
+        _moved_dont_count = bool(_moved_dc_row[0]) \
+            if _moved_dc_row else False
         # v6.2.57 (item 4): the usage carried INTO the source (from
         # its latest move in, if it was itself a move arrival) plus
         # the live used on the source = the TOTAL used at move time;
@@ -6128,7 +6472,8 @@ def api_move_key(server_id, name):
     # v6.2.53 (item 3): the issuer rides along (see above) so a
     # moved panel-issued key keeps its sale attribution.
     note_key_created(target_id, name, source="move",
-                     issuer=_moved_issuer, channel=_moved_channel)
+                     issuer=_moved_issuer, channel=_moved_channel,
+                     dont_count=_moved_dont_count)
     # v6.2.49 (item 4): a credit key moved to another server keeps
     # its pending entry — re-record it on the target (same amount,
     # same issue date) so it stays payable there.
@@ -6505,13 +6850,32 @@ def api_edit_key(server_id, name):
     credit = None
     if "credit" in data:
         credit = bool(data.get("credit"))
+    # v6.2.58 (item 4): Don't count this key as a sale — True/False
+    # when sent, None when the caller did not send it (leave it).
+    dont_count = None
+    if "dont_count" in data:
+        dont_count = bool(data.get("dont_count"))
     if (gb is None and new_date is None and new_name_base is None
             and new_time is None and new_full_name is None
             and months_param is None and actual_price is None
-            and credit is None):
+            and credit is None and dont_count is None):
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
+        # v6.2.58 (item 3, rule 5): the key's state BEFORE the edit
+        # (see _edit_old_terms) — a no-change edit must not re-date
+        # the key or flip its issuer. An unreadable old state means
+        # the edit is treated as a real change (never assumed none).
+        _old_rec = None
+        try:
+            if server["type"] == "xui":
+                _old_rec = client.get_merged_client(name)
+            else:
+                _old_rec = client.get_user(name)
+        except Exception:  # noqa: BLE001 - old state unknown
+            _old_rec = None
+        _old_terms = _edit_old_terms(server_id, name, _old_rec,
+                                     "outline")
         gb_bytes = int(gb * 1073741824) if gb is not None else None
         if server["type"] == "xui":
             # v6.1.5: edits BOTH sides of a dual customer (a date
@@ -6530,8 +6894,15 @@ def api_edit_key(server_id, name):
             links = None
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    # v6.2.58 (item 3, rule 5): did the term, GB or price ACTUALLY
+    # change? A rename-only edit carries the first-sight stamp to
+    # the new name (no re-date) and keeps the recorded issuer.
+    _terms_changed = _edit_terms_changed(
+        _old_terms, gb, months_param, actual_price,
+        rec.get("expiry") or 0)
     if new_name != name:
-        note_key_renamed(server_id, name, new_name)
+        note_key_renamed(server_id, name, new_name,
+                         carry_first_seen=not _terms_changed)
     # v6.2.18 (item 1): an Edit that EXTENDS the expiry is a renewal
     # too — stamp it so the New badge lights for 24h. A GB-only or
     # name-only edit is not a renewal.
@@ -6540,12 +6911,16 @@ def api_edit_key(server_id, name):
             and new_date > _old_date:
         note_key_renewed(server_id, new_name)
     # v6.2.53 (item 2): refresh the panel record to the FINAL edited
-    # state under the EDITOR (see _apply_edit_terms).
+    # state under the EDITOR (see _apply_edit_terms). v6.2.58
+    # (item 3, rule 5): a no-change edit refreshes nothing except a
+    # dont_count toggle — the issuer and price stay as recorded.
     _final_gb = gb if gb is not None else int(
         (rec.get("limit") or 0) // 1073741824)
     _edit_terms = _apply_edit_terms(server_id, name, new_name, "outline",
                                     months_param, actual_price, credit,
-                                    _final_gb, rec.get("expiry") or 0)
+                                    _final_gb, rec.get("expiry") or 0,
+                                    terms_changed=_terms_changed,
+                                    dont_count_param=dont_count)
     # v6.2.57 (item 4): a GB edit changes the key's terms — the
     # carried lifetime display no longer applies, so the latest
     # move record's carried values are cleared (the key keeps its
@@ -6572,7 +6947,8 @@ def api_edit_key(server_id, name):
             "gb": int((rec.get("limit") or 0) // 1073741824),
             "months": _edit_terms["months"],
             "price_ks": _edit_terms["price_ks"],
-            "credit": _edit_terms["credit"]}
+            "credit": _edit_terms["credit"],
+            "dont_count": _edit_terms["dont_count"]}
     if links:
         resp["links"] = links
     if server["type"] == "xui":
@@ -7347,11 +7723,12 @@ def _compute_overview_payload():
     stats + the three key lists in a single pass (replaces the old
     7-day /api/expiring scan for the dashboard):
       stats: active keys, keys expiring within 3 days, expired keys
-        (TRUE totals across all visible servers — feeds the 4 stat cards),
-        plus "online" (v6.1.3): keys connected right now, counted from
-        the same scan (3X-UI onlines endpoint / Marzban online_at) —
-        feeds the "Online now" strip. A reseller's stats cover only
-        their own servers, like everything else in this payload.
+        (v6.2.58 item 2: ONLY the viewing owner's own keys — the
+        admin's cards are KHP-only, not global — feeds the 4 stat
+        cards), plus "online" (v6.1.3): keys connected right now,
+        counted from the same scan (3X-UI onlines endpoint /
+        Marzban online_at) — feeds the "Online now" strip. The
+        TOTAL sections below stay global aggregates.
       by_owner: owner -> {totals, expiring, low_gb, expired} — the same
         three lists SCOPED to one owner (the Super Admin's own servers,
         or one reseller's servers). The dashboard renders the three
@@ -7360,10 +7737,12 @@ def _compute_overview_payload():
         with the stat cards; each list is capped at 100 rows.
       per_server_online (v6.1.4): server_id -> keys connected right
         now on THAT server, counted from the same scan with the same
-        per-client check as stats["online"] (so the per-server counts
-        sum to stats["online"]); null when that server's scan failed
-        (down/unreachable) — the client never shows a fake number.
-        A reseller's map covers only their own servers.
+        per-client check as stats["online"]; null when that server's
+        scan failed (down/unreachable) — the client never shows a
+        fake number. A reseller's map covers only their own servers.
+        (v6.2.58 item 2: the per-entry counts no longer sum to
+        stats["online"] — stats is once-per-backend per owner, the
+        per-server counts are per entry.)
       total (v6.1.2): the same three lists MERGED across all visible
         servers (the admin's 54; a reseller's own servers only), same
         sort orders, same 100-row cap; totals are the TRUE global
@@ -7443,6 +7822,20 @@ def _compute_overview_payload():
     # entry (see panel_credit_owners) — the live loop and the
     # move-out re-add below both need it, so it is built once here.
     credit_owners = panel_credit_owners()
+    # v6.2.58 (item 4): which names are ticked "Don't count this key
+    # as a sale", per entry (see dont_count_owners) — the live loop
+    # and the move-out re-add below both need it, so it is built
+    # once here.
+    dc_owners = dont_count_owners()
+    # v6.2.58 (item 8): the move path per key (see move_path_map) —
+    # the live loop and the move-out re-add below both need it, so
+    # it is built once here. latest_move_dest_map is the tap target
+    # (the key's CURRENT server); _visible_ids/_visible_names keep
+    # a reseller from being pointed at a server they cannot open.
+    _move_paths = move_path_map()
+    _latest_move_dest = latest_move_dest_map()
+    _visible_ids = {s["id"] for s in servers}
+    _visible_names = {s["id"]: s["name"] for s in servers}
     # v6.2.51 (item 3): server id -> backend key, for the re-add
     # guard (a moved credit's debt lives on the DESTINATION
     # backend, not the source's).
@@ -7497,6 +7890,13 @@ def _compute_overview_payload():
     total = 0
     n_online = 0
     n_expiring = n_low = n_expired = 0
+    # v6.2.58 (item 2): owner -> {total, active, online} — the top
+    # stat cards count ONLY the viewing owner's own keys (admin's
+    # cards are KHP-only, not global). Expiring / low-GB / expired
+    # come from the per-owner buckets below (by_owner totals), so
+    # the cards and the bottom bars can never disagree. The GLOBAL
+    # counters above stay for the TOTAL sections (total_bucket).
+    _owner_stats = {}
     # v6.2.57 (item 3): (backend, name) keys already classified —
     # the classification below counts and lists each key ONCE per
     # backend, bucketed by the KEY's owner (not the server entry's).
@@ -7553,6 +7953,20 @@ def _compute_overview_payload():
                 _p, _g = _sold_proto_gb(_type, _c)
                 _per[_c["name"]] = (_p, _g)
                 _scan_by_name.setdefault(_c["name"], (_p, _g))
+    # v6.2.58 (item 1, Su rule): every live client name on ANY
+    # backend (FULL live names — the Aungw lesson), for the
+    # move-out re-add below: a key on no live list anywhere was
+    # deleted from its last server and must not be re-added from
+    # its move record. Only meaningful when every backend answered
+    # — a down backend's keys are unknown, never assumed gone.
+    _all_live_names = set()
+    _all_backends_ok = True
+    for _bk, (_cl, _on, _ok) in scan_results.items():
+        if not _ok:
+            _all_backends_ok = False
+            continue
+        for _c in _cl:
+            _all_live_names.add(_c["name"])
     any_failed = False
     for full, (clients, online, ok) in (
             (s, scan_results[backend_key(s)]) for s in servers):
@@ -7577,14 +7991,25 @@ def _compute_overview_payload():
             _first = _dk not in _class_seen
             if _first:
                 _class_seen.add(_dk)
+            # v6.2.58 (item 2): the key's OWNER owns the row —
+            # issuer first, then tag, then untagged-shared -> admin
+            # (the same rule as the sold rows, see _list_key_owner).
+            # Computed here, once per key, so the online / total /
+            # active counters below can bucket by owner too.
+            _owner = _list_key_owner(c["name"], full, issuer_map,
+                                     all_backend_ids)
+            _ost = _owner_stats.setdefault(
+                _owner, {"total": 0, "active": 0, "online": 0})
             if c.get("online") is True or (
                     online is not None and c.get("name") in online):
                 n_server_online += 1
                 if _first:
                     n_online += 1
+                    _ost["online"] += 1
             if not _first:
                 continue
             total += 1
+            _ost["total"] += 1
             # v6.2.57 (item 4): the lifetime usage (carried + live,
             # original limit) drives the classification, so a moved
             # key expires by GB exactly when its live use reaches
@@ -7594,13 +8019,11 @@ def _compute_overview_payload():
             used = _ca.get("used") or 0
             limit = _ca.get("limit") or 0
             enable = _ca.get("enable", True)
-            # v6.2.57 (item 3): the key's OWNER owns the row —
-            # issuer first, then tag, then untagged-shared -> admin
-            # (the same rule as the sold rows). The row points at
-            # the owner's entry on the backend, so the tap opens a
+            # v6.2.57 (item 3): the key's OWNER owns the row (see
+            # the _owner computation at the top of this loop — the
+            # same rule as the sold rows). The row points at the
+            # owner's entry on the backend, so the tap opens a
             # server the owner can actually open.
-            _owner = _list_key_owner(c["name"], full, issuer_map,
-                                     all_backend_ids)
             _row_entry = _backend_owner_entry.get((_bk, _owner)) or full
             _rb = bucket(buckets, _owner)
             _rcreated = created_maps[_row_entry["id"]]
@@ -7623,6 +8046,7 @@ def _compute_overview_payload():
             if enable and (not exp or exp > now) and \
                     (not limit or used < limit):
                 active += 1
+                _ost["active"] += 1
             # v6.2.25 (W4, q): 90%+ GB used, not expired — the amber
             # warning strip on the admin dashboard. pct comes from
             # public_client, so the strip and the list agree exactly.
@@ -7761,6 +8185,12 @@ def _compute_overview_payload():
                     # a panel-created credit key, for reseller keys
                     # named in their native 3X-UI/Marzban.
                     continue
+                if dont_count_sids_on_backend(
+                        c["name"], same_backend_ids, dc_owners):
+                    # v6.2.58 (item 4): a Don't-count key is never
+                    # a sale — on ANY entry of this backend (the
+                    # flag may sit on another entry's panel row).
+                    continue
                 # v6.2.14: shared-backend attribution (Hoddify rule).
                 # This panel created this name on ANOTHER entry of
                 # the same backend, and not on this entry — it is
@@ -7875,7 +8305,12 @@ def _compute_overview_payload():
                     _bucket_owner, []).append({
                     "name": strip_key_date(c["name"]),
                     "months": months,
-                    "country": full["country"],
+                    # v6.2.58 (item 8): a moved key's row shows its
+                    # move path ('SG->JP', 'SG->JP->TH') instead of
+                    # the single country; an unmoved key keeps the
+                    # single country, as before.
+                    "country": _move_paths.get(c["name"])
+                    or full["country"],
                     "server": _row_entry["name"],
                     # v6.2.10 (item 3): tapping a buyer jumps to
                     # their key — the box needs the server id and
@@ -7929,6 +8364,28 @@ def _compute_overview_payload():
                             all_backend_ids.get(_dest_bk, ()),
                             credit_owners):
                         continue
+                # v6.2.58 (item 1, Su rule): a key on NO live client
+                # list on ANY backend was deleted from its last
+                # server — do NOT re-add its sale from the move
+                # record. Only when every backend answered: a down
+                # backend's keys are unknown, never assumed gone.
+                # Matched by FULL live name (the Aungw lesson).
+                if (_all_backends_ok
+                        and m["key_name"] not in _all_live_names):
+                    continue
+                # v6.2.58 (item 4): a Don't-count key never counts —
+                # the flag rode along to the destination row on the
+                # move, so check the destination backend (and the
+                # source backend, for a key re-created there).
+                if dont_count_sids_on_backend(
+                        m["key_name"], same_backend_ids, dc_owners):
+                    continue
+                _dc_bk = _sid_to_backend.get(m.get("to_server_id") or 0)
+                if _dc_bk and dont_count_sids_on_backend(
+                        m["key_name"],
+                        all_backend_ids.get(_dc_bk, ()),
+                        dc_owners):
+                    continue
                 _sale_kept.add(m["key_name"])
                 mdate = datetime.fromtimestamp(
                     m["orig_created_at"], MM).date()
@@ -7985,6 +8442,28 @@ def _compute_overview_payload():
                         _m_price = _price_map.get((_sid, m["key_name"]))
                         if _m_price is not None:
                             break
+                # v6.2.58 (item 8): the tap target jumps to the
+                # key's CURRENT server — the latest move's
+                # destination — not the source server the sale
+                # re-adds from (the key no longer lives there).
+                # Only when the key is live on that destination
+                # backend; otherwise the first visible entry whose
+                # backend has it live; otherwise the source entry
+                # (a reseller must never be pointed at a server
+                # they cannot open).
+                _cur_sid = _latest_move_dest.get(m["key_name"])
+                _cur_bk = _sid_to_backend.get(_cur_sid or 0)
+                if not _cur_bk or not any(
+                        m["key_name"] in _scan_by_server.get(_sid, ())
+                        for _sid in all_backend_ids.get(_cur_bk, ())):
+                    _cur_sid = None
+                    for _s in servers:
+                        if m["key_name"] in _scan_by_server.get(
+                                _s["id"], {}):
+                            _cur_sid = _s["id"]
+                            break
+                if _cur_sid is None or _cur_sid not in _visible_ids:
+                    _cur_sid = full["id"]
                 sold_by_owner_rows.setdefault(
                     _m_bucket, []).append({
                     "name": strip_key_date(m["key_name"]),
@@ -7992,9 +8471,15 @@ def _compute_overview_payload():
                     # v6.2.51 (item 5): same-day buy + change shows
                     # the LAST-changed country (the move's
                     # destination); any other day keeps the original.
-                    "country": moved_sale_country(m, full["country"]),
-                    "server": full["name"],
-                    "server_id": full["id"],
+                    # v6.2.58 (item 8): a moved key's row shows its
+                    # move path ('SG->JP', 'SG->JP->TH') instead —
+                    # the path carries both ends already, so it wins
+                    # over the single country.
+                    "country": _move_paths.get(m["key_name"])
+                    or moved_sale_country(m, full["country"]),
+                    "server": _visible_names.get(_cur_sid,
+                                                 full["name"]),
+                    "server_id": _cur_sid,
                     "key": m["key_name"],
                     "created_at": m["orig_created_at"],
                     "protocol": _rproto,
@@ -8265,10 +8750,25 @@ def _compute_overview_payload():
                                  "money": _money}],
                        "total_keys": _keys, "total_months": _months,
                        "total_money": _money}
+    # v6.2.58 (item 2): the top stat cards count ONLY the viewing
+    # owner's own keys — the caller's per-owner bucket (the admin's
+    # cards are KHP-only, not global). Expiring / low-GB / expired
+    # read straight off the bottom-bar totals, so the cards and the
+    # bars agree by construction; total / active / online come from
+    # the per-owner counters in the classification loop. The TOTAL
+    # sections (payload["total"], built from the GLOBAL counters)
+    # are untouched.
+    _my_totals = (by_owner.get(me) or {}).get(
+        "totals", {"expiring_3d": 0, "low_gb": 0, "expired": 0})
+    _my_stats = _owner_stats.get(
+        me, {"total": 0, "active": 0, "online": 0})
     payload = {"ok": True,
-               "stats": {"total": total, "active": active,
-                         "expiring_3d": n_expiring, "low_gb": n_low,
-                         "expired": n_expired, "online": n_online},
+               "stats": {"total": _my_stats["total"],
+                         "active": _my_stats["active"],
+                         "expiring_3d": _my_totals.get("expiring_3d", 0),
+                         "low_gb": _my_totals.get("low_gb", 0),
+                         "expired": _my_totals.get("expired", 0),
+                         "online": _my_stats["online"]},
                "per_server_online": {str(k): v
                                      for k, v in per_server_online.items()},
                "by_owner": by_owner,
@@ -8760,6 +9260,9 @@ def api_add_vless_key(server_id):
         return jsonify({"ok": False,
                         "error": "channel must be '', 'tg' or "
                                  "'viber'"}), 400
+    # v6.2.58 (item 4): Don't count this key as a sale — same rule
+    # as the Outline route (see api_add_key).
+    dont_count = bool(data.get("dont_count"))
     # v6.1.6 (v6.2.45): GB from the SERVER OWNER's VLESS preset tier
     # (see resolve_preset_gb) — not the caller's own tier, so an admin
     # creating on a reseller's server gets the reseller's GB; a GB
@@ -8807,7 +9310,10 @@ def api_add_vless_key(server_id):
                      issuer=current_user()["username"],
                      # v6.2.57 (item 2): the channel rides on the
                      # panel row ('' = Facebook).
-                     channel=channel)
+                     channel=channel,
+                     # v6.2.58 (item 4): Don't-count rides on the
+                     # panel row too (see api_add_key).
+                     dont_count=dont_count)
     # v6.2.49 (items 4 + 9): actual price + credit — same rule as
     # the Outline route (see api_add_key).
     _price = actual_price
@@ -8849,7 +9355,7 @@ def api_add_vless_key(server_id):
                                   or custom_date is not None),
                     "summary": summary,
                     "credit": is_credit, "price_ks": _price,
-                    "channel": channel})
+                    "channel": channel, "dont_count": dont_count})
 
 
 # ---------------------------------------------------------------- v6.1 bulk keys
@@ -9369,13 +9875,28 @@ def api_edit_vless_key(server_id, name):
     credit = None
     if "credit" in data:
         credit = bool(data.get("credit"))
+    # v6.2.58 (item 4): Don't count this key as a sale — True/False
+    # when sent, None when the caller did not send it (leave it).
+    dont_count = None
+    if "dont_count" in data:
+        dont_count = bool(data.get("dont_count"))
     if (gb is None and new_date is None and new_name_base is None
             and new_time is None and new_full_name is None
             and months_param is None and actual_price is None
-            and credit is None):
+            and credit is None and dont_count is None):
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
+        # v6.2.58 (item 3, rule 5): the key's state BEFORE the edit
+        # (see _edit_old_terms) — same rule as the Outline edit
+        # endpoint above.
+        _old_rec = None
+        try:
+            _old_rec = client.get_vless_client(name)
+        except Exception:  # noqa: BLE001 - old state unknown
+            _old_rec = None
+        _old_terms = _edit_old_terms(server_id, name, _old_rec,
+                                     "vless")
         gb_bytes = int(gb * 1073741824) if gb is not None else None
         rec, new_name = client.edit_vless_client(name, gb_bytes, new_date,
                                                  new_name_base, new_time,
@@ -9383,15 +9904,26 @@ def api_edit_vless_key(server_id, name):
         links = client.build_vless_links(rec)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    # v6.2.58 (item 3, rule 5): did the term, GB or price ACTUALLY
+    # change? A rename-only edit carries the first-sight stamp to
+    # the new name (no re-date) and keeps the recorded issuer.
+    _terms_changed = _edit_terms_changed(
+        _old_terms, gb, months_param, actual_price,
+        rec.get("expiry") or 0)
     if new_name != name:
-        note_key_renamed(server_id, name, new_name)
+        note_key_renamed(server_id, name, new_name,
+                         carry_first_seen=not _terms_changed)
     # v6.2.53 (item 2): refresh the panel record to the FINAL edited
-    # state under the EDITOR (see _apply_edit_terms).
+    # state under the EDITOR (see _apply_edit_terms). v6.2.58
+    # (item 3, rule 5): a no-change edit refreshes nothing except a
+    # dont_count toggle — the issuer and price stay as recorded.
     _final_gb = gb if gb is not None else int(
         (rec.get("limit") or 0) // 1073741824)
     _edit_terms = _apply_edit_terms(server_id, name, new_name, "vless",
                                     months_param, actual_price, credit,
-                                    _final_gb, rec.get("expiry") or 0)
+                                    _final_gb, rec.get("expiry") or 0,
+                                    terms_changed=_terms_changed,
+                                    dont_count_param=dont_count)
     # v6.2.57 (item 4): a GB edit clears the carried lifetime
     # display (see the Outline edit above).
     if gb is not None:
@@ -9410,6 +9942,7 @@ def api_edit_vless_key(server_id, name):
     resp["months"] = _edit_terms["months"]
     resp["price_ks"] = _edit_terms["price_ks"]
     resp["credit"] = _edit_terms["credit"]
+    resp["dont_count"] = _edit_terms["dont_count"]
     _audit("key_edited", "VLESS key %s edited -> %s" % (name, new_name), target=new_name, server_id=server_id)
     return jsonify(resp)
 
