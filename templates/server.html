@@ -76,7 +76,7 @@
     <div id="add-form">
       <label>Customer name</label>
       <input id="add-name" placeholder="e.g. MgBhone" autocomplete="off">
-      <div class="auto-name-row"><p class="muted small">The key name is made automatically: Name__D_M_YYYY (expiry date).</p>
+      <div class="auto-name-row" style="justify-content:flex-end;margin-top:20px">
       <button type="button" class="btn sm" id="add-submit-top" onclick="submitAddKey()">Create</button></div>
       <div id="add-proto-wrap" style="display:none">
         <label>Key type</label>
@@ -102,10 +102,17 @@
       <label>Custom GB</label>
       <input id="add-gb" type="number" min="1" step="1" placeholder="e.g. 750 — overrides the preset above">
       <label>Custom expiry date</label>
-      <!-- v6.2.58 (item 6): day-first text field — the native date
-           picker renders mm/dd/yyyy in this Chromium, so the date
-           is typed dd / mm / yyyy and parsed in app.js. -->
-      <input id="add-date" type="text" inputmode="numeric" placeholder="dd / mm / yyyy" autocomplete="off">
+      <!-- v6.2.59 (item 3): the calendar is back, day-first
+           (DD / MM / YYYY) — a native date picker follows the
+           phone/browser locale and showed month-first, so the
+           popup is custom (see calOpen in app.js). Typing still
+           works: dd / mm / yyyy, parsed in app.js. -->
+      <div class="cal-wrap">
+        <input id="add-date" type="text" inputmode="numeric" placeholder="dd / mm / yyyy" autocomplete="off">
+        <button type="button" class="cal-btn" id="add-cal-btn" aria-label="Open calendar">📅</button>
+      </div>
+      <label>Custom expiry time</label>
+      <input id="add-time" type="time">
       <div style="height:16px"></div>
       <!-- v6.2.49 (item 4): Credit — INSIDE the single Add Key form
            (still ONE Add Key button, never two). A credit key is
