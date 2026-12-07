@@ -4525,10 +4525,12 @@ function renderServersByOwner(el, list, f) {
    reseller's own dashboard — the card key is that, or 'own' for
    the reseller case. Collapsed: title + totals subtitle + the
    PINNED rows only. Expanded: ALL servers FLAT (no country
-   grouping), 60px rows (pin | flag | name | [gold "sales" pill] |
-   N keys | online dot). Pinned rows move to the TOP of the
-   expanded list, in pin order. The pin state is MANUAL, per user,
-   server-side (user_server_pins); NO auto-pin, NO "MAIN" label.
+   grouping), 60px rows (pin | flag | name | N keys | online dot).
+   Pinned rows move to the TOP of the expanded list, in pin order.
+   The pin state is MANUAL, per user, server-side (user_server_pins);
+   NO auto-pin, NO "MAIN" label. v6.2.53 (item 6): the gold "sales"
+   word pill is REMOVED from pinned rows (it squeezed the row on
+   the ~390px phone) — the pin itself is the marker.
    v6.2.52 (item 2): the pill is the word "sales" only — the
    count badge is gone. (item 4) the title is "MY SERVERS".
    (item 8) the collapsed hint is tappable — it expands the card.
@@ -4595,11 +4597,13 @@ function serversCardRowHtml(s, showPin) {
   const h = HEALTH[s.id] || {};
   const online = h.online === true;
   const pinned = PIN_SET.has(s.id);
-  // v6.2.52 (item 2): the gold pill on a pinned server is the
-  // WORD "sales" ONLY — no number. The count badge ("N sales")
-  // is gone: "sales" is NOT the sold-key count; a pinned server
-  // is one he will sell from TODAY, and the pill marks it.
-  const badge = pinned ? '<span class="sale-badge">sales</span>' : '';
+  // v6.2.53 (item 6): the gold "sales" word pill is GONE — it
+  // squeezed the row on the ~390px phone so server names truncated
+  // ("SBH-JP-PREMI..") and key counts were cut off ("9.. keys").
+  // The pin itself (row pinned to the top) is the marker — no badge
+  // needed. A row now shows: pin | flag | full name | N keys |
+  // online dot. (v6.2.52 item 2 added the pill; the user ordered
+  // it removed 2026-12-07 11:12.)
   const keys = (h.clients != null) ?
     '<span class="servers-keys">' + h.clients.toLocaleString('en-US') + ' keys</span>' : '';
   // The pin button shows ONLY in the expanded list (the approved
@@ -4611,7 +4615,7 @@ function serversCardRowHtml(s, showPin) {
     pin +
     '<span class="servers-flag">' + flagFor(s.country || '') + '</span>' +
     '<span class="servers-name">' + esc(s.name) + '</span>' +
-    badge + keys +
+    keys +
     '<span class="dot ' + (online ? 'on' : 'off') + '"></span></div>';
 }
 function serversCardHtml(servers, f, keyPrefix) {
@@ -8098,11 +8102,21 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   if (gbVal == null) gbVal = 400;
   if (!dateVal) dateVal = '';
   openActionModal('Edit key — ' + name,
-    '<p class="muted">GB can be any number. A new expiry date renames the key to that date; used traffic is kept. The name box holds the full key name — what you type is the new name.</p>' +
+    '<p class="muted">Preset sets the months, GB and price; change the price only if the customer paid a different amount. A new expiry date renames the key to that date; used traffic is kept. The name box holds the full key name — what you type is the new name.</p>' +
     '<div style="height:12px"></div>' +
     '<label>Customer name</label>' +
     '<input id="edit-name" type="text" value="' + esc(name) + '">' +
     '<div style="height:12px"></div>' +
+    // v6.2.53 (item 1): Preset / Actual price / Credit — the same
+    // fields as Add Key, pre-filled with the key's CURRENT values
+    // (see the population code after openActionModal). An edited
+    // key is treated as a NEW key under the EDITOR, in the final
+    // edited state — so every field here is editable.
+    '<label>Preset</label>' +
+    '<div class="seg" id="edit-months"></div>' +
+    '<label>Actual price (Ks)</label>' +
+    '<input id="edit-price" type="number" min="1" step="1" placeholder="Preset price">' +
+    '<p class="muted small">Preset price. Change it only if the customer paid a different amount.</p>' +
     '<label>GB limit</label>' +
     '<input id="edit-gb" type="number" min="1" step="1" value="' + gbVal + '">' +
     '<div class="seg" style="margin:8px 0 14px">' +
@@ -8115,8 +8129,51 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
     '<input id="edit-time" type="time" value="' + timeVal + '">' +
     '<p class="muted small">Leave the time blank for the default (midnight after the date / 23:59). A time only applies with a date.</p>' +
     '<div style="height:12px"></div>' +
+    '<label class="credit-check"><input type="checkbox" id="edit-credit">' +
+    '<span><b>Credit — customer pays later</b><br>' +
+    '<span class="muted small">Not counted as a sale until Paid.</span></span></label>' +
+    '<div style="height:12px"></div>' +
     '<div class="row"><button class="btn" id="edit-save" style="flex:1" onclick="submitEdit(' + serverId + ', \'' + esc(name).replace(/'/g, "\\'") + '\', this, \'' + (proto || 'outline') + '\')">Save changes</button>' +
     '<button class="btn ghost" style="flex:1" onclick="closeActionModal()">Cancel</button></div>');
+  // v6.2.53 (item 1): pre-fill the new fields with the key's
+  // CURRENT values. The preset tier matching the key's current
+  // (months, GB) is pre-selected; a custom key (no tier matches)
+  // leaves no tier selected, and the server then recomputes the
+  // term from the edit day. The months come from created_at +
+  // expiry — the same rule the scan uses for a sale's months.
+  EDIT_PROTO = proto || 'outline';
+  renderPresetButtons('edit-months', EDIT_PROTO);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const curMonths = c ? monthsForDuration(c.created_at || nowSec, c.expiry || 0) : 0;
+  const em = document.getElementById('edit-months');
+  if (em) {
+    em.querySelectorAll('button').forEach(b => b.classList.remove('sel'));
+    const tiers = (MY_PRESETS && MY_PRESETS[EDIT_PROTO]) || [];
+    const idx = tiers.findIndex(t => t.months === curMonths && t.gb === gbVal);
+    if (idx >= 0) {
+      const btns = em.querySelectorAll('button');
+      if (btns[idx]) btns[idx].classList.add('sel');
+    }
+    em.addEventListener('click', () => prefillEditPrice());
+  }
+  // Actual price: the recorded price wins; else the tier price.
+  // A recorded price that IS the pre-selected tier's price is a
+  // tier price, not a custom one — a tier change may refill it.
+  const ep = document.getElementById('edit-price');
+  EDIT_PRICE_PREFILLED = null;
+  if (ep) {
+    const recPrice = (c && c.actual_price_ks) ? c.actual_price_ks : 0;
+    if (recPrice > 0) {
+      ep.value = recPrice;
+      const tp = presetPriceForEdit();
+      if (tp !== null && tp === recPrice) EDIT_PRICE_PREFILLED = recPrice;
+    } else {
+      prefillEditPrice();
+    }
+  }
+  // Credit: the key's current credit state.
+  const ec = document.getElementById('edit-credit');
+  if (ec) ec.checked = !!(c && c.is_credit);
 }
 async function submitEdit(serverId, name, btn, proto) {
   clearQuietSync();
@@ -8140,7 +8197,21 @@ async function submitEdit(serverId, name, btn, proto) {
   const nameRaw = (document.getElementById('edit-name').value || '').trim();
   if (nameRaw && nameRaw !== name) body.full_name = nameRaw;
   if (dateRaw && /^\d{4}-\d{2}-\d{2}$/.test(dateRaw) && dateRaw !== nameDateISO(name)) body.expiry_date = dateRaw;
-  if (!body.gb && !body.expiry_date && !body.full_name && !body.expiry_time) { toast('Change the name, GB, date or time first'); return; }
+  // v6.2.53 (items 1+2): the Preset / Actual Price / Credit fields.
+  // months = the picked preset tier (the server recomputes the term
+  // from the edit day when no tier is picked); actual_price = the
+  // typed price; credit = the checkbox state, always sent — an edit
+  // refreshes the sale/credit record under the EDITOR.
+  const tier = selectedTier('edit-months');
+  if (tier) body.months = tier.months;
+  const priceRaw = (document.getElementById('edit-price').value || '').trim();
+  if (priceRaw !== '') {
+    const price = parseInt(priceRaw, 10);
+    if (!isNaN(price) && price > 0) body.actual_price = price;
+  }
+  const creditEl = document.getElementById('edit-credit');
+  if (creditEl) body.credit = creditEl.checked;
+  if (!body.gb && !body.expiry_date && !body.full_name && !body.expiry_time && !body.months && !body.actual_price && body.credit === undefined) { toast('Change the name, GB, date, time, preset, price or credit first'); return; }
   btn.disabled = true; btn.textContent = 'Saving…';
   try {
     const base = proto === 'vless'
@@ -8152,14 +8223,16 @@ async function submitEdit(serverId, name, btn, proto) {
     if (j.name && j.name !== name) {
       if (proto === 'vless') {
         showActionResult(j.name, j.links.ws || j.link,
-          'edited • ' + j.gb + ' GB • exp ' + j.expiry_h, j.links.xhttp);
+          'edited • ' + j.gb + ' GB • exp ' + j.expiry_h +
+          (j.credit ? ' • Credit — not counted as a sale until Paid' : ''), j.links.xhttp);
       } else {
         // v6.1.5: a dual customer also edited its VLESS side.
-        showActionResult(j.name, j.link, 'edited • ' + j.gb + ' GB • exp ' + j.expiry_h,
+        showActionResult(j.name, j.link, 'edited • ' + j.gb + ' GB • exp ' + j.expiry_h +
+          (j.credit ? ' • Credit — not counted as a sale until Paid' : ''),
           j.links ? j.links.xhttp : undefined);
       }
     } else {
-      toast('Updated • ' + j.gb + ' GB • exp ' + j.expiry_h);
+      toast('Updated • ' + j.gb + ' GB • exp ' + j.expiry_h + (j.credit ? ' • Credit' : ''));
       closeActionModal();
     }
     // v6.2.24 (item 2): an EDITED key renders EXPANDED — its new
@@ -8222,6 +8295,31 @@ function prefillAddPrice() {
   if (cur === '' || cur === String(ADD_PRICE_PREFILLED)) {
     el.value = price;
     ADD_PRICE_PREFILLED = price;
+  }
+}
+/* v6.2.53 (item 1): the Edit dialog's Actual price pre-fill — the
+   same rule as prefillAddPrice (the selected tier's preset price,
+   refilled on a tier change only while the user has not typed their
+   own price). EDIT_PROTO is the dialog's protocol (outline/vless),
+   set by openEditModal. */
+let EDIT_PRICE_PREFILLED = null;
+let EDIT_PROTO = 'outline';
+function presetPriceForEdit() {
+  const tier = selectedTier('edit-months');
+  if (!tier || !MY_PRESETS) return null;
+  const tiers = MY_PRESETS[EDIT_PROTO] || [];
+  const t = tiers.find(x => x.months === tier.months && x.gb === tier.gb);
+  return t ? t.price : null;
+}
+function prefillEditPrice() {
+  const el = document.getElementById('edit-price');
+  if (!el) return;
+  const price = presetPriceForEdit();
+  if (price === null) return;
+  const cur = (el.value || '').trim();
+  if (cur === '' || cur === String(EDIT_PRICE_PREFILLED)) {
+    el.value = price;
+    EDIT_PRICE_PREFILLED = price;
   }
 }
 /* v6.2.49 (item 11): the customer name without its date suffix
