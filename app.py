@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.56"
+APP_VERSION = "6.2.57"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -803,11 +803,32 @@ def ensure_schema():
                               moved_by TEXT NOT NULL DEFAULT '',
                               moved_at INTEGER NOT NULL,
                               orig_created_at INTEGER,
-                              months INTEGER)""")
+                              months INTEGER,
+                              carried_used_bytes INTEGER NOT NULL DEFAULT 0,
+                              orig_limit_bytes INTEGER NOT NULL DEFAULT 0)""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_moves_to "
                        "ON panel_moves(to_server_id, key_name, moved_at)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_moves_from "
                        "ON panel_moves(from_server_id, moved_at)")
+            # v6.2.57 (item 4): carried-usage columns on panel_moves
+            # (see the CREATE TABLE above) — same self-heal pattern
+            # as panel_keys: an existing DB keeps its table, so the
+            # columns land here. 0 = moved before v6.2.57 (usage
+            # unrecoverable — the source key is already deleted).
+            # carried_used_bytes = the key's TOTAL used at move time;
+            # orig_limit_bytes = its ORIGINAL limit (the backend
+            # enforces the remainder; the card shows the lifetime
+            # usage).
+            _pm_cols = [r[1] for r in
+                        db.execute("PRAGMA table_info(panel_moves)")]
+            if _pm_cols and "carried_used_bytes" not in _pm_cols:
+                db.execute("ALTER TABLE panel_moves ADD COLUMN "
+                           "carried_used_bytes INTEGER NOT NULL "
+                           "DEFAULT 0")
+            if _pm_cols and "orig_limit_bytes" not in _pm_cols:
+                db.execute("ALTER TABLE panel_moves ADD COLUMN "
+                           "orig_limit_bytes INTEGER NOT NULL "
+                           "DEFAULT 0")
             # v6.2.17 (items 2-3): thread_reads is the Seen clock —
             # WHEN the user last opened a thread (not just how far
             # they read); user_presence is the last-seen clock for
@@ -919,6 +940,14 @@ def ensure_schema():
             # = recorded before v6.2.53 (tag/untagged rules apply).
             if cols and "issuer" not in cols:
                 db.execute("ALTER TABLE panel_keys ADD COLUMN issuer "
+                           "TEXT NOT NULL DEFAULT ''")
+            # v6.2.57 (item 2): channel — where the customer came
+            # from: '' (Facebook, the default/majority), 'tg',
+            # 'viber'. The TG/VB pill on the key card reads this,
+            # never the key name; the scan never reads it for
+            # attribution or sales counting.
+            if cols and "channel" not in cols:
+                db.execute("ALTER TABLE panel_keys ADD COLUMN channel "
                            "TEXT NOT NULL DEFAULT ''")
             # v6.2.15 (item 3): one-time entries for the shared JP
             # servers — ALL-JP2 for xxx09/sbh04/www93 + SBH-JP-PREMIUM
@@ -1200,6 +1229,11 @@ def init_db():
     if "issuer" not in pk_cols:
         db.execute("ALTER TABLE panel_keys ADD COLUMN issuer TEXT "
                    "NOT NULL DEFAULT ''")
+    # v6.2.57 (item 2): channel — where the customer came from
+    # ('' = Facebook, 'tg', 'viber'). See ensure_schema.
+    if "channel" not in pk_cols:
+        db.execute("ALTER TABLE panel_keys ADD COLUMN channel TEXT "
+                   "NOT NULL DEFAULT ''")
     # v6.2.9: first-sight stamps for keys this panel did NOT create
     # (TG loop / direct panel) — the sold-key box needs a creation date
     # for every live key, but these must NOT live in panel_keys: the
@@ -1266,6 +1300,11 @@ def init_db():
     # ensure_schema() creates for older DBs (see there for the
     # column notes). History is kept forever; a move is never a
     # sale.
+    # v6.2.57 (item 4): carried-usage columns on panel_moves —
+    # carried_used_bytes = the key's TOTAL used at move time;
+    # orig_limit_bytes = its ORIGINAL limit (the backend enforces
+    # the remainder; the card shows the lifetime usage). 0 = never
+    # moved (or moved before v6.2.57 — unrecoverable).
     db.execute("""CREATE TABLE IF NOT EXISTS panel_moves (
                       id INTEGER PRIMARY KEY AUTOINCREMENT,
                       key_name TEXT NOT NULL,
@@ -1278,7 +1317,9 @@ def init_db():
                       moved_by TEXT NOT NULL DEFAULT '',
                       moved_at INTEGER NOT NULL,
                       orig_created_at INTEGER,
-                      months INTEGER)""")
+                      months INTEGER,
+                      carried_used_bytes INTEGER NOT NULL DEFAULT 0,
+                      orig_limit_bytes INTEGER NOT NULL DEFAULT 0)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_moves_to "
                "ON panel_moves(to_server_id, key_name, moved_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_moves_from "
@@ -1425,27 +1466,38 @@ def meta_set(key, value):
 
 # ---------------------------------------------------------------- panel_keys (v4)
 def note_key_created(server_id, name, created_at=None, source="add",
-                     issuer=None):
+                     issuer=None, channel=None):
     """v6.2.53 (item 3): issuer = the panel username that ISSUED the
     key (Add) or moved it (Move, passed through). Recorded on the
     panel row so the scan can bucket the sale to its issuer ONLY.
-    None = leave the recorded issuer alone (Paid flip, swap)."""
+    None = leave the recorded issuer alone (Paid flip, swap).
+    v6.2.57 (item 2): channel = where the customer came from
+    ('' = Facebook, 'tg', 'viber') — recorded on the panel row so
+    the key card can show the TG/VB pill. None = leave the recorded
+    channel alone (Paid flip, swap); a fresh row defaults to ''."""
     db = get_db()
+    _ch = ("channel" if channel is not None else None)
     if issuer is None:
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
-                   "source) VALUES(?, ?, ?, ?) ON CONFLICT(server_id, "
+                   "source" + (", channel" if _ch else "") +
+                   ") VALUES(?, ?, ?, ?" + (", ?" if _ch else "") +
+                   ") ON CONFLICT(server_id, "
                    "name) DO UPDATE SET created_at=excluded.created_at, "
-                   "source=excluded.source",
+                   "source=excluded.source" +
+                   (", channel=excluded.channel" if _ch else ""),
                    (server_id, name, int(created_at or time.time()),
-                    source))
+                    source) + ((channel,) if _ch else ()))
     else:
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
-                   "source, issuer) VALUES(?, ?, ?, ?, ?) "
+                   "source, issuer" + (", channel" if _ch else "") +
+                   ") VALUES(?, ?, ?, ?, ?" + (", ?" if _ch else "") +
+                   ") "
                    "ON CONFLICT(server_id, name) DO UPDATE SET "
                    "created_at=excluded.created_at, "
-                   "source=excluded.source, issuer=excluded.issuer",
+                   "source=excluded.source, issuer=excluded.issuer" +
+                   (", channel=excluded.channel" if _ch else ""),
                    (server_id, name, int(created_at or time.time()),
-                    source, issuer))
+                    source, issuer) + ((channel,) if _ch else ()))
     db.commit()
 
 
@@ -1483,7 +1535,8 @@ def note_key_renamed(server_id, old_name, new_name):
     row = db.execute("SELECT created_at, source, "
                      "COALESCE(renewed_at, 0), "
                      "COALESCE(actual_price_ks, 0), "
-                     "COALESCE(issuer, '') FROM panel_keys "
+                     "COALESCE(issuer, ''), "
+                     "COALESCE(channel, '') FROM panel_keys "
                      "WHERE server_id=? AND name=?",
                      (server_id, old_name)).fetchone()
     if row:
@@ -1498,17 +1551,22 @@ def note_key_renamed(server_id, old_name, new_name):
         # v6.2.53 (item 2): actual_price_ks + issuer ride along too —
         # a rename must never drop the recorded price or the issuer
         # (the v6.2.52 bug: price was dropped on rename).
+        # v6.2.57 (item 2): channel rides along too — a renamed
+        # TG/VB key keeps its pill.
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
-                   "source, renewed_at, actual_price_ks, issuer) "
-                   "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                   "source, renewed_at, actual_price_ks, issuer, "
+                   "channel) "
+                   "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
                    "ON CONFLICT(server_id, name) "
                    "DO UPDATE SET created_at=excluded.created_at, "
                    "source=excluded.source, "
                    "renewed_at=MAX(renewed_at, excluded.renewed_at), "
                    "actual_price_ks=excluded.actual_price_ks, "
-                   "issuer=excluded.issuer",
+                   "issuer=excluded.issuer, "
+                   "channel=excluded.channel",
                    (server_id, new_name, row[0], row[1] or "add",
-                    row[2] or 0, row[3] or 0, row[4] or ""))
+                    row[2] or 0, row[3] or 0, row[4] or "",
+                    row[5] or ""))
         # v6.2.49 (item 4): a credit key keeps its pending entry
         # under the new name.
         db.execute("UPDATE panel_credits SET name=? "
@@ -1555,6 +1613,67 @@ def key_meta_map(server_id):
         (server_id,)).fetchall()
     return {r["name"]: (r["created_at"], r["source"],
                         r["renewed_at"]) for r in rows}
+
+
+def channel_map(server_id):
+    """v6.2.57 (item 2): name -> channel for panel_keys rows on one
+    server ('' = Facebook/default, 'tg', 'viber'). Only rows with a
+    recorded channel are in the map — a missing name means Facebook
+    (no pill), exactly like a pre-v6.2.57 row. The scan never reads
+    this for attribution or sales counting."""
+    rows = get_db().execute(
+        "SELECT name, COALESCE(channel, '') AS channel FROM "
+        "panel_keys WHERE server_id=? AND COALESCE(channel, '') != ''",
+        (server_id,)).fetchall()
+    return {r["name"]: r["channel"] for r in rows}
+
+
+def _with_carried(c, move_row):
+    """v6.2.57 (item 4): a moved key's LIFETIME usage — the carried
+    usage from its latest move INTO this server plus the live usage
+    on this server, against the ORIGINAL limit. The backend
+    enforces the remaining GB (limit − used at move time) as the
+    target's own limit, so the live record alone always reads 0
+    used / remaining limit; the panel shows the lifetime picture
+    instead (e.g. 300 GB / 400 GB, not 0 / 100 GB). No move record
+    (or a 0 carried value) = the live record, unchanged — a COPY
+    is returned when anything changes, so the shared scan dicts
+    are never mutated. Classification (expired / low_gb / 90%)
+    uses the same adjusted values, so a moved key expires by GB
+    exactly when its live use reaches the remaining GB."""
+    if not move_row:
+        return c
+    carried = move_row.get("carried_used_bytes") or 0
+    orig = move_row.get("orig_limit_bytes") or 0
+    if not carried and not orig:
+        return c
+    ca = dict(c)
+    ca["used"] = (c.get("used") or 0) + carried
+    if orig:
+        ca["limit"] = orig
+    return ca
+
+
+def _list_key_owner(name, entry, issuer_map, all_backend_ids):
+    """v6.2.57 (item 3): which owner a LIVE key belongs to in the
+    key-overview lists (expired / expiring / low_gb) — the SAME
+    rule as the sold rows (see the live loop: issuer first, then
+    tag, then untagged-shared -> admin; single-owner backend ->
+    entry owner). The lists used to bucket by the SERVER ENTRY's
+    owner, so every shared-backend key landed in EVERY entry
+    owner's list (SBH's EXPIRED KEY list held X- and WW-tagged
+    keys). Returns the owner username."""
+    _bk = backend_key(entry)
+    _issuer = issuer_for_backend(
+        name, all_backend_ids.get(_bk, ()), issuer_map)
+    if _issuer is not None:
+        return _issuer
+    _tag = tag_owner_for_name(name, th_xi=_is_th_xi_entry(entry))
+    if _tag is not None:
+        return _tag
+    if len(all_backend_ids.get(_bk, ())) > 1:
+        return "admin"
+    return entry["owner"]
 
 
 def is_new_key(meta_row, native_created_at, now=None):
@@ -1679,23 +1798,31 @@ def sold_created_map(server_id):
 
 # ---------------------------------------------------------------- v6.2.22 (W2, items 2+4): moved keys
 def note_move(key_name, from_server, to_server, moved_by,
-              orig_created_at=None, months=None):
+              orig_created_at=None, months=None,
+              carried_used_bytes=0, orig_limit_bytes=0):
     """One panel_moves row per move. from_server / to_server are
     server DB rows (dicts); the move time is now. History is kept
     forever — moving the same key again adds another row, and the
-    card tag always shows the LATEST move."""
+    card tag always shows the LATEST move.
+    v6.2.57 (item 4): carried_used_bytes = the key's TOTAL used at
+    move time (previous carried + live used on the source);
+    orig_limit_bytes = the key's ORIGINAL limit. The card shows the
+    lifetime usage from these; 0/0 = moved before v6.2.57 (usage
+    unrecoverable — the source key is already deleted)."""
     db = get_db()
     db.execute(
         "INSERT INTO panel_moves(key_name, from_server_id, "
         "to_server_id, from_country, to_country, from_server_name, "
-        "to_server_name, moved_by, moved_at, orig_created_at, months) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "to_server_name, moved_by, moved_at, orig_created_at, months, "
+        "carried_used_bytes, orig_limit_bytes) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (key_name, from_server["id"], to_server["id"],
          from_server.get("country") or "",
          to_server.get("country") or "",
          from_server.get("name") or "",
          to_server.get("name") or "",
-         moved_by, int(time.time()), orig_created_at, months))
+         moved_by, int(time.time()), orig_created_at, months,
+         int(carried_used_bytes or 0), int(orig_limit_bytes or 0)))
     db.commit()
 
 
@@ -4907,14 +5034,17 @@ def server_all_clients(server):
 
 
 def public_client(server_id, c, created=None, is_new=False, moved=None,
-                  actual_price_ks=None, is_credit=None):
+                  actual_price_ks=None, is_credit=None, channel=None):
     """Client dict safe for JSON (no password, no raw link unless asked).
     v6.2.22 (W3, U1): the panel's per-client subId is deliberately NOT
     copied here — it lives only in the server-side merged records and
     the SUBID_CACHE, so it never reaches the browser payload.
     v6.2.53 (item 1): actual_price_ks / is_credit ride along when the
     caller passes them (the server page, for the Edit dialog's
-    pre-fill) — absent elsewhere, so no other payload grows."""
+    pre-fill) — absent elsewhere, so no other payload grows.
+    v6.2.57 (item 2): channel rides along the same way ('tg' /
+    'viber') — the key card shows the TG/VB pill from it; absent
+    (None) = Facebook / pre-v6.2.57, no pill."""
     d = {
         "name": c["name"],
         "server_id": server_id,
@@ -4953,6 +5083,10 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
         d["actual_price_ks"] = int(actual_price_ks)
     if is_credit is not None:
         d["is_credit"] = bool(is_credit)
+    # v6.2.57 (item 2): the TG/VB source marker — only present when
+    # the caller passes it ('' is never passed: Facebook = no pill).
+    if channel:
+        d["channel"] = channel
     # v6.2.22 (W2, item 2): the moved-key tag — the latest move
     # INTO this server for this key, if any. from/to are country
     # CODES only (the tag reads "SG → JP"); the full origin server
@@ -5270,6 +5404,9 @@ def api_clients(server_id):
     # v6.2.22 (W2, item 2): the moved-key tag — the latest move
     # into this server per key, so the card shows "SG → JP".
     _moves = latest_move_for_server(server_id)
+    # v6.2.57 (item 2): the TG/VB channel per key ('' = Facebook,
+    # no pill) — one query for this server only.
+    _channels = channel_map(server_id)
     # v6.2.49 (item 5): the card warning strip — the same
     # check_key_issues the overview scan uses for the CHECK KEYS bar,
     # so the strip and the bar always agree. Test keys are skipped
@@ -5296,23 +5433,28 @@ def api_clients(server_id):
         (server_id,)).fetchall()}
     _clients_out = []
     for c in clients:
-        _pc = public_client(server_id, c,
+        # v6.2.57 (item 4): a moved key's card shows its LIFETIME
+        # usage (carried + live, original limit) — the adjusted
+        # copy drives the card, the warnings and the GB tier check.
+        _ca = _with_carried(c, _moves.get(c["name"]))
+        _pc = public_client(server_id, _ca,
                             created.get(c["name"]) or
                             c.get("created_at") or 0,
                             _is_new_for(meta, c, _now),
                             _moves.get(c["name"]),
                             actual_price_ks=_prices.get(c["name"], 0),
-                            is_credit=c["name"] in _credits)
+                            is_credit=c["name"] in _credits,
+                            channel=_channels.get(c["name"]))
         if is_test_key(c["name"]):
             _pc["warnings"] = []
         else:
-            _proto, _gb = _sold_proto_gb(server["type"], c)
+            _proto, _gb = _sold_proto_gb(server["type"], _ca)
             _pc["warnings"] = check_key_issues(
                 c["name"],
                 _real_created.get(c["name"])
                 or c.get("created_at") or 0,
-                c.get("expiry") or 0, c.get("used") or 0,
-                c.get("limit") or 0, _proto, _gb,
+                c.get("expiry") or 0, _ca.get("used") or 0,
+                _ca.get("limit") or 0, _proto, _gb,
                 server.get("owner") or "admin", _presets)
         _clients_out.append(_pc)
     return jsonify({"ok": True, "server": server["name"],
@@ -5411,6 +5553,13 @@ def api_add_key(server_id):
     # v6.2.49 (item 4): credit — the key is created on the server
     # but recorded as credit, NOT staged as a sale.
     is_credit = bool(data.get("credit"))
+    # v6.2.57 (item 2): channel — where the customer came from
+    # ('' = Facebook, 'tg', 'viber'). Anything else is a 400.
+    channel = (data.get("channel") or "").strip().lower()
+    if channel not in ("", "tg", "viber"):
+        return jsonify({"ok": False,
+                        "error": "channel must be '', 'tg' or "
+                                 "'viber'"}), 400
     # v6.1.6 (v6.2.45): the GB comes from the SERVER OWNER's preset
     # tier for this protocol — an admin creating a key on a reseller's
     # server must get the reseller's GB, not the admin's own tier. A
@@ -5466,7 +5615,10 @@ def api_add_key(server_id):
                      # the person who issued the key — admin issues =
                      # admin's sale, a reseller issues = theirs. Never
                      # the server owner, no exceptions.
-                     issuer=current_user()["username"])
+                     issuer=current_user()["username"],
+                     # v6.2.57 (item 2): the channel rides on the
+                     # panel row ('' = Facebook).
+                     channel=channel)
     # v6.2.49 (item 9): store the actual price paid — the scan
     # prices this sale from it instead of the preset.
     _price = actual_price
@@ -5509,7 +5661,8 @@ def api_add_key(server_id):
                     "custom": bool(not is_preset
                                   or custom_date is not None),
                     "summary": summary,
-                    "credit": is_credit, "price_ks": _price})
+                    "credit": is_credit, "price_ks": _price,
+                    "channel": channel})
 
 
 @app.route("/api/server/<int:server_id>/delete-key", methods=["POST"])
@@ -5861,6 +6014,24 @@ def api_move_key(server_id, name):
             (server_id, name)).fetchone()
         _moved_issuer = (_moved_issuer_row[0]
                          if _moved_issuer_row else "") or None
+        # v6.2.57 (item 2): the channel rides along too — a moved
+        # TG/VB key keeps its pill on the destination card.
+        _moved_channel_row = get_db().execute(
+            "SELECT COALESCE(channel, '') FROM panel_keys "
+            "WHERE server_id=? AND name=?",
+            (server_id, name)).fetchone()
+        _moved_channel = (_moved_channel_row[0]
+                          if _moved_channel_row else "") or ""
+        # v6.2.57 (item 4): the usage carried INTO the source (from
+        # its latest move in, if it was itself a move arrival) plus
+        # the live used on the source = the TOTAL used at move time;
+        # the original limit rides along too. The destination card
+        # shows the lifetime usage from these.
+        _prev_move = latest_move_for_server(server_id).get(name) or {}
+        _carried_total = ((_prev_move.get("carried_used_bytes") or 0)
+                          + used)
+        _orig_limit = ((_prev_move.get("orig_limit_bytes") or 0)
+                       or limit)
         # The target must already hold a key with this name — refuse
         # before creating anything.
         tclient = make_client(target)
@@ -5957,7 +6128,7 @@ def api_move_key(server_id, name):
     # v6.2.53 (item 3): the issuer rides along (see above) so a
     # moved panel-issued key keeps its sale attribution.
     note_key_created(target_id, name, source="move",
-                     issuer=_moved_issuer)
+                     issuer=_moved_issuer, channel=_moved_channel)
     # v6.2.49 (item 4): a credit key moved to another server keeps
     # its pending entry — re-record it on the target (same amount,
     # same issue date) so it stays payable there.
@@ -5974,7 +6145,8 @@ def api_move_key(server_id, name):
              _credit_row["price_ks"], _credit_row["protocol"],
              _credit_row["created_at"], _credit_row["created_by"]))
         get_db().commit()
-    note_move(name, source, target, me, orig_created, orig_months)
+    note_move(name, source, target, me, orig_created, orig_months,
+              _carried_total, _orig_limit)
     _audit("key_moved", "Key %s moved %s -> %s" % (name, source["name"], target["name"]), target=name, server_id=target_id)
     HEALTH_CACHE.pop(server_id, None)
     HEALTH_CACHE.pop(target_id, None)
@@ -6374,6 +6546,19 @@ def api_edit_key(server_id, name):
     _edit_terms = _apply_edit_terms(server_id, name, new_name, "outline",
                                     months_param, actual_price, credit,
                                     _final_gb, rec.get("expiry") or 0)
+    # v6.2.57 (item 4): a GB edit changes the key's terms — the
+    # carried lifetime display no longer applies, so the latest
+    # move record's carried values are cleared (the key keeps its
+    # live usage only from here). A date/name-only edit leaves
+    # the carried usage alone.
+    if gb is not None:
+        get_db().execute(
+            "UPDATE panel_moves SET carried_used_bytes=0, "
+            "orig_limit_bytes=0 WHERE id=(SELECT id FROM panel_moves "
+            "WHERE to_server_id=? AND key_name=? ORDER BY moved_at "
+            "DESC, id DESC LIMIT 1)",
+            (server_id, new_name))
+        get_db().commit()
     invalidate_overview()  # v6.2.53: an edit can move a sale between
     # owners (issuer) — never serve the 60s stale overview.
     HEALTH_CACHE.pop(server_id, None)
@@ -6461,6 +6646,9 @@ def api_search():
     # v6.2.22 (W2, item 2): the moved-key tag on search cards too.
     move_maps = {s["id"]: latest_move_for_server(s["id"])
                  for s in servers}
+    # v6.2.57 (item 2): the TG/VB channel per server, for the
+    # search cards' pills.
+    channel_maps = {s["id"]: channel_map(s["id"]) for s in servers}
     _now = int(time.time())
 
     # v6.2.22 (W3, S1+S3+S2): scan each BACKEND once (several server
@@ -6503,6 +6691,7 @@ def api_search():
         created = created_maps[full["id"]]
         meta = meta_maps[full["id"]]
         moves = move_maps[full["id"]]
+        channels = channel_maps[full["id"]]
         out = []
         for c in clients:
             if (link_name is not None or link_pw is not None
@@ -6524,9 +6713,14 @@ def api_search():
                     # state into the next.
                     c = dict(c)
                     c["online"] = c["name"] in online
-                pc = public_client(full["id"], c, created.get(c["name"]),
+                # v6.2.57 (item 4): the lifetime usage on search
+                # cards too (carried + live, original limit).
+                _ca = _with_carried(c, moves.get(c["name"]))
+                pc = public_client(full["id"], _ca,
+                                   created.get(c["name"]),
                                    _is_new_for(meta, c, _now),
-                                   moves.get(c["name"]))
+                                   moves.get(c["name"]),
+                                   channel=channels.get(c["name"]))
                 pc["server_name"] = full["name"]
                 pc["server_type"] = full["type"]
                 out.append(pc)
@@ -7192,6 +7386,13 @@ def _compute_overview_payload():
     servers = [get_server(s["id"]) for s in _visible]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
     meta_maps = {s["id"]: key_meta_map(s["id"]) for s in servers}
+    # v6.2.57 (item 2): the TG/VB channel per server, so the
+    # overview rows can carry the pill; (item 4) the latest move
+    # INTO each server per key, so a moved key's lifetime usage
+    # (carried + live) drives its classification.
+    channel_maps = {s["id"]: channel_map(s["id"]) for s in servers}
+    latest_move_maps = {s["id"]: latest_move_for_server(s["id"])
+                        for s in servers}
     # v6.2.19 (item 4): owner -> channel display name, for the
     # per-reseller sold payload (admin only, below).
     owner_display = {s["owner"]: (s.get("owner_display") or s["owner"])
@@ -7296,6 +7497,13 @@ def _compute_overview_payload():
     total = 0
     n_online = 0
     n_expiring = n_low = n_expired = 0
+    # v6.2.57 (item 3): (backend, name) keys already classified —
+    # the classification below counts and lists each key ONCE per
+    # backend, bucketed by the KEY's owner (not the server entry's).
+    # Before this, a shared-backend key landed in EVERY entry
+    # owner's list (SBH's EXPIRED KEY list held X- and WW-tagged
+    # keys) and was counted once per entry.
+    _class_seen = set()
     # v6.2.25 (W4, q): keys over 90% GB used (admin only) — counted
     # in this same scan, never a second pass. A key counts once per
     # BACKEND (shared-backend entries share one client list, so the
@@ -7352,30 +7560,65 @@ def _compute_overview_payload():
             any_failed = True
         created = created_maps[full["id"]]
         meta = meta_maps[full["id"]]
+        # v6.2.57 (item 3): the bucket line below stays — it makes
+        # sure every visible entry's owner has a bucket even when
+        # they have no keys in any list. The classification itself
+        # buckets by the KEY's owner (see _rb), not the entry's.
         b = bucket(buckets, full["owner"])
+        _bk = backend_key(full)
+        _moves_here = latest_move_maps[full["id"]]
         n_server_online = 0
         for c in clients:
-            total += 1
+            # v6.2.57 (item 3): one count per key per backend. The
+            # per-server online count stays per-entry (it is
+            # per-server by design), but the GLOBAL online count
+            # and every other total count a key once.
+            _dk = (_bk, c.get("name"))
+            _first = _dk not in _class_seen
+            if _first:
+                _class_seen.add(_dk)
             if c.get("online") is True or (
                     online is not None and c.get("name") in online):
-                n_online += 1
                 n_server_online += 1
-            exp = c.get("expiry") or 0
-            used = c.get("used") or 0
-            limit = c.get("limit") or 0
-            enable = c.get("enable", True)
+                if _first:
+                    n_online += 1
+            if not _first:
+                continue
+            total += 1
+            # v6.2.57 (item 4): the lifetime usage (carried + live,
+            # original limit) drives the classification, so a moved
+            # key expires by GB exactly when its live use reaches
+            # the remaining GB.
+            _ca = _with_carried(c, _moves_here.get(c["name"]))
+            exp = _ca.get("expiry") or 0
+            used = _ca.get("used") or 0
+            limit = _ca.get("limit") or 0
+            enable = _ca.get("enable", True)
+            # v6.2.57 (item 3): the key's OWNER owns the row —
+            # issuer first, then tag, then untagged-shared -> admin
+            # (the same rule as the sold rows). The row points at
+            # the owner's entry on the backend, so the tap opens a
+            # server the owner can actually open.
+            _owner = _list_key_owner(c["name"], full, issuer_map,
+                                     all_backend_ids)
+            _row_entry = _backend_owner_entry.get((_bk, _owner)) or full
+            _rb = bucket(buckets, _owner)
+            _rcreated = created_maps[_row_entry["id"]]
+            _rmeta = meta_maps[_row_entry["id"]]
+            _rchannels = channel_maps[_row_entry["id"]]
             is_expired = bool((exp and exp <= now) or
                               (limit and used >= limit))
             if is_expired:
                 n_expired += 1
-                b["n_expired"] += 1
-                pc = public_client(full["id"], c,
-                                   created.get(c["name"]),
-                                   _is_new_for(meta, c, now))
-                pc["server_name"] = full["name"]
+                _rb["n_expired"] += 1
+                pc = public_client(_row_entry["id"], _ca,
+                                   _rcreated.get(c["name"]),
+                                   _is_new_for(_rmeta, _ca, now),
+                                   channel=_rchannels.get(c["name"]))
+                pc["server_name"] = _row_entry["name"]
                 pc["expired_reason"] = ("date" if exp and exp <= now
                                         else "gb")
-                b["expired"].append(pc)
+                _rb["expired"].append(pc)
                 continue
             if enable and (not exp or exp > now) and \
                     (not limit or used < limit):
@@ -7384,35 +7627,38 @@ def _compute_overview_payload():
             # warning strip on the admin dashboard. pct comes from
             # public_client, so the strip and the list agree exactly.
             if limit and used * 100 >= 90 * limit:
-                _dk = (backend_key(full), c.get("name"))
                 if _dk not in over90_seen:
                     over90_seen.add(_dk)
                     over90_count += 1
                     if len(over90_keys) < OVERVIEW_LIST_CAP:
                         _pc = public_client(
-                            full["id"], c, created.get(c["name"]),
-                            _is_new_for(meta, c, now))
-                        _pc["server_name"] = full["name"]
+                            _row_entry["id"], _ca,
+                            _rcreated.get(c["name"]),
+                            _is_new_for(_rmeta, _ca, now),
+                            channel=_rchannels.get(c["name"]))
+                        _pc["server_name"] = _row_entry["name"]
                         over90_keys.append(_pc)
             if exp and now < exp <= now + 3 * 86400:
                 n_expiring += 1
-                b["n_expiring"] += 1
-                pc = public_client(full["id"], c,
-                                   created.get(c["name"]),
-                                   _is_new_for(meta, c, now))
-                pc["server_name"] = full["name"]
+                _rb["n_expiring"] += 1
+                pc = public_client(_row_entry["id"], _ca,
+                                   _rcreated.get(c["name"]),
+                                   _is_new_for(_rmeta, _ca, now),
+                                   channel=_rchannels.get(c["name"]))
+                pc["server_name"] = _row_entry["name"]
                 pc["days_left"] = max(0, int((exp - now) // 86400))
-                b["expiring"].append(pc)
+                _rb["expiring"].append(pc)
             if limit and 0 < (limit - used) <= LOW_GB_BYTES:
                 n_low += 1
-                b["n_low"] += 1
-                pc = public_client(full["id"], c,
-                                   created.get(c["name"]),
-                                   _is_new_for(meta, c, now))
-                pc["server_name"] = full["name"]
+                _rb["n_low"] += 1
+                pc = public_client(_row_entry["id"], _ca,
+                                   _rcreated.get(c["name"]),
+                                   _is_new_for(_rmeta, _ca, now),
+                                   channel=_rchannels.get(c["name"]))
+                pc["server_name"] = _row_entry["name"]
                 pc["remaining"] = limit - used
                 pc["remaining_h"] = fmt_gb(limit - used)
-                b["low_gb"].append(pc)
+                _rb["low_gb"].append(pc)
         # v6.1.4: per-server online count from the same scan; null
         # when the scan failed (server down) — never a fake number.
         per_server_online[full["id"]] = (
@@ -7461,7 +7707,13 @@ def _compute_overview_payload():
                 _c_created = (sold_map.get(c["name"])
                               or c.get("created_at")
                               or seen.get(c["name"]) or 0)
-                _c_proto, _c_gb = _sold_proto_gb(full["type"], c)
+                # v6.2.57 (item 4): a moved key is judged on its
+                # LIFETIME usage (carried + live, original limit),
+                # so its remaining-GB tier matches the tier it was
+                # sold at instead of flagging a false mismatch.
+                _ca = _with_carried(
+                    c, latest_move_maps[full["id"]].get(c["name"]))
+                _c_proto, _c_gb = _sold_proto_gb(full["type"], _ca)
                 _c_owner = tag_owner_for_name(
                     c["name"], th_xi=_is_th_xi_entry(full))
                 _c_entry = full
@@ -7476,7 +7728,7 @@ def _compute_overview_payload():
                     _check_presets[_c_owner] = _c_presets
                 _issues = check_key_issues(
                     c["name"], _c_created, c.get("expiry") or 0,
-                    c.get("used") or 0, c.get("limit") or 0,
+                    _ca.get("used") or 0, _ca.get("limit") or 0,
                     _c_proto, _c_gb, _c_owner, _c_presets)
                 if _issues:
                     _check_by_owner.setdefault(_c_owner, []).append({
@@ -8500,6 +8752,14 @@ def api_add_vless_key(server_id):
     # v6.2.49 (item 4): credit — created on the server, recorded as
     # credit, NOT staged as a sale.
     is_credit = bool(data.get("credit"))
+    # v6.2.57 (item 2): channel — where the customer came from
+    # ('' = Facebook, 'tg', 'viber'). Same rule as the Outline
+    # route (see api_add_key).
+    channel = (data.get("channel") or "").strip().lower()
+    if channel not in ("", "tg", "viber"):
+        return jsonify({"ok": False,
+                        "error": "channel must be '', 'tg' or "
+                                 "'viber'"}), 400
     # v6.1.6 (v6.2.45): GB from the SERVER OWNER's VLESS preset tier
     # (see resolve_preset_gb) — not the caller's own tier, so an admin
     # creating on a reseller's server gets the reseller's GB; a GB
@@ -8544,7 +8804,10 @@ def api_add_vless_key(server_id):
                      source="credit" if is_credit else "add",
                      # v6.2.53 (item 3, universal scope): issuer = the
                      # person who issued the key (see api_add_key).
-                     issuer=current_user()["username"])
+                     issuer=current_user()["username"],
+                     # v6.2.57 (item 2): the channel rides on the
+                     # panel row ('' = Facebook).
+                     channel=channel)
     # v6.2.49 (items 4 + 9): actual price + credit — same rule as
     # the Outline route (see api_add_key).
     _price = actual_price
@@ -8585,7 +8848,8 @@ def api_add_vless_key(server_id):
                     "custom": bool(not is_preset
                                   or custom_date is not None),
                     "summary": summary,
-                    "credit": is_credit, "price_ks": _price})
+                    "credit": is_credit, "price_ks": _price,
+                    "channel": channel})
 
 
 # ---------------------------------------------------------------- v6.1 bulk keys
@@ -9128,6 +9392,16 @@ def api_edit_vless_key(server_id, name):
     _edit_terms = _apply_edit_terms(server_id, name, new_name, "vless",
                                     months_param, actual_price, credit,
                                     _final_gb, rec.get("expiry") or 0)
+    # v6.2.57 (item 4): a GB edit clears the carried lifetime
+    # display (see the Outline edit above).
+    if gb is not None:
+        get_db().execute(
+            "UPDATE panel_moves SET carried_used_bytes=0, "
+            "orig_limit_bytes=0 WHERE id=(SELECT id FROM panel_moves "
+            "WHERE to_server_id=? AND key_name=? ORDER BY moved_at "
+            "DESC, id DESC LIMIT 1)",
+            (server_id, new_name))
+        get_db().commit()
     invalidate_overview()  # v6.2.53: an edit can move a sale between
     # owners (issuer) — never serve the 60s stale overview.
     HEALTH_CACHE.pop(server_id, None)
