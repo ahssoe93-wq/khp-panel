@@ -1182,7 +1182,9 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
    solid gold reads on the dark server rows AND on the bright
    green box. The style lives ONLY in this one .sale-badge rule,
    so a future restyle swaps in here and restyles everywhere at
-   once. Do not restyle the badge anywhere else. */
+   once. Do not restyle the badge anywhere else. (v6.2.53 item 6:
+   the rule stays — the TODAY'S SALES box rows still use it; only
+   the pinned-row "sales" pill in the MY SERVERS card is gone.) */
 .sale-badge { background: #F59E0B; color: #111827;
   font-size: 11px; font-weight: 800;
   border-radius: 12px; padding: 2px 8px;
@@ -1192,11 +1194,12 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
    Collapsed: title + totals subtitle + pinned rows. Expanded: ALL
    servers flat, 60px finger-friendly rows (item 10). The pin is a
    button at the far left (lime fill when pinned, outline when
-   not); the gold "sales" word pill shows only on pinned servers
-   (v6.2.52 item 2 — the word only, never a count); the subtitle
-   is the online-dot green #22C55E (v6.2.52 item 5) and its down
-   count is light red. Same blue in both themes, white text
-   throughout — like the solid sales box. */
+   not); v6.2.53 (item 6): the gold "sales" word pill is REMOVED
+   from pinned rows (v6.2.52 item 2 added it; it squeezed the row
+   on the ~390px phone) — the pin itself is the marker. The
+   subtitle is the online-dot green #22C55E (v6.2.52 item 5) and
+   its down count is light red. Same blue in both themes, white
+   text throughout — like the solid sales box. */
 .servers-card { background: #1D4ED8; border-radius: 16px;
   margin: 0 0 10px; overflow: hidden; }
 .servers-head { padding: 12px 14px 10px; cursor: pointer;
