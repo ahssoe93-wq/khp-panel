@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.52"
+APP_VERSION = "6.2.53"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -912,6 +912,14 @@ def ensure_schema():
             if cols and "actual_price_ks" not in cols:
                 db.execute("ALTER TABLE panel_keys ADD COLUMN "
                            "actual_price_ks INTEGER NOT NULL DEFAULT 0")
+            # v6.2.53 (item 3): issuer — the panel username that
+            # ISSUED the key (Add) or last EDITED it (Edit). The
+            # scan buckets a panel-recorded key's sale to its issuer
+            # ONLY — never admin's, never another reseller's. ''
+            # = recorded before v6.2.53 (tag/untagged rules apply).
+            if cols and "issuer" not in cols:
+                db.execute("ALTER TABLE panel_keys ADD COLUMN issuer "
+                           "TEXT NOT NULL DEFAULT ''")
             # v6.2.15 (item 3): one-time entries for the shared JP
             # servers — ALL-JP2 for xxx09/sbh04/www93 + SBH-JP-PREMIUM
             # for xxx09/www93 — and adoption of the orphaned rows
@@ -1030,6 +1038,16 @@ def ensure_schema():
                 except Exception as exc:  # noqa: BLE001
                     print("v6.2.50 ledger tag fix failed: %r" % (exc,),
                           file=sys.stderr, flush=True)
+            # v6.2.53 (item 4): one-time correction of the Aung case
+            # (see _fix_aung_v6253). Same never-abort rule.
+            if not db.execute(
+                    "SELECT value FROM meta WHERE key="
+                    "'aung_fix_v6253'").fetchone():
+                try:
+                    _fix_aung_v6253(db)
+                except Exception as exc:  # noqa: BLE001
+                    print("v6.2.53 Aung fix failed: %r" % (exc,),
+                          file=sys.stderr, flush=True)
             db.commit()
         finally:
             db.close()
@@ -1129,6 +1147,11 @@ def init_db():
     if "actual_price_ks" not in pk_cols:
         db.execute("ALTER TABLE panel_keys ADD COLUMN actual_price_ks "
                    "INTEGER NOT NULL DEFAULT 0")
+    # v6.2.53 (item 3): issuer — who issued/edited the key (see the
+    # self-heal above for the meaning; '' = pre-v6.2.53 record).
+    if "issuer" not in pk_cols:
+        db.execute("ALTER TABLE panel_keys ADD COLUMN issuer TEXT "
+                   "NOT NULL DEFAULT ''")
     # v6.2.9: first-sight stamps for keys this panel did NOT create
     # (TG loop / direct panel) — the sold-key box needs a creation date
     # for every live key, but these must NOT live in panel_keys: the
@@ -1353,13 +1376,44 @@ def meta_set(key, value):
 
 
 # ---------------------------------------------------------------- panel_keys (v4)
-def note_key_created(server_id, name, created_at=None, source="add"):
+def note_key_created(server_id, name, created_at=None, source="add",
+                     issuer=None):
+    """v6.2.53 (item 3): issuer = the panel username that ISSUED the
+    key (Add) or moved it (Move, passed through). Recorded on the
+    panel row so the scan can bucket the sale to its issuer ONLY.
+    None = leave the recorded issuer alone (Paid flip, swap)."""
     db = get_db()
-    db.execute("INSERT INTO panel_keys(server_id, name, created_at, source) "
-               "VALUES(?, ?, ?, ?) ON CONFLICT(server_id, name) "
-               "DO UPDATE SET created_at=excluded.created_at, "
-               "source=excluded.source",
-               (server_id, name, int(created_at or time.time()), source))
+    if issuer is None:
+        db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
+                   "source) VALUES(?, ?, ?, ?) ON CONFLICT(server_id, "
+                   "name) DO UPDATE SET created_at=excluded.created_at, "
+                   "source=excluded.source",
+                   (server_id, name, int(created_at or time.time()),
+                    source))
+    else:
+        db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
+                   "source, issuer) VALUES(?, ?, ?, ?, ?) "
+                   "ON CONFLICT(server_id, name) DO UPDATE SET "
+                   "created_at=excluded.created_at, "
+                   "source=excluded.source, issuer=excluded.issuer",
+                   (server_id, name, int(created_at or time.time()),
+                    source, issuer))
+    db.commit()
+
+
+def note_key_edited(server_id, name, issuer, actual_price_ks):
+    """v6.2.53 (item 2): record an Edit's editor + final price on the
+    panel record WITHOUT fabricating a sale. An existing row keeps its
+    source and created_at (a sale stays a sale on its own day, a
+    credit stays a credit); a key with no row gets a 'renew' row with
+    created_at=0, exactly like note_key_renewed — never a sale."""
+    db = get_db()
+    db.execute("INSERT INTO panel_keys(server_id, name, created_at, source, "
+               "issuer, actual_price_ks) VALUES(?, ?, 0, 'renew', ?, ?) "
+               "ON CONFLICT(server_id, name) DO UPDATE SET "
+               "issuer=excluded.issuer, "
+               "actual_price_ks=excluded.actual_price_ks",
+               (server_id, name, issuer, int(actual_price_ks or 0)))
     db.commit()
 
 
@@ -1379,7 +1433,9 @@ def note_key_renamed(server_id, old_name, new_name):
     """Keep the original created_at when a key is renamed (renew / edit)."""
     db = get_db()
     row = db.execute("SELECT created_at, source, "
-                     "COALESCE(renewed_at, 0) FROM panel_keys "
+                     "COALESCE(renewed_at, 0), "
+                     "COALESCE(actual_price_ks, 0), "
+                     "COALESCE(issuer, '') FROM panel_keys "
                      "WHERE server_id=? AND name=?",
                      (server_id, old_name)).fetchone()
     if row:
@@ -1391,14 +1447,20 @@ def note_key_renamed(server_id, old_name, new_name):
         # though the panel rename already succeeded.
         # v6.2.18 (item 1): renewed_at rides along — a key renewed
         # today and renamed again tomorrow keeps its New badge.
+        # v6.2.53 (item 2): actual_price_ks + issuer ride along too —
+        # a rename must never drop the recorded price or the issuer
+        # (the v6.2.52 bug: price was dropped on rename).
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
-                   "source, renewed_at) VALUES(?, ?, ?, ?, ?) "
+                   "source, renewed_at, actual_price_ks, issuer) "
+                   "VALUES(?, ?, ?, ?, ?, ?, ?) "
                    "ON CONFLICT(server_id, name) "
                    "DO UPDATE SET created_at=excluded.created_at, "
                    "source=excluded.source, "
-                   "renewed_at=MAX(renewed_at, excluded.renewed_at)",
+                   "renewed_at=MAX(renewed_at, excluded.renewed_at), "
+                   "actual_price_ks=excluded.actual_price_ks, "
+                   "issuer=excluded.issuer",
                    (server_id, new_name, row[0], row[1] or "add",
-                    row[2] or 0))
+                    row[2] or 0, row[3] or 0, row[4] or ""))
         # v6.2.49 (item 4): a credit key keeps its pending entry
         # under the new name.
         db.execute("UPDATE panel_credits SET name=? "
@@ -1747,6 +1809,38 @@ def panel_add_owners():
             "SELECT name, server_id FROM panel_keys WHERE source='add'"):
         owners.setdefault(r["name"], set()).add(r["server_id"])
     return owners
+
+
+def panel_issuers(source="add"):
+    """v6.2.53 (item 3): (server_id, name) -> the panel username that
+    ISSUED the key (source='add': Add / Edit / Paid) or MOVED it
+    (source='move': the issuer rode along to the destination row).
+    Only rows with a recorded issuer — '' means recorded before
+    v6.2.53, when there was no issuer column. A panel-recorded key's
+    sale belongs ONLY to its issuer: the tag rule and the
+    untagged-shared rule must never override it. Universal scope:
+    admin issues = admin's, any reseller issues = theirs."""
+    issuers = {}
+    for r in get_db().execute(
+            "SELECT server_id, name, issuer FROM panel_keys "
+            "WHERE source=? AND issuer != ''", (source,)):
+        issuers[(r["server_id"], r["name"])] = r["issuer"]
+    return issuers
+
+
+def issuer_for_backend(name, backend_ids, issuers):
+    """v6.2.53 (item 3): the recorded issuer of `name` on ONE shared
+    backend (the entry ids it was issued/edited on), or None. A name
+    issued on two entries of the same backend keeps the FIRST
+    recorded issuer — the scan's _sold_tagged_seen dedupe counts it
+    once per backend either way."""
+    if not backend_ids or not name:
+        return None
+    for sid in backend_ids:
+        _iss = issuers.get((sid, name))
+        if _iss:
+            return _iss
+    return None
 
 
 def panel_credit_owners(db=None):
@@ -2311,6 +2405,26 @@ def clean_misattributed_stage_rows(db=None):
     # shared backend). The credit entry is any entry of the
     # backend the staged row points at.
     _credit_owners = panel_credit_owners(db)
+    # v6.2.53 (item 3): panel-recorded issuers, for the check below
+    # — 'add' rows keyed by (server_id, name), and 'move' rows
+    # reached through the move record (a moved sale's staged row
+    # points at its SOURCE entry, while the issuer rode along to
+    # the destination's 'move' row).
+    _issuers = {}
+    _move_issuers = {}
+    for _r in db.execute(
+            "SELECT server_id, name, issuer, source FROM panel_keys "
+            "WHERE issuer != ''"):
+        if _r["source"] == "add":
+            _issuers[(_r["server_id"], _r["name"])] = _r["issuer"]
+        elif _r["source"] == "move":
+            _move_issuers[(_r["server_id"], _r["name"])] = _r["issuer"]
+    _move_dest = {}
+    for _r in db.execute(
+            "SELECT from_server_id, key_name, to_server_id "
+            "FROM panel_moves"):
+        _move_dest.setdefault((_r["from_server_id"], _r["key_name"]),
+                              _r["to_server_id"])
     for r in db.execute(
             "SELECT sale_date, owner, server_id, name FROM sold_stage"):
         _name = r["name"]
@@ -2325,6 +2439,27 @@ def clean_misattributed_stage_rows(db=None):
                 _name, _shared.get(backend_key(_srv), ()), _credit_owners):
             doomed.append((r["sale_date"], r["owner"],
                            r["server_id"], _name))
+            continue
+        # v6.2.53 (item 3): a panel-recorded issuer OVERRIDES the
+        # tag and untagged-shared rules below — a staged row under
+        # its recorded issuer is CORRECT, never doomed; a staged
+        # row under anyone else, when an issuer is recorded on this
+        # backend, is still misattributed. A moved sale's issuer is
+        # reached through its move record (see above).
+        _iss = None
+        if _srv is not None:
+            for _sid in _shared.get(backend_key(_srv), ()):
+                _iss = _issuers.get((_sid, _name))
+                if _iss:
+                    break
+        if not _iss:
+            _dest = _move_dest.get((r["server_id"], _name))
+            if _dest is not None:
+                _iss = _move_issuers.get((_dest, _name))
+        if _iss:
+            if _iss != r["owner"]:
+                doomed.append((r["sale_date"], r["owner"],
+                               r["server_id"], _name))
             continue
         t = tag_owner_for_name(_name,
                                th_xi=r["server_id"] in th_ids)
@@ -2665,6 +2800,104 @@ def _fix_ledger_tag_v6250(db):
     db.execute("INSERT OR IGNORE INTO meta(key, value) "
                "VALUES('ledger_tag_fix_v6250', '1')")
     return (fixed_groups, deleted, reassigned, deltas)
+
+
+def _fix_aung_v6253(db):
+    """v6.2.53 (item 4): one-time correction of the Aung case — the
+    key Aung__7_6_2027 on SBH-JP-PREMIUM (shared backend) was issued
+    on credit by WWW, edited to 6M / 1550 GB, then Paid — and the
+    panel booked it as ADMIN's Dec 7 sale at 10,000 Ks (the credit
+    row was deleted on Paid, the key has no tag, and the
+    untagged-shared rule buckets to admin). It must be WWW's Dec 7
+    sale, 6M, 25,000 Ks (WWW's 6M preset). The server ids are
+    resolved by server NAME (SBH-JP-PREMIUM), never hardcoded — the
+    record may sit on either entry of the backend (64 or 65).
+    Covers both states at install time: Paid already tapped (fix
+    the staged/frozen Dec 7 rows) or still credit (fix the credit
+    entry + panel record, so Paid books it right). The panel record
+    takes issuer='www93' + price 25,000, so every later scan keeps
+    it under WWW. Idempotent and guarded by the meta flag
+    aung_fix_v6253. Does NOT commit — the caller owns the
+    transaction. Returns (rows_changed,)."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key='aung_fix_v6253'"
+            ).fetchone():
+        return (0,)
+    _name = "Aung__7_6_2027"
+    _day = "2026-12-07"
+    _sids = [r[0] for r in db.execute(
+        "SELECT id FROM servers WHERE name LIKE '%SBH-JP-PREMIUM%'"
+        ).fetchall()]
+    changed = 0
+    if _sids:
+        _ph = ",".join("?" for _ in _sids)
+        # The panel record: issuer = WWW, final price 25,000 Ks.
+        # (The GB is the server's own record — the panel never
+        # stores a GB per key; the scan reads the live limit.)
+        _cur = db.execute(
+            "UPDATE panel_keys SET issuer='www93', "
+            "actual_price_ks=25000 WHERE name=? AND server_id IN (%s)"
+            % _ph, (_name, *_sids)).rowcount
+        changed += _cur or 0
+        # Still credit: the pending entry takes the final terms
+        # under WWW (months 6, GB 1550, price 25,000).
+        _cur = db.execute(
+            "UPDATE panel_credits SET owner='www93', months=6, "
+            "gb=1550, price_ks=25000 WHERE name=? AND server_id "
+            "IN (%s)" % _ph, (_name, *_sids)).rowcount
+        changed += _cur or 0
+        # WWW's entry on this backend (the tap target for the row).
+        _www = db.execute(
+            "SELECT id, name FROM servers WHERE "
+            "name LIKE '%SBH-JP-PREMIUM%' AND owner='www93'"
+            ).fetchone()
+        _www_sid = _www[0] if _www else None
+        _www_name = _www[1] if _www else ""
+        # Already staged / frozen as Dec 7: re-book under WWW at
+        # 6M / 25,000 Ks (targeted one-row fix only — Dec 7 only,
+        # this name only, these servers only). The row moves to
+        # WWW's entry when no row already sits there (the PK is
+        # sale_date, server_id, name); a duplicate on the other
+        # entry is dropped (it would double-count the same sale).
+        for _tbl in ("sold_stage", "sold_ledger"):
+            _rows = db.execute(
+                "SELECT server_id FROM %s WHERE sale_date=? AND "
+                "name=? AND server_id IN (%s)" % (_tbl, _ph),
+                (_day, _name, *_sids)).fetchall()
+            for _rr in _rows:
+                _sid = _rr[0]
+                if _www_sid is not None and _sid != _www_sid:
+                    _exists = db.execute(
+                        "SELECT 1 FROM %s WHERE sale_date=? AND "
+                        "server_id=? AND name=?" % _tbl,
+                        (_day, _www_sid, _name)).fetchone()
+                    if _exists:
+                        db.execute(
+                            "DELETE FROM %s WHERE sale_date=? AND "
+                            "server_id=? AND name=?" % _tbl,
+                            (_day, _sid, _name))
+                        changed += 1
+                        continue
+                    db.execute(
+                        "UPDATE %s SET server_id=?, server_name=?, "
+                        "owner='www93', months=6, price_ks=25000 "
+                        "WHERE sale_date=? AND server_id=? AND name=?"
+                        % _tbl,
+                        (_www_sid, _www_name, _day, _sid, _name))
+                    changed += 1
+                else:
+                    db.execute(
+                        "UPDATE %s SET owner='www93', months=6, "
+                        "price_ks=25000 WHERE sale_date=? AND "
+                        "server_id=? AND name=?" % _tbl,
+                        (_day, _sid, _name))
+                    changed += 1
+    if changed:
+        print("v6.2.53 Aung fix: %d rows corrected to www93 / 6M / "
+              "25000 Ks" % changed, file=sys.stderr, flush=True)
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('aung_fix_v6253', '1')")
+    return (changed,)
 
 
 def stage_and_freeze_sold(sold_rows, today, server_ids=None,
@@ -3998,11 +4231,15 @@ def server_all_clients(server):
     return client.list_users()
 
 
-def public_client(server_id, c, created=None, is_new=False, moved=None):
+def public_client(server_id, c, created=None, is_new=False, moved=None,
+                  actual_price_ks=None, is_credit=None):
     """Client dict safe for JSON (no password, no raw link unless asked).
     v6.2.22 (W3, U1): the panel's per-client subId is deliberately NOT
     copied here — it lives only in the server-side merged records and
-    the SUBID_CACHE, so it never reaches the browser payload."""
+    the SUBID_CACHE, so it never reaches the browser payload.
+    v6.2.53 (item 1): actual_price_ks / is_credit ride along when the
+    caller passes them (the server page, for the Edit dialog's
+    pre-fill) — absent elsewhere, so no other payload grows."""
     d = {
         "name": c["name"],
         "server_id": server_id,
@@ -4034,6 +4271,13 @@ def public_client(server_id, c, created=None, is_new=False, moved=None):
         "protocols": c.get("protocols",
                            [c.get("protocol", "outline")]),
     }
+    # v6.2.53 (item 1): the Edit dialog's pre-fill — the recorded
+    # actual price (0 = none recorded) and whether the key is a
+    # pending credit. Only present when the caller passes them.
+    if actual_price_ks is not None:
+        d["actual_price_ks"] = int(actual_price_ks)
+    if is_credit is not None:
+        d["is_credit"] = bool(is_credit)
     # v6.2.22 (W2, item 2): the moved-key tag — the latest move
     # INTO this server for this key, if any. from/to are country
     # CODES only (the tag reads "SG → JP"); the full origin server
@@ -4362,13 +4606,28 @@ def api_clients(server_id):
     # times).
     _presets = get_user_presets(server.get("owner") or "admin")
     _real_created = real_created_map(server_id)
+    # v6.2.53 (item 1): the Edit dialog's pre-fill — the recorded
+    # actual price per key, and whether the key is a pending credit.
+    # One query each, for this server only. The credit state reads
+    # panel_credits (the pending-debt table — the source of truth,
+    # see panel_credit_owners): a MOVED credit key's panel_keys row
+    # is source='move' while its debt is re-recorded on the target,
+    # so panel_keys source='credit' would miss it (v6.2.51 lesson).
+    _prices = {r["name"]: r["actual_price_ks"] for r in get_db().execute(
+        "SELECT name, COALESCE(actual_price_ks, 0) AS actual_price_ks "
+        "FROM panel_keys WHERE server_id=?", (server_id,)).fetchall()}
+    _credits = {r["name"] for r in get_db().execute(
+        "SELECT name FROM panel_credits WHERE server_id=?",
+        (server_id,)).fetchall()}
     _clients_out = []
     for c in clients:
         _pc = public_client(server_id, c,
                             created.get(c["name"]) or
                             c.get("created_at") or 0,
                             _is_new_for(meta, c, _now),
-                            _moves.get(c["name"]))
+                            _moves.get(c["name"]),
+                            actual_price_ks=_prices.get(c["name"], 0),
+                            is_credit=c["name"] in _credits)
         if is_test_key(c["name"]):
             _pc["warnings"] = []
         else:
@@ -4527,7 +4786,12 @@ def api_add_key(server_id):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     note_key_created(server_id, name,
-                     source="credit" if is_credit else "add")
+                     source="credit" if is_credit else "add",
+                     # v6.2.53 (item 3, universal scope): the ISSUER is
+                     # the person who issued the key — admin issues =
+                     # admin's sale, a reseller issues = theirs. Never
+                     # the server owner, no exceptions.
+                     issuer=current_user()["username"])
     # v6.2.49 (item 9): store the actual price paid — the scan
     # prices this sale from it instead of the preset.
     _price = actual_price
@@ -4545,8 +4809,11 @@ def api_add_key(server_id):
         # v6.2.49 (item 4): record the pending debt — the key is
         # live on the server, but the sale counts only on the day
         # the customer pays (see /api/credits/paid).
+        # v6.2.53 (item 3, universal scope): the credit belongs to
+        # the ISSUER (who created it), not the server owner — the
+        # credit is the sale-in-waiting, so it follows the sale.
         note_credit_created(server_id, name,
-                            server.get("owner") or "admin", months, gb,
+                            current_user()["username"], months, gb,
                             _price, "outline",
                             current_user()["username"])
     _audit("key_created", "Outline key %s created (%dM)%s" % (
@@ -4599,6 +4866,117 @@ def api_delete_key(server_id):
 # ---------------------------------------------------------------- key actions (v2)
 def _key_action_server(server_id):
     return _owned_server(server_id)
+
+
+def _apply_edit_terms(server_id, old_name, new_name, protocol,
+                      months_param, actual_price_param, credit_param,
+                      final_gb, final_expiry_ts):
+    """v6.2.53 (item 2): after an Edit, refresh the panel record to the
+    FINAL edited state under the EDITOR. Called AFTER the server edit
+    and AFTER note_key_renamed, so it works on the NEW name.
+      months_param: picked preset months (1..12) or None -> recomputed
+        from the edit day to the final expiry (the same rule the scan
+        uses for a sale's months).
+      actual_price_param: typed actual price (Ks) or None -> the
+        EDITOR's preset price for the final months (the editor is the
+        seller, so their price list prices the key); if the editor has
+        no tier for those months, the previously recorded price is
+        kept (never zeroed).
+      credit_param: True/False to set the credit state, None to leave it.
+      final_gb / final_expiry_ts: the key's state after the edit.
+    An edit UPDATES the existing sale/credit record (never a second
+    one — no double-count); an already-counted sale keeps its
+    created_at (frozen days never move); a credit stays a credit
+    until Paid, and un-ticking Credit on a credit key makes it a sale
+    dated the edit day (the money arrived today). A key the panel
+    never recorded (native key, no sale/credit row) gets its editor +
+    price recorded but NO sale is fabricated — sales accuracy first."""
+    editor = current_user()["username"]
+    now = int(time.time())
+    db = get_db()
+    _row = db.execute(
+        "SELECT created_at, source, COALESCE(actual_price_ks, 0) "
+        "FROM panel_keys WHERE server_id=? AND name=?",
+        (server_id, new_name)).fetchone()
+    _cred = db.execute(
+        "SELECT owner, months, gb, price_ks, protocol, created_at, "
+        "created_by FROM panel_credits "
+        "WHERE server_id=? AND name=?",
+        (server_id, new_name)).fetchone()
+    _was_credit = _cred is not None
+    _old_price = int((_row[2] if _row else 0) or 0)
+    if not _old_price and _cred:
+        _old_price = int(_cred["price_ks"] or 0)
+    # Final months: the picked tier wins; otherwise the term from the
+    # edit day to the final expiry; a key with no expiry keeps the
+    # credit's months (or 1).
+    if months_param is not None:
+        final_months = months_param
+    elif final_expiry_ts:
+        final_months = months_for_duration(now, final_expiry_ts)
+        if not final_months:
+            final_months = int(_cred["months"]) if _cred else 1
+    else:
+        final_months = int(_cred["months"]) if _cred else 1
+    # Final price: the typed actual price wins; otherwise the editor's
+    # preset price for the final months; otherwise the recorded price.
+    if actual_price_param is not None:
+        final_price = int(actual_price_param)
+    else:
+        final_price = _price_for_row(
+            editor, {"months": final_months, "protocol": protocol,
+                     "gb": final_gb}) or 0
+        if not final_price:
+            final_price = _old_price
+    if credit_param is True:
+        # Credit: ensure the pending entry with the FINAL terms under
+        # the editor; the panel row flips to source='credit' (a sale
+        # flipped back to credit is un-counted — it is not a sale
+        # until Paid).
+        if _cred:
+            db.execute("UPDATE panel_credits SET owner=?, months=?, "
+                       "gb=?, price_ks=?, protocol=?, created_by=? "
+                       "WHERE server_id=? AND name=?",
+                       (editor, final_months, final_gb, final_price,
+                        protocol, editor, server_id, new_name))
+        else:
+            note_credit_created(server_id, new_name, editor,
+                                final_months, final_gb, final_price,
+                                protocol, editor)
+        if _row:
+            db.execute("UPDATE panel_keys SET source='credit' "
+                       "WHERE server_id=? AND name=?",
+                       (server_id, new_name))
+        else:
+            db.execute("INSERT INTO panel_keys(server_id, name, "
+                       "created_at, source) VALUES(?, ?, 0, 'credit')",
+                       (server_id, new_name))
+    elif credit_param is False and _was_credit:
+        # The money arrived today: the credit becomes a sale dated the
+        # edit day, under the editor, at the final terms.
+        db.execute("DELETE FROM panel_credits "
+                   "WHERE server_id=? AND name=?",
+                   (server_id, new_name))
+        db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
+                   "source) VALUES(?, ?, ?, 'add') "
+                   "ON CONFLICT(server_id, name) DO UPDATE SET "
+                   "created_at=excluded.created_at, source='add'",
+                   (server_id, new_name, now))
+    elif credit_param is None and _was_credit:
+        # Credit untouched, but its terms refresh to the final state
+        # under the editor (months / GB / price).
+        db.execute("UPDATE panel_credits SET owner=?, months=?, gb=?, "
+                   "price_ks=?, protocol=?, created_by=? "
+                   "WHERE server_id=? AND name=?",
+                   (editor, final_months, final_gb, final_price,
+                    protocol, editor, server_id, new_name))
+    # Record the editor + final price on the panel row (never
+    # fabricates a sale — see note_key_edited).
+    note_key_edited(server_id, new_name, editor, final_price)
+    db.commit()
+    return {"months": final_months, "price_ks": final_price,
+            "credit": bool(credit_param) if credit_param is not None
+            else _was_credit}
 
 
 def _merged_links(client, rec):
@@ -4796,10 +5174,18 @@ def api_move_key(server_id, name):
         # capture it BEFORE note_key_deleted (below) drops it, so
         # it can be re-recorded on the target server.
         _credit_row = get_db().execute(
-            "SELECT months, gb, price_ks, protocol, created_at, "
+            "SELECT owner, months, gb, price_ks, protocol, created_at, "
             "created_by FROM panel_credits "
             "WHERE server_id=? AND name=?",
             (server_id, name)).fetchone()
+        # v6.2.53 (item 3): the issuer rides along to the target —
+        # a moved panel-issued key keeps its sale attribution.
+        _moved_issuer_row = get_db().execute(
+            "SELECT COALESCE(issuer, '') FROM panel_keys "
+            "WHERE server_id=? AND name=?",
+            (server_id, name)).fetchone()
+        _moved_issuer = (_moved_issuer_row[0]
+                         if _moved_issuer_row else "") or None
         # The target must already hold a key with this name — refuse
         # before creating anything.
         tclient = make_client(target)
@@ -4893,16 +5279,22 @@ def api_move_key(server_id, name):
     note_key_deleted(server_id, name)
     # The target key is a fresh issue for the Newest sort / New
     # badge, but source='move' — never a sale, on either server.
-    note_key_created(target_id, name, source="move")
+    # v6.2.53 (item 3): the issuer rides along (see above) so a
+    # moved panel-issued key keeps its sale attribution.
+    note_key_created(target_id, name, source="move",
+                     issuer=_moved_issuer)
     # v6.2.49 (item 4): a credit key moved to another server keeps
     # its pending entry — re-record it on the target (same amount,
     # same issue date) so it stays payable there.
     if _credit_row:
+        # v6.2.53 (item 3): the credit owner rides along UNCHANGED
+        # — the credit belongs to its issuer, not to the target
+        # server's owner.
         get_db().execute(
             "INSERT INTO panel_credits(server_id, name, owner, months, "
             "gb, price_ks, protocol, created_at, created_by) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (target_id, name, target.get("owner") or "admin",
+            (target_id, name, _credit_row["owner"],
              _credit_row["months"], _credit_row["gb"],
              _credit_row["price_ks"], _credit_row["protocol"],
              _credit_row["created_at"], _credit_row["created_by"]))
@@ -5241,8 +5633,35 @@ def api_edit_key(server_id, name):
             _fb, _fd = parse_name_date(raw_full)
             if _fd is not None:
                 new_date = _fd
+    # v6.2.53 (items 1+2): the Edit dialog's Preset / Actual Price /
+    # Credit fields. months = picked preset tier (1..12); actual_price
+    # = typed actual price (Ks); credit = checkbox state (True/False
+    # when sent, None when the caller did not send it).
+    months_param = None
+    if data.get("months") is not None:
+        try:
+            months_param = int(data.get("months"))
+        except (TypeError, ValueError):
+            months_param = None
+        if months_param is not None and not 1 <= months_param <= 12:
+            return jsonify({"ok": False,
+                            "error": "months must be 1..12"}), 400
+    actual_price = None
+    if data.get("actual_price") is not None:
+        try:
+            actual_price = int(data.get("actual_price"))
+        except (TypeError, ValueError):
+            actual_price = None
+        if actual_price is not None and actual_price <= 0:
+            return jsonify({"ok": False,
+                            "error": "actual_price must be positive"}), 400
+    credit = None
+    if "credit" in data:
+        credit = bool(data.get("credit"))
     if (gb is None and new_date is None and new_name_base is None
-            and new_time is None and new_full_name is None):
+            and new_time is None and new_full_name is None
+            and months_param is None and actual_price is None
+            and credit is None):
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
@@ -5273,6 +5692,15 @@ def api_edit_key(server_id, name):
     if new_date is not None and _old_date is not None \
             and new_date > _old_date:
         note_key_renewed(server_id, new_name)
+    # v6.2.53 (item 2): refresh the panel record to the FINAL edited
+    # state under the EDITOR (see _apply_edit_terms).
+    _final_gb = gb if gb is not None else int(
+        (rec.get("limit") or 0) // 1073741824)
+    _edit_terms = _apply_edit_terms(server_id, name, new_name, "outline",
+                                    months_param, actual_price, credit,
+                                    _final_gb, rec.get("expiry") or 0)
+    invalidate_overview()  # v6.2.53: an edit can move a sale between
+    # owners (issuer) — never serve the 60s stale overview.
     HEALTH_CACHE.pop(server_id, None)
     _audit("key_edited", "Key %s edited -> %s" % (name, new_name), target=new_name, server_id=server_id)
     resp = {"ok": True, "old_name": name, "name": new_name,
@@ -5281,7 +5709,10 @@ def api_edit_key(server_id, name):
             "expiry_h": (datetime.fromtimestamp(rec["expiry"], MM)
                          .strftime("%d %b %Y") if rec.get("expiry")
                          else "never"),
-            "gb": int((rec.get("limit") or 0) // 1073741824)}
+            "gb": int((rec.get("limit") or 0) // 1073741824),
+            "months": _edit_terms["months"],
+            "price_ks": _edit_terms["price_ks"],
+            "credit": _edit_terms["credit"]}
     if links:
         resp["links"] = links
     if server["type"] == "xui":
@@ -6127,6 +6558,11 @@ def _compute_overview_payload():
     # backend (see backend_entry_ids).
     add_owners = panel_add_owners()
     all_backend_ids = backend_entry_ids()
+    # v6.2.53 (item 3): who issued / moved each panel key (see
+    # panel_issuers) — the live loop and the move-out re-add below
+    # both need it, so both maps are built once here.
+    issuer_map = panel_issuers("add")
+    move_issuer_map = panel_issuers("move")
     # v6.2.51 (item 3): which names are PENDING panel credits, per
     # entry (see panel_credit_owners) — the live loop and the
     # move-out re-add below both need it, so it is built once here.
@@ -6451,6 +6887,11 @@ def _compute_overview_payload():
                 # day's money prices from the owner's OWN per-protocol
                 # preset (see _price_for_row) — a VLESS row carries
                 # its GB, an Outline / Marzban row carries none.
+                # v6.2.53 (item 3): ISSUER FIRST. A panel-recorded
+                # key's sale belongs ONLY to its issuer — the tag
+                # rule below and the untagged-shared rule must never
+                # override it. Universal scope: admin issues =
+                # admin's, any reseller issues = theirs.
                 # v6.2.46: TAG FIRST. A name carrying a seller's tag
                 # belongs to that seller ONLY — once per backend, in
                 # the tag owner's bucket, even when the panel created
@@ -6463,9 +6904,19 @@ def _compute_overview_payload():
                 # can open every entry). On a single-owner backend
                 # untagged keeps the entry owner, as before.
                 _proto, _gb = _sold_proto_gb(full["type"], c)
+                _issuer = issuer_for_backend(
+                    c["name"], same_backend_ids, issuer_map)
                 _tag_owner = tag_owner_for_name(
                     c["name"], th_xi=_is_th_xi_entry(full))
-                if _tag_owner is not None:
+                if _issuer is not None:
+                    _bk = backend_key(full)
+                    if (_bk, c["name"]) in _sold_tagged_seen:
+                        continue
+                    _sold_tagged_seen.add((_bk, c["name"]))
+                    _bucket_owner = _issuer
+                    _row_entry = _backend_owner_entry.get(
+                        (_bk, _issuer)) or full
+                elif _tag_owner is not None:
                     _bk = backend_key(full)
                     if (_bk, c["name"]) in _sold_tagged_seen:
                         continue
@@ -6570,9 +7021,22 @@ def _compute_overview_payload():
                 # same rule as the live loop above.
                 _rproto, _rgb = _scan_by_name.get(
                     m["key_name"], ("", None))
+                # v6.2.53 (item 3): ISSUER FIRST here too — a moved
+                # panel-issued key keeps counting for its issuer
+                # (the issuer rode along to the destination's
+                # 'move' row). Once per backend, via
+                # _sold_tagged_seen.
+                _m_issuer = move_issuer_map.get(
+                    (m.get("to_server_id"), m["key_name"]))
                 _m_tag = tag_owner_for_name(
                     m["key_name"], th_xi=_is_th_xi_entry(full))
-                if _m_tag is not None:
+                if _m_issuer is not None:
+                    _m_bk = backend_key(full)
+                    if (_m_bk, m["key_name"]) in _sold_tagged_seen:
+                        continue
+                    _sold_tagged_seen.add((_m_bk, m["key_name"]))
+                    _m_bucket = _m_issuer
+                elif _m_tag is not None:
                     _m_bk = backend_key(full)
                     if (_m_bk, m["key_name"]) in _sold_tagged_seen:
                         continue
@@ -7402,7 +7866,10 @@ def api_add_vless_key(server_id):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     note_key_created(server_id, name,
-                     source="credit" if is_credit else "add")
+                     source="credit" if is_credit else "add",
+                     # v6.2.53 (item 3, universal scope): issuer = the
+                     # person who issued the key (see api_add_key).
+                     issuer=current_user()["username"])
     # v6.2.49 (items 4 + 9): actual price + credit — same rule as
     # the Outline route (see api_add_key).
     _price = actual_price
@@ -7417,8 +7884,10 @@ def api_add_vless_key(server_id):
             (actual_price, server_id, name))
         get_db().commit()
     if is_credit:
+        # v6.2.53 (item 3, universal scope): the credit belongs to
+        # the ISSUER, not the server owner (see api_add_key).
         note_credit_created(server_id, name,
-                            server.get("owner") or "admin", months, gb,
+                            current_user()["username"], months, gb,
                             _price, "vless",
                             current_user()["username"])
     HEALTH_CACHE.pop(server_id, None)
@@ -7550,7 +8019,10 @@ def api_bulk_add_key(server_id):
             return jsonify({"ok": False, "error": str(exc)[:300],
                             "created": created_keys,
                             "created_count": len(created_keys)}), 502
-        note_key_created(server_id, name)
+        # v6.2.53 (item 3, universal scope): issuer = the person who
+        # issued the key (see api_add_key).
+        note_key_created(server_id, name,
+                         issuer=current_user()["username"])
         created_keys.append({"name": name, "link": link,
                              "protocol": protocol})
     HEALTH_CACHE.pop(server_id, None)
@@ -7935,8 +8407,33 @@ def api_edit_vless_key(server_id, name):
             _fb, _fd = parse_name_date(raw_full)
             if _fd is not None:
                 new_date = _fd
+    # v6.2.53 (items 1+2): the Edit dialog's Preset / Actual Price /
+    # Credit fields (same rule as the Outline edit endpoint).
+    months_param = None
+    if data.get("months") is not None:
+        try:
+            months_param = int(data.get("months"))
+        except (TypeError, ValueError):
+            months_param = None
+        if months_param is not None and not 1 <= months_param <= 12:
+            return jsonify({"ok": False,
+                            "error": "months must be 1..12"}), 400
+    actual_price = None
+    if data.get("actual_price") is not None:
+        try:
+            actual_price = int(data.get("actual_price"))
+        except (TypeError, ValueError):
+            actual_price = None
+        if actual_price is not None and actual_price <= 0:
+            return jsonify({"ok": False,
+                            "error": "actual_price must be positive"}), 400
+    credit = None
+    if "credit" in data:
+        credit = bool(data.get("credit"))
     if (gb is None and new_date is None and new_name_base is None
-            and new_time is None and new_full_name is None):
+            and new_time is None and new_full_name is None
+            and months_param is None and actual_price is None
+            and credit is None):
         return jsonify({"ok": False, "error": "nothing to change"}), 400
     try:
         client = make_client(server)
@@ -7949,9 +8446,21 @@ def api_edit_vless_key(server_id, name):
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     if new_name != name:
         note_key_renamed(server_id, name, new_name)
+    # v6.2.53 (item 2): refresh the panel record to the FINAL edited
+    # state under the EDITOR (see _apply_edit_terms).
+    _final_gb = gb if gb is not None else int(
+        (rec.get("limit") or 0) // 1073741824)
+    _edit_terms = _apply_edit_terms(server_id, name, new_name, "vless",
+                                    months_param, actual_price, credit,
+                                    _final_gb, rec.get("expiry") or 0)
+    invalidate_overview()  # v6.2.53: an edit can move a sale between
+    # owners (issuer) — never serve the 60s stale overview.
     HEALTH_CACHE.pop(server_id, None)
     resp = _vless_action_response(new_name, rec, links)
     resp["old_name"] = name
+    resp["months"] = _edit_terms["months"]
+    resp["price_ks"] = _edit_terms["price_ks"]
+    resp["credit"] = _edit_terms["credit"]
     _audit("key_edited", "VLESS key %s edited -> %s" % (name, new_name), target=new_name, server_id=server_id)
     return jsonify(resp)
 
