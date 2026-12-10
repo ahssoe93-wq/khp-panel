@@ -124,6 +124,14 @@
       <button class="btn ghost" onclick="copyText(document.getElementById('backup-token').value, 'Token copied')">Copy</button>
       <button class="btn ghost" onclick="regenBackupToken(this)">New token</button>
     </div>
+    <div style="height:12px"></div>
+    {# v6.2.62 (item 4): panel API token — Bearer auth on the key APIs for headless work (no browser session, no password in any script). Same card as the backup token; session admin only. #}
+    <label>Panel API token (for headless key work — Bearer auth on the key APIs; keep it private)</label>
+    <div class="row">
+      <input id="api-token" readonly style="flex:1">
+      <button class="btn ghost" onclick="copyText(document.getElementById('api-token').value, 'Token copied')">Copy</button>
+      <button class="btn ghost" onclick="regenApiToken(this)">New token</button>
+    </div>
   </div>
 </div>
 
