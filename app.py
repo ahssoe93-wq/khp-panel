@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.69"
+APP_VERSION = "6.2.70"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -697,7 +697,13 @@ def _ensure_ledger_protocol_cols(db):
     _backfill_ledger_protocol). v6.2.49 (item 9): price_ks carries
     the ACTUAL price paid — a sale whose customer paid a different
     amount than the preset keeps that amount in every later money
-    read (0 = preset price, same as before)."""
+    read (0 = preset price, same as before). v6.2.70: paid_date
+    carries the PAYMENT date for the missed-payment note rule —
+    when a customer paid on an earlier day than the key was issued,
+    the issue day's row shows "Dec 10 ငွေလွှဲ — Dec 11 ကီးထုတ်"
+    under it (NULL = paid same day, no note). Added here (not in
+    the CREATE TABLEs) exactly like protocol/gb/price_ks, so fresh
+    and existing DBs gain it the same way."""
     for _tbl in ("sold_ledger", "sold_stage"):
         _cols = [r[1] for r in db.execute(
             "PRAGMA table_info(%s)" % _tbl)]
@@ -709,6 +715,11 @@ def _ensure_ledger_protocol_cols(db):
         if "price_ks" not in _cols:
             db.execute("ALTER TABLE %s ADD COLUMN price_ks "
                        "INTEGER NOT NULL DEFAULT 0" % _tbl)
+        if "paid_date" not in _cols:
+            # v6.2.70: payment date for the missed-payment note
+            # rule — NULL = paid same day, no note.
+            db.execute("ALTER TABLE %s ADD COLUMN paid_date TEXT"
+                       % _tbl)
 
 
 def ensure_schema():
@@ -896,6 +907,12 @@ def ensure_schema():
                               protocol TEXT NOT NULL DEFAULT '',
                               gb REAL,
                               PRIMARY KEY (sale_date, server_id, name))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS sale_notes (
+                              server_id INTEGER NOT NULL,
+                              name TEXT NOT NULL,
+                              paid_date TEXT NOT NULL,
+                              created_at INTEGER NOT NULL,
+                              PRIMARY KEY (server_id, name))""")
             _ensure_ledger_protocol_cols(db)
             db.execute("""CREATE TABLE IF NOT EXISTS deleted_servers (
                               server_id INTEGER NOT NULL,
@@ -1415,6 +1432,12 @@ def init_db():
                       protocol TEXT NOT NULL DEFAULT '',
                       gb REAL,
                       PRIMARY KEY (sale_date, server_id, name))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS sale_notes (
+                      server_id INTEGER NOT NULL,
+                      name TEXT NOT NULL,
+                      paid_date TEXT NOT NULL,
+                      created_at INTEGER NOT NULL,
+                      PRIMARY KEY (server_id, name))""")
     _ensure_ledger_protocol_cols(db)
     db.execute("""CREATE TABLE IF NOT EXISTS deleted_servers (
                       server_id INTEGER NOT NULL,
@@ -3261,6 +3284,42 @@ def _pending_ledger_correction_targets(db):
     return _targets
 
 
+def _fix_kyan_paid_date_v6270(db):
+    """v6.2.70: ONE-TIME correction for KYan__11_3_2027 — the first
+    live missed-payment case (rule 2026-12-11 ~00:38, sample
+    approved ~00:42, build ordered 02:03 as a general rule, not
+    KYan-only). KYan paid 10,000 Ks KPay on 2026-12-10, the slip
+    was missed for ~18h, the key was issued 2026-12-11 (SG 3M,
+    server 7 PRE5S, expiry 2027-03-11, full 90 days). He counts
+    in Dec 11 — and his Dec 11 row must show the note
+    "Dec 10 ငွေလွှဲ — Dec 11 ကီးထုတ်". The panel never recorded
+    the payment date (native Telegram-loop creation), so this fix
+    records it: upsert the sale_notes marker + set paid_date on
+    his stage row (and his ledger row, if Dec 11 ever froze
+    already). Idempotent; flag paid_date_kyan_dec11_v6270 is set
+    after the marker upsert, and the scan's marker re-apply keeps
+    the stage copy in sync afterwards. NEVER touches any other
+    row, any count, or any money."""
+    _now = int(time.time())
+    db.execute(
+        "INSERT INTO sale_notes(server_id, name, paid_date, "
+        "created_at) VALUES(?, ?, ?, ?) ON CONFLICT(server_id, name) "
+        "DO UPDATE SET paid_date=excluded.paid_date",
+        (7, "KYan__11_3_2027", "2026-12-10", _now))
+    db.execute(
+        "UPDATE sold_stage SET paid_date='2026-12-10' WHERE "
+        "sale_date='2026-12-11' AND server_id=7 AND "
+        "name='KYan__11_3_2027'")
+    db.execute(
+        "UPDATE sold_ledger SET paid_date='2026-12-10' WHERE "
+        "sale_date='2026-12-11' AND server_id=7 AND "
+        "name='KYan__11_3_2027'")
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('paid_date_kyan_dec11_v6270', '1')")
+    print("v6.2.70 KYan paid-date fix: marker set (paid 2026-12-10, "
+          "issued 2026-12-11)", file=sys.stderr, flush=True)
+
+
 def _fix_yawying_dec10_v6268(db):
     """v6.2.68: ONE-TIME correction for YawYing__9_1_2027 — the
     gap v6.2.67 left. WWW created her on credit Dec 9 (audit:
@@ -4807,6 +4866,14 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.68 YawYing Dec 10 fix failed: %r" % (exc,),
                       file=sys.stderr, flush=True)
+        if not db.execute(
+                "SELECT value FROM meta WHERE key="
+                "'paid_date_kyan_dec11_v6270'").fetchone():
+            try:
+                _fix_kyan_paid_date_v6270(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.70 KYan paid-date fix failed: %r" % (exc,),
+                      file=sys.stderr, flush=True)
         # v6.2.46: repair any misattributed staged rows BEFORE the
         # freeze below books them into the ledger.
         clean_misattributed_stage_rows(db)
@@ -4817,10 +4884,11 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
                 db.execute(
                     "INSERT OR IGNORE INTO sold_ledger "
                     "(sale_date, owner, server_id, name, months, country, "
-                    "server_name, created_at, protocol, gb, price_ks) "
+                    "server_name, created_at, protocol, gb, price_ks, "
+                    "paid_date) "
                     "SELECT sale_date, owner, server_id, name, months, "
                     "country, server_name, created_at, protocol, gb, "
-                    "price_ks FROM sold_stage "
+                    "price_ks, paid_date FROM sold_stage "
                     "WHERE sale_date=?", (d,))
                 db.execute("DELETE FROM sold_stage WHERE sale_date=?",
                            (d,))
@@ -4849,6 +4917,21 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
                  b["country"], b.get("server", ""), b["created_at"],
                  b.get("protocol") or "", b.get("gb"),
                  b.get("price_ks") or 0))
+        # v6.2.70: the re-stage above DELETEs + re-INSERTs today's
+        # rows, which would wipe a recorded paid_date — re-apply
+        # the sale_notes markers now (caller-scoped, today only).
+        # The marker is the source of truth: it always wins over
+        # the stage copy. A row with no marker keeps paid_date
+        # NULL (same-day pay, no note).
+        db.execute(
+            "UPDATE sold_stage SET paid_date=(SELECT paid_date "
+            "FROM sale_notes WHERE sale_notes.server_id="
+            "sold_stage.server_id AND sale_notes.name=sold_stage.name) "
+            "WHERE sale_date=? AND owner=? "
+            "AND EXISTS (SELECT 1 FROM sale_notes WHERE "
+            "sale_notes.server_id=sold_stage.server_id AND "
+            "sale_notes.name=sold_stage.name)",
+            (today_iso, me))
         db.commit()
 
 
@@ -4861,7 +4944,8 @@ def ledger_rows_for(owner, start_date, end_date):
     to the live scan."""
     rows = get_db().execute(
         "SELECT sale_date, server_id, name, months, country, "
-        "server_name, created_at, protocol, gb, price_ks FROM sold_ledger "
+        "server_name, created_at, protocol, gb, price_ks, paid_date "
+        "FROM sold_ledger "
         "WHERE owner=? AND sale_date>=? AND sale_date<? "
         "ORDER BY sale_date DESC, created_at DESC",
         (owner, start_date.isoformat(), end_date.isoformat())).fetchall()
@@ -4874,7 +4958,8 @@ def ledger_rows_for(owner, start_date, end_date):
             "server": r["server_name"], "server_id": r["server_id"],
             "key": r["name"], "created_at": r["created_at"],
             "protocol": r["protocol"] or "",
-            "gb": r["gb"], "price_ks": r["price_ks"] or 0})
+            "gb": r["gb"], "price_ks": r["price_ks"] or 0,
+            "paid_date": r["paid_date"] or None})
     return by_date
 
 
@@ -6163,13 +6248,19 @@ def _stage_sale_today(server_id, name, owner, months, created_at,
     ON CONFLICT updates: the table's PK is (sale_date, server_id,
     name), so an upsert keeps the owner / terms current when a sale
     flips issuer. Never touches sold_ledger (frozen days) or any
-    other date."""
+    other date. v6.2.70: paid_date comes from the sale_notes marker
+    when one exists (a missed-payment payment date) — it is in the
+    INSERT list but NEVER in the DO UPDATE SET list, so a later
+    scan never overwrites a recorded payment date."""
     srv = get_server(server_id)
     db = get_db()
+    _paid = db.execute(
+        "SELECT paid_date FROM sale_notes WHERE server_id=? "
+        "AND name=?", (server_id, name)).fetchone()
     db.execute(
         "INSERT INTO sold_stage(sale_date, owner, server_id, name, "
         "months, country, server_name, created_at, protocol, gb, "
-        "price_ks) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "price_ks, paid_date) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(sale_date, server_id, name) DO UPDATE SET "
         "owner=excluded.owner, months=excluded.months, "
         "country=excluded.country, server_name=excluded.server_name, "
@@ -6178,7 +6269,8 @@ def _stage_sale_today(server_id, name, owner, months, created_at,
         (today_mm_date().isoformat(), owner, server_id, name,
          int(months or 0), (srv.get("country") or "") if srv else "",
          (srv["name"] if srv else ""), int(created_at or time.time()),
-         protocol or "", gb, price_ks or 0))
+         protocol or "", gb, price_ks or 0,
+         _paid["paid_date"] if _paid else None))
     db.commit()
 
 
@@ -6222,7 +6314,7 @@ def _overview_patch_state(db=None):
     staged = {}
     for r in db.execute(
             "SELECT owner, server_id, name, months, country, "
-            "server_name, created_at, protocol, gb, price_ks "
+            "server_name, created_at, protocol, gb, price_ks, paid_date "
             "FROM sold_stage WHERE sale_date=?", (today.isoformat(),)):
         staged.setdefault(r["owner"], []).append({
             "name": strip_key_date(r["name"]),
@@ -6230,7 +6322,8 @@ def _overview_patch_state(db=None):
             "server": r["server_name"], "server_id": r["server_id"],
             "key": r["name"], "created_at": r["created_at"],
             "protocol": r["protocol"] or "", "gb": r["gb"],
-            "price_ks": r["price_ks"] or 0})
+            "price_ks": r["price_ks"] or 0,
+            "paid_date": r["paid_date"] or None})
     frozen = {}
     for r in db.execute(
             "SELECT DISTINCT owner, sale_date FROM sold_ledger "
@@ -8265,6 +8358,95 @@ def api_credits_paid():
     return jsonify({"ok": True, "name": name, "server_id": server_id,
                     "price_ks": row["price_ks"],
                     "paid_date": today_mm_date().isoformat()})
+
+
+@app.route("/api/sales/paid-date", methods=["POST"])
+@api_token_auth
+def api_sales_paid_date():
+    """v6.2.70: record the PAYMENT date of a sale for the
+    missed-payment note rule. Body {server_id, name, paid_date}:
+    when a customer paid on an earlier day than the key was
+    issued, the issue day's row shows "Dec 10 ငွေလွှဲ — Dec 11
+    ကီးထုတ်" under it. The Telegram loop calls this right after
+    issuing a missed-payment key (it knows the slip's date); the
+    panel itself never sees the slip. The marker in sale_notes is
+    the durable record — the scan re-applies it to the stage row
+    on every scan and the freeze carries it to the ledger. Names
+    carry the expiry date, so a later re-purchase has a different
+    name and a marker never leaks onto another sale. A token call
+    (or admin session) may mark any sale; a reseller session may
+    mark only their own (the staged / frozen row's owner when one
+    exists, else the server entry's owner). paid_date must be a
+    real YYYY-MM-DD not in the future. Returns {ok, applied}:
+    'stage' (today's row updated), 'ledger' (a frozen row
+    updated), 'pending' (no row yet — the marker covers the next
+    stage). A same-day paid_date is stored but renders no note
+    (the renderer only shows paid_date < sale_date)."""
+    data = request.get_json(silent=True) or {}
+    try:
+        server_id = int(data.get("server_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False,
+                        "error": "server_id required"}), 400
+    name = (data.get("name") or "").strip()
+    paid_raw = (data.get("paid_date") or "").strip()
+    if not name:
+        return jsonify({"ok": False, "error": "name required"}), 400
+    try:
+        paid_date = datetime.strptime(paid_raw, "%Y-%m-%d").date()
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "paid_date must be YYYY-MM-DD"}), 400
+    if paid_date > today_mm_date():
+        return jsonify({"ok": False,
+                        "error": "paid_date cannot be in the future"}), 400
+    srv = get_server(server_id)
+    if not srv:
+        return jsonify({"ok": False,
+                        "error": "server not found"}), 404
+    me = current_user()
+    if me["role"] != "admin" and not getattr(g, "api_token_auth",
+                                             False):
+        # Reseller session: the sale must be theirs — the staged /
+        # frozen row's owner when one exists, else the server
+        # entry's owner.
+        _row = get_db().execute(
+            "SELECT owner FROM sold_stage WHERE server_id=? AND "
+            "name=? UNION ALL SELECT owner FROM sold_ledger WHERE "
+            "server_id=? AND name=? LIMIT 1",
+            (server_id, name, server_id, name)).fetchone()
+        _owner = _row["owner"] if _row else srv.get("owner")
+        if _owner != me["username"]:
+            return jsonify({"ok": False,
+                            "error": "not your sale"}), 403
+    db = get_db()
+    _now = int(time.time())
+    db.execute(
+        "INSERT INTO sale_notes(server_id, name, paid_date, "
+        "created_at) VALUES(?, ?, ?, ?) ON CONFLICT(server_id, name) "
+        "DO UPDATE SET paid_date=excluded.paid_date",
+        (server_id, name, paid_date.isoformat(), _now))
+    _applied = "pending"
+    _cur = db.execute(
+        "UPDATE sold_stage SET paid_date=? WHERE server_id=? AND "
+        "name=?", (paid_date.isoformat(), server_id, name))
+    if _cur.rowcount:
+        _applied = "stage"
+    else:
+        _cur = db.execute(
+            "UPDATE sold_ledger SET paid_date=? WHERE server_id=? "
+            "AND name=?", (paid_date.isoformat(), server_id, name))
+        if _cur.rowcount:
+            _applied = "ledger"
+    db.commit()
+    _audit("paid_date_set",
+           "Sale %s paid %s (%s)" % (name, paid_date.isoformat(),
+                                     _applied),
+           target=name, server_id=server_id)
+    refresh_overview_after_mutation()
+    return jsonify({"ok": True, "name": name, "server_id": server_id,
+                    "paid_date": paid_date.isoformat(),
+                    "applied": _applied})
 
 
 @app.route("/api/check-keys")
