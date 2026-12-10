@@ -625,12 +625,16 @@ class XuiClient:
                 })
         return {"outline": outline, "vless": vless}
 
-    def list_clients(self):
+    def list_clients(self, refresh=False):
         """Outline clients, normalised. The Outline inbound is detected
         by protocol (first shadowsocks inbound) — a server with no
         Outline inbound (VLESS-only) returns [] instead of raising.
-        Usage = MAX(up+down) across inbounds per client."""
-        inbounds = self.list_inbounds_raw()
+        Usage = MAX(up+down) across inbounds per client.
+        v6.2.64: refresh=True forces a LIVE inbounds fetch, bypassing
+        the 60s cross-request cache — the server page (api_clients)
+        passes it so a Refresh right after a create shows the new
+        key; every other caller keeps the cached path."""
+        inbounds = self.list_inbounds_raw(refresh=refresh)
         usage = self._usage_map(inbounds)
         ol = self.detect_inbounds()["outline"]
         if ol is None:
@@ -716,13 +720,15 @@ class XuiClient:
         except Exception:
             return None
 
-    def list_vless_clients(self):
+    def list_vless_clients(self, refresh=False):
         """VLESS clients, deduped by UUID across all vless inbounds.
         One customer key = the SAME UUID client on every vless inbound
         (identical email/expiry/totalGB) — so the list merges them into
         one record per UUID. Usage = MAX(up+down) across inbounds, the
-        same rule as Outline (the counter is copied, never summed)."""
-        inbounds = self.list_inbounds_raw()
+        same rule as Outline (the counter is copied, never summed).
+        v6.2.64: refresh=True forces a LIVE inbounds fetch (see
+        list_clients)."""
+        inbounds = self.list_inbounds_raw(refresh=refresh)
         usage = self._usage_map(inbounds)
         vl = self.detect_inbounds()["vless"]
         if not vl:
@@ -781,13 +787,16 @@ class XuiClient:
                                                   rec["used"], rec["limit"])
         return [merged[u] for u in order]
 
-    def list_merged_clients(self):
+    def list_merged_clients(self, refresh=False):
         """v6.1.5: one record per customer (email) across Outline +
         VLESS — the list the dashboard, server page, search and export
         all render. A dual-protocol customer appears ONCE (protocol
         "both"); Outline-only / VLESS-only customers appear as before
-        (protocol "outline" / "vless")."""
-        return merge_xui_clients(self.list_clients(),
+        (protocol "outline" / "vless").
+        v6.2.64: refresh=True is threaded to list_clients only — that
+        first call already refreshes the shared 60s cache, so the
+        VLESS half reuses the fresh list instead of fetching twice."""
+        return merge_xui_clients(self.list_clients(refresh=refresh),
                                  self.list_vless_clients())
 
     def get_merged_client(self, email):
