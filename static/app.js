@@ -275,7 +275,32 @@ let OV_TODAY_MONEY = null;
 // v6.2.49 (item 5): CHECK KEYS warnings from /api/key-overview —
 // the caller's own {count, keys} and, for the admin, one bucket
 // per owner. Null until the first overview lands.
+// v6.2.62 (W4, item 5): the bar ALSO reads its own fast feed
+// (/api/check-keys — the same rows off the warm overview cache,
+// no scan), so it no longer waits on the slow full scan.
+// CHECK_KEYS_LOADED gates the loading state: while false the bar
+// shows '…' / 'loading…', never '' and never a fake 0.
 let OV_CHECK_KEYS = null, OV_CHECK_KEYS_BY_OWNER = null;
+let CHECK_KEYS_LOADED = false;
+function applyCheckKeys(j) {
+  // A cold cache ({loading: true}) or a malformed payload keeps
+  // the last-known bars — never blank, never zero them.
+  if (!j || j.loading) return;
+  if (j.check_keys) OV_CHECK_KEYS = j.check_keys;
+  if (j.check_keys_by_owner) OV_CHECK_KEYS_BY_OWNER = j.check_keys_by_owner;
+  CHECK_KEYS_LOADED = true;
+  renderBarsNow();
+  try { scheduleTabCacheWrite(); } catch (e) {}
+}
+// v6.2.62 (W4, item 5): re-render the server list (which holds
+// the CREDIT / CHECK KEYS / MOVED KEYS bars) after a fast feed
+// lands — renderServers() only touches the DOM when the HTML
+// actually changed, so a no-change feed costs no flicker. The
+// dashboard-element guard keeps this safe off the dashboard
+// (applyCredits is also called from the server page's Paid flow).
+function renderBarsNow() {
+  try { if (document.getElementById('server-list')) renderServers(); } catch (e) {}
+}
 // v6.2.49 (item 4): pending CREDIT keys from /api/credits —
 // {count, total_owed, credits[]}. Loaded with the dashboard
 // feeds (separate fetch, independent of scan health); the CREDIT
@@ -285,7 +310,49 @@ function applyCredits(j) {
   CREDITS_LOADED = true;
   CREDITS = j || {count: 0, total_owed: 0, credits: []};
   renderAdminDashRows();
+  renderBarsNow(); // v6.2.62 (W4, item 5): the CREDIT bars live
+  // inside renderServers(), not the summary bar — without this
+  // the new counts sat unrendered until the slow overview landed.
+  try { scheduleTabCacheWrite(); } catch (e) {}
 }
+/* v6.2.62 (W4, items 5 + 6): the three fast bar feeds — each
+   fetches its OWN endpoint and applies + re-renders the moment
+   it lands, INDEPENDENT of the slow full overview scan. A failed
+   fetch keeps the last-known values: the loader swallows the
+   error without touching any state, so the bars never blank and
+   never flicker to 0. Callers fire these and never await them
+   before rendering — awaiting them after `await ovP` is exactly
+   what kept the bars stale for up to ~80s. */
+async function loadCreditsFeed() {
+  try { applyCredits(await api('/api/credits')); } catch (e) { /* keep last-known */ }
+}
+async function loadMovesFeed() {
+  try { applyMoves(await api('/api/moves')); } catch (e) { /* keep last-known */ }
+}
+async function loadCheckKeysFeed() {
+  try { applyCheckKeys(await api('/api/check-keys')); } catch (e) { /* keep last-known */ }
+}
+function refreshFastBars() {
+  // Fire-and-forget, in parallel — each feed re-renders on arrival.
+  loadCreditsFeed();
+  loadMovesFeed();
+  loadCheckKeysFeed();
+}
+// v6.2.62 (W4, item 5): the MOVED KEYS feed state lives HERE,
+// above the snapshot-restore block — it used to be declared with
+// the moved-keys code (~6,000 lines further down), so the restore
+// block could not touch it (temporal dead zone: a restore read
+// would throw and swallow the whole restore, the same TDZ bug
+// SOLD was moved up for). The snapshot persists + restores these,
+// so a dashboard re-entry renders the last-known MOVED KEYS bar
+// at once instead of vanishing until the next tick.
+let MOVES = null;             // caller's own moves, today {date, rows, total}
+let MOVES_LOADED = false;
+let MOVES_HIST = null;        // caller's own 30-day history {days, total30}
+let MOVES_TOTAL = null;       // admin only: every owner's moves today
+let MOVES_TOTAL_HIST = null;  // admin only: TOTAL 30-day history
+let MOVES_BY_OWNER = null;    // admin only: owner -> {moves, moves_history}
+let MOVES_BY_OWNER_LOADED = false;
 // v6.2.51 (item 7): MANUAL per-user server pins for the SERVERS
 // one-card, from /api/server-pins. PINS is the ordered pin list
 // (the order the user pinned them in); PIN_SET is its membership
@@ -468,6 +535,31 @@ try {
     OV_EXP_BY_SERVER = _s.expCounts || null;
     EXP_COUNTS = OV_EXP_BY_SERVER ? Object.assign({}, OV_EXP_BY_SERVER)
       : expCountsFromRows();
+    // v6.2.62 (W4, items 5 + 6): the three fast bars restore with
+    // the snapshot too — before, a dashboard re-entry (notably the
+    // return from a moved key's destination server page) painted
+    // CREDIT 0 / CHECK KEYS gone / MOVED KEYS gone until the next
+    // full tick, and the restored HTML still showed the pre-move
+    // credit list under the ORIGINAL server. An old snapshot
+    // without these keys falls back to the feeds, as before.
+    if (_s.credits) {
+      CREDITS = _s.credits;
+      CREDITS_LOADED = !!_s.creditsLoaded;
+    }
+    if (_s.moves !== undefined) {
+      MOVES = _s.moves || null;
+      MOVES_HIST = _s.movesHist || null;
+      MOVES_TOTAL = _s.movesTotal || null;
+      MOVES_TOTAL_HIST = _s.movesTotalHist || null;
+      MOVES_BY_OWNER = _s.movesByOwner || null;
+      MOVES_LOADED = !!_s.movesLoaded;
+      MOVES_BY_OWNER_LOADED = !!_s.movesByOwnerLoaded;
+    }
+    if (_s.checkKeys) {
+      OV_CHECK_KEYS = _s.checkKeys;
+      OV_CHECK_KEYS_BY_OWNER = _s.checkKeysByOwner || null;
+      CHECK_KEYS_LOADED = !!_s.checkKeysLoaded;
+    }
   }
 } catch (e) { /* private mode / quota: in-memory cache still works */ }
 /* v6.2.34 (W2, item 1): the snapshot write is DEFERRED ~250 ms
@@ -513,6 +605,17 @@ function persistTabCache() {
       pins: PINS, // v6.2.52 (item 3): pins survive a reload — the
       // first render after a restore already has them, instead of
       // painting pin-less until the pins fetch lands.
+      // v6.2.62 (W4, items 5 + 6): the three fast bars survive a
+      // reload too — the first render after a restore already shows
+      // their last-known numbers (and the moved credit's LAST
+      // server), instead of 0 / gone until the next tick.
+      credits: CREDITS, creditsLoaded: CREDITS_LOADED,
+      moves: MOVES, movesHist: MOVES_HIST, movesTotal: MOVES_TOTAL,
+      movesTotalHist: MOVES_TOTAL_HIST, movesByOwner: MOVES_BY_OWNER,
+      movesLoaded: MOVES_LOADED,
+      movesByOwnerLoaded: MOVES_BY_OWNER_LOADED,
+      checkKeys: OV_CHECK_KEYS, checkKeysByOwner: OV_CHECK_KEYS_BY_OWNER,
+      checkKeysLoaded: CHECK_KEYS_LOADED,
       // v6.2.34 (fix): the per-server expiring-count map — a
       // restored snapshot must not re-count the slimmed preview.
       expCounts: EXP_COUNTS});
@@ -626,8 +729,13 @@ async function loadDashboard(force) {
     const healthP = api('/api/health' + (force ? '?force=1' : '')).catch(() => null);
     const ovP = fetchOverviewWithRetry();
     const salesP = loadSales().catch(() => null); // v6.2.2
-    const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
-    const creditsP = api('/api/credits').catch(() => null); // v6.2.49 (item 4)
+    // v6.2.62 (W4, item 5): the three fast bar feeds start here AND
+    // apply + re-render the moment each lands (see refreshFastBars)
+    // — they are NOT awaited after `await ovP` below any more. The
+    // old shape fetched them in parallel but only applied them
+    // after the slow ~80s overview resolved, so the bars sat stale
+    // (or blank) for the whole scan.
+    refreshFastBars();
     const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
     const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
@@ -673,16 +781,10 @@ async function loadDashboard(force) {
     await labelsP;
     await noticeP;
     renderNotice();
-    // v6.2.22 (W2): the moved-keys set landed in parallel too —
-    // apply it and re-render so the MOVED KEYS bars get their
-    // counts on the first load, not only on the next refresh.
-    const mj = await movesP;
-    if (mj) applyMoves(mj);
-    // v6.2.49 (item 4): the pending-credit set landed in parallel
-    // too — apply it so the CREDIT bars get their counts on the
-    // first load, not only on the next refresh.
-    const cj = await creditsP;
-    if (cj) applyCredits(cj);
+    // v6.2.62 (W4, item 5): the CREDIT / CHECK KEYS / MOVED KEYS
+    // feeds already applied + re-rendered on arrival (refreshFastBars
+    // above) — nothing to await here; the final renderServers()
+    // below is for the overview-dependent sections only.
     // v6.2.51 (item 7): pins landed in parallel too — apply
     // them so the SERVERS card shows pinned rows on the first
     // load, not only on the next refresh.
@@ -723,8 +825,9 @@ async function refreshDashboardQuiet() {
     const healthP = api('/api/health').catch(() => null);
     const ovP = fetchOverviewWithRetry();
     const salesP = loadSales().catch(() => null); // v6.2.2
-    const movesP = api('/api/moves').catch(() => null); // v6.2.22 (W2)
-    const creditsP = api('/api/credits').catch(() => null); // v6.2.49 (item 4)
+    // v6.2.62 (W4, item 5): same as loadDashboard — the fast bar
+    // feeds apply + re-render on arrival, never after the overview.
+    refreshFastBars();
     const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const h = await healthP;
@@ -747,10 +850,10 @@ async function refreshDashboardQuiet() {
     // the sale set is re-fetched on every quiet tick.
     await salesP;
     applySalesToServers();
-    const mj2 = await movesP; // v6.2.22 (W2): same, for moved keys
-    if (mj2) applyMoves(mj2);
-    const cj2 = await creditsP; // v6.2.49 (item 4): same, for credits
-    if (cj2) applyCredits(cj2);
+    // v6.2.62 (W4, item 5): the CREDIT / CHECK KEYS / MOVED KEYS
+    // feeds already applied + re-rendered on arrival (refreshFastBars
+    // above) — a failed feed keeps last-known values, so there is
+    // nothing to apply here and no blanking on a failed tick.
     await pinsP; // v6.2.51 (item 7): same, for pins
     await noticeP; // v6.2.25 (W4, r): a new/edited notice shows up within 60s
     await labelsP; // v6.2.34 (W2, item 2): rows carry the caller's own names
@@ -900,11 +1003,7 @@ async function refreshServerKeys(btn) {
   toast('Refreshing keys from server…');
   try {
     const j = await api('/api/server/' + SERVER_ID + '/clients');
-    ALL_CLIENTS = j.clients;
-    const ca = document.getElementById('count-all');
-    if (ca) ca.textContent = ALL_CLIENTS.length;
-    const ss = document.getElementById('srv-status');
-    if (ss) ss.textContent = ALL_CLIENTS.length + ' clients';
+    applyClientsPayload(j);
     const dot = document.getElementById('srv-dot');
     if (dot) dot.className = 'dot on';
     renderClients();
@@ -1082,6 +1181,11 @@ function applyOverview(j, opts) {
   // v6.2.49 (item 5): CHECK KEYS warnings ride this payload too.
   if (j.check_keys) OV_CHECK_KEYS = j.check_keys;
   if (j.check_keys_by_owner) OV_CHECK_KEYS_BY_OWNER = j.check_keys_by_owner;
+  // v6.2.62 (W4, item 5): the overview is a second writer of the
+  // same rows the fast /api/check-keys feed serves — landing here
+  // clears the loading state too, so the bar never sits on '…'
+  // after a scan when the fast feed has not run yet.
+  if (j.check_keys || j.check_keys_by_owner) CHECK_KEYS_LOADED = true;
   renderOver90Strip();
   renderAdminDashRows();
   renderTodayMoneyBox();
@@ -2517,13 +2621,39 @@ function goExpiredSection(ev, owner) {
   // context passes 'total' explicitly; no such caller exists yet.
   const o = owner || BODY_USER;
   const k = secKey(o, 'expired');
+  // v6.2.62 (item 2): the section head only exists in the DOM while
+  // its OWNER GROUP is expanded — ownerGroupHtml returns early
+  // (header only) when the group is collapsed, so ownerSectionsHtml
+  // is never rendered and the selector below finds nothing. The
+  // MINE group starts expanded but the accordion (toggleGroup ->
+  // closeAllDashboardSectionsExcept) closes it whenever another
+  // group opens, so the tile went dead after any other group was
+  // opened — the v6.2.61 fix only re-rendered when the SECTION was
+  // collapsed, never when the GROUP was. Expand the containing
+  // group (with its ancestors, e.g. group:other for a channel) the
+  // same way toggleGroup persists it (EXPANDED + snapshotTab),
+  // then the section, then render ONCE, then scroll. Reseller
+  // dashboards have no groups, and TOTAL sections sit outside
+  // every group — neither needs the group step.
+  let needRender = false;
+  if (IS_ADMIN && o !== 'total') {
+    const gk = o === 'admin' ? 'owner:admin' : 'owner:' + o;
+    [gk].concat(groupAncestors(gk)).forEach(g => {
+      if (!EXPANDED.has(g)) { EXPANDED.add(g); needRender = true; }
+    });
+  }
   if (secCollapsed(o, 'expired')) {
     SEC_COLLAPSED[k] = false;
     localStorage.setItem('khp_sec_' + BODY_USER + '_' + o + '_expired_collapsed', '0');
+    needRender = true;
+  }
+  if (needRender) {
     renderServers();
+    try { snapshotTab('/dashboard'); } catch (e) { /* best-effort */ }
   }
   const head = document.querySelector('.sec-head.owner-sec[data-owner="' + o + '"][data-which="expired"]');
   if (head) head.scrollIntoView({behavior: 'smooth', block: 'start'});
+  else if (typeof toast === 'function') toast('Expired list is not available right now — try again');
   return false;
 }
 
@@ -6116,19 +6246,25 @@ function totalSectionsHtml() {
    separate /api/moves fetch (panel_moves only — moves never enter
    any sold total). Cyan #06B6D4 with DARK text, never blue (blue
    is the Active key-name colour). */
-let MOVES = null;             // caller's own moves, today {date, rows, total}
-let MOVES_LOADED = false;
-let MOVES_HIST = null;        // caller's own 30-day history {days, total30}
-let MOVES_TOTAL = null;       // admin only: every owner's moves today
-let MOVES_TOTAL_HIST = null;  // admin only: TOTAL 30-day history
-let MOVES_BY_OWNER = null;    // admin only: owner -> {moves, moves_history}
-let MOVES_BY_OWNER_LOADED = false;
+/* (moved to the top, above the snapshot-restore block, in
+   v6.2.62 W4 item 5 — see the MOVES declarations there.) */
 let MOVED_TOTAL_DATE = null;  // viewed ISO date for the TOTAL bar
 let MOVED_DATE = {};          // owner -> viewed ISO date for owner bars
 let MOVE_SERVERS = null;      // cached /api/servers list for the picker
 let MOVE_ARMED_KEY = null;    // 'serverId|name|targetId' awaiting 2nd tap
-let MOVE_ARMED_EL = null;     // the armed picker row (hint text restored)
-let MOVE_ARMED_TIMER = null;  // the 4s disarm timeout
+// v6.2.62 (W2, item 3): the armed state is keyed by that STRING, never
+// by an element reference — a quiet re-render rebuilds the picker
+// rows, so the old MOVE_ARMED_EL went stale (isConnected false) and
+// the armed hint vanished with it. MOVE_ARMED_EL / MOVE_ARMED_TIMER
+// are kept (null, never set) only so older harnesses referencing the
+// names do not crash; nothing reads them any more. There is NO disarm
+// timer any more: the arm persists while the picker is open, so a
+// slow second tap (>4s) still moves. MOVE_OPEN_KEY tracks which
+// key's picker is open so renderClients() can rebuild it (with the
+// armed row re-applied) after a quiet re-render.
+let MOVE_ARMED_EL = null;     // v6.2.62: unused, kept for compat (see above)
+let MOVE_ARMED_TIMER = null;  // v6.2.62: unused, kept for compat (see above)
+let MOVE_OPEN_KEY = null;     // 'serverId|name' of the open picker, or null
 function applyMoves(j) {
   MOVES_LOADED = true;
   MOVES = j.moves || null;
@@ -6137,6 +6273,10 @@ function applyMoves(j) {
   MOVES_TOTAL_HIST = j.total_moves_history || null;
   MOVES_BY_OWNER = j.moves_by_owner || null;
   MOVES_BY_OWNER_LOADED = !!j.moves_by_owner;
+  renderBarsNow(); // v6.2.62 (W4, item 5): the MOVED KEYS bars live
+  // inside renderServers() — applyMoves never re-rendered at all,
+  // so the counts sat unrendered until the tick's final render.
+  try { scheduleTabCacheWrite(); } catch (e) {}
 }
 function fmtMovedDate(ts) {
   // "1 Dec 2026" — the full origin line on the tag tap.
@@ -6258,9 +6398,13 @@ function totalMovedBoxHtml() {
   // UNDER 10GB — title + TODAY's count only, no ◀ ▶ day-nav
   // arrows, no date sub-line (moves are very rare, so day
   // navigation for them is pointless).
-  if (!IS_ADMIN || !MOVES_LOADED) return '';
+  // v6.2.62 (W4, item 5): NEVER vanishes while loading — the old
+  // `!MOVES_LOADED` gate returned '' until the feed landed. Now
+  // the badge shows '…' and an open list shows 'Loading…'.
+  if (!IS_ADMIN) return '';
+  const loading = !MOVES_LOADED;
   const todayIso = (MOVES_TOTAL && MOVES_TOTAL.date) || (MOVES && MOVES.date) || '';
-  const day = movedDayPayload(MOVES_TOTAL, MOVES_TOTAL_HIST, todayIso);
+  const day = loading ? null : movedDayPayload(MOVES_TOTAL, MOVES_TOTAL_HIST, todayIso);
   const total = day ? (day.total || 0) : 0;
   const open = !movedCollapsed('total');
   let html = '<div class="moved-box">' +
@@ -6268,10 +6412,12 @@ function totalMovedBoxHtml() {
     '" onclick="toggleMovedBoxKey(\'total\', event)">' +
     '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">TOTAL MOVED KEYS</span></span>' +
     '<span class="sold-controls">' +
-    '<span class="sold-badges"><span class="badge-moved">' + total + '</span></span></span></h2></div>';
+    '<span class="sold-badges"><span class="badge-moved">' + (loading ? '…' : total) + '</span></span></span></h2></div>';
   if (open) {
-    html += movedListHtml(day, MOVES_TOTAL_HIST, todayIso, true,
-      d => "viewTotalMovedDate('" + d + "', event)");
+    html += loading
+      ? '<div class="sold-list moved-list"><div class="sold-empty">Loading…</div></div>'
+      : movedListHtml(day, MOVES_TOTAL_HIST, todayIso, true,
+          d => "viewTotalMovedDate('" + d + "', event)");
   }
   return html + '</div>';
 }
@@ -6280,7 +6426,10 @@ function movedBoxHtml(owner) {
   // only their own moves (the server scopes /api/moves by
   // moved_by); on the admin dashboard each channel gets its own
   // bar from moves_by_owner, and his own page shows his moves.
-  if (!owner || !MOVES_LOADED) return '';
+  // v6.2.62 (W4, item 5): NEVER vanishes while loading (see
+  // totalMovedBoxHtml above) — '…' badge + 'Loading…' list.
+  if (!owner) return '';
+  const loading = !MOVES_LOADED;
   const todayIso = (MOVES && MOVES.date) || '';
   let todayP, hist;
   if (IS_ADMIN) {
@@ -6292,7 +6441,7 @@ function movedBoxHtml(owner) {
     hist = MOVES_HIST;
   }
   const viewIso = todayIso;
-  const day = movedDayPayload(todayP, hist, viewIso);
+  const day = loading ? null : movedDayPayload(todayP, hist, viewIso);
   const total = day ? (day.total || 0) : 0;
   const isToday = true;
   const open = !movedCollapsed(owner);
@@ -6302,10 +6451,12 @@ function movedBoxHtml(owner) {
     '" onclick="toggleMovedBoxKey(\'' + k + '\', event)">' +
     '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">MOVED KEYS</span></span>' +
     '<span class="sold-controls">' +
-    '<span class="sold-badges"><span class="badge-moved">' + total + '</span></span></span></h2></div>';
+    '<span class="sold-badges"><span class="badge-moved">' + (loading ? '…' : total) + '</span></span></span></h2></div>';
   if (open) {
-    html += movedListHtml(day, hist, viewIso, isToday,
-      d => "viewMovedDate('" + k + "', '" + d + "', event)");
+    html += loading
+      ? '<div class="sold-list moved-list"><div class="sold-empty">Loading…</div></div>'
+      : movedListHtml(day, hist, viewIso, isToday,
+          d => "viewMovedDate('" + k + "', '" + d + "', event)");
   }
   return html + '</div>';
 }
@@ -6354,6 +6505,11 @@ function creditBoxHtml(owner, total) {
   // Purple CREDIT bar, right after TODAY'S SALES. ALWAYS visible,
   // even at 0 pending (the user ruled it must never disappear).
   // Sub-line: the Ks waiting; tap opens the pending list.
+  // v6.2.62 (W4, item 5): while the feed has not landed the badge
+  // shows '…' and the sub-line 'loading…' — never a fake 0 while
+  // loading, and the bar itself never vanishes. (Item 6: the list
+  // renders r.server_name from /api/credits, so a moved credit
+  // shows under its LAST server the moment the feed lands.)
   if (!owner) return '';
   const rows = creditRowsFor(total ? 'total' : owner);
   const count = rows.length;
@@ -6362,15 +6518,20 @@ function creditBoxHtml(owner, total) {
   const open = !creditCollapsed(key);
   const k = esc(key).replace(/'/g, "\\'");
   const title = total ? 'TOTAL CREDIT' : 'CREDIT';
-  const sub = owed > 0 ? fmtKs(owed) + ' waiting' : 'nothing waiting';
+  const loading = !CREDITS_LOADED;
+  const sub = loading ? 'loading…' : (owed > 0 ? fmtKs(owed) + ' waiting' : 'nothing waiting');
   let html = '<div class="credit-box">' +
     '<div class="sec-head credit-head' + (open ? ' credit-open' : '') +
     '" onclick="toggleCreditBoxKey(\'' + k + '\', event)">' +
     '<h2 class="sec sec-credit"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
     '<span class="sold-date">' + sub + '</span></span>' +
     '<span class="sold-controls">' +
-    '<span class="sold-badges"><span class="badge-credit">' + count + '</span></span></span></h2></div>';
-  if (open) html += creditListHtml(rows);
+    '<span class="sold-badges"><span class="badge-credit">' + (loading ? '…' : count) + '</span></span></span></h2></div>';
+  if (open) {
+    html += loading
+      ? '<div class="sold-list credit-list"><div class="sold-empty">Loading…</div></div>'
+      : creditListHtml(rows);
+  }
   return html + '</div>';
 }
 async function markCreditPaid(serverId, name, btn) {
@@ -6407,7 +6568,10 @@ function toggleCheckBoxKey(key, ev) {
   renderServers();
 }
 function checkRowsFor(owner) {
-  if (!OVERVIEW_LOADED) return null;
+  // v6.2.62 (W4, item 5): no OVERVIEW_LOADED gate any more — the
+  // rows come from the fast /api/check-keys feed (CHECK_KEYS_LOADED)
+  // as well as the overview, and an unloaded feed reads as [] (the
+  // bar shows its loading state), never null / never ''.
   if (owner === 'total') {
     if (!OV_CHECK_KEYS_BY_OWNER) return [];
     let rows = [];
@@ -6441,28 +6605,94 @@ function checkKeysBoxHtml(owner, total) {
   // (EXPIRED KEYS is already red). Count badge at the right;
   // tap opens the list (name + server + what's wrong; tap a row
   // opens the key on its server page).
-  if (!owner || !OVERVIEW_LOADED) return '';
+  // v6.2.62 (W4, item 5): NEVER returns '' and NEVER hides — the
+  // old `!OVERVIEW_LOADED` gate (vanished until the slow scan
+  // landed) and the v6.2.51 admin-hide-at-0 rule are both gone.
+  // While the feed has not landed the badge shows '…' and the
+  // sub-line 'loading…'; at 0 it shows 0 like every other bar.
+  if (!owner) return '';
   const rows = checkRowsFor(total ? 'total' : owner);
-  if (rows === null) return '';
-  // v6.2.51 (item 2): when there are NO check keys, the CHECK KEYS
-  // box is HIDDEN — on the ADMIN's dashboard only. A reseller
-  // still sees their box even at 0 (it is their own key list).
-  if (IS_ADMIN && rows.length === 0) return '';
   const key = total ? 'total' : owner;
   const open = !checkCollapsed(key);
   const k = esc(key).replace(/'/g, "\\'");
   const title = total ? 'TOTAL CHECK KEYS' : 'CHECK KEYS';
+  const loading = !CHECK_KEYS_LOADED;
   let html = '<div class="check-box">' +
     '<div class="sec-head check-head' + (open ? ' check-open' : '') +
     '" onclick="toggleCheckBoxKey(\'' + k + '\', event)">' +
     '<h2 class="sec sec-check"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
-    '<span class="sold-date">keys need checking</span></span>' +
+    '<span class="sold-date">' + (loading ? 'loading…' : 'keys need checking') + '</span></span>' +
     '<span class="sold-controls">' +
-    '<span class="sold-badges"><span class="badge-check">' + rows.length + '</span></span></span></h2></div>';
-  if (open) html += checkKeysListHtml(rows);
+    '<span class="sold-badges"><span class="badge-check">' + (loading ? '…' : rows.length) + '</span></span></span></h2></div>';
+  if (open) {
+    html += loading
+      ? '<div class="sold-list check-list"><div class="sold-empty">Loading…</div></div>'
+      : checkKeysListHtml(rows);
+  }
   return html + '</div>';
 }
 /* ---- Change Server picker (item 2) ---- */
+function moveArmedRow() {
+  // Resolve the armed row from the LIVE DOM by key string — the row
+  // the user tapped may have been rebuilt by a re-render since.
+  if (!MOVE_ARMED_KEY) return null;
+  try {
+    return document.querySelector('.move-pick[data-move-key="' + MOVE_ARMED_KEY + '"]');
+  } catch (e) { return null; }
+}
+function applyMoveArmedState() {
+  // (Re-)apply the armed look to whichever row element currently
+  // carries MOVE_ARMED_KEY, and clear it from every other row.
+  // Called after any (re-)render of the picker, so the armed row
+  // stays visibly armed across the 60s quiet tick.
+  try {
+    document.querySelectorAll('.move-pick.armed').forEach(r => {
+      if (!r.dataset || r.dataset.moveKey !== MOVE_ARMED_KEY) {
+        r.classList.remove('armed');
+        const h = r.querySelector('.move-hint');
+        if (h) h.textContent = '';
+      }
+    });
+  } catch (e) {}
+  const row = moveArmedRow();
+  if (row) {
+    const hint = row.querySelector('.move-hint');
+    if (hint) hint.textContent = 'Tap again to move';
+    row.classList.add('armed');
+  }
+}
+function disarmMovePicker() {
+  const row = moveArmedRow();
+  if (row) {
+    const h = row.querySelector('.move-hint');
+    if (h) h.textContent = '';
+    row.classList.remove('armed');
+  }
+  MOVE_ARMED_KEY = null;
+}
+function restoreMovePicker() {
+  // renderClients() rebuilt the cards: if a picker was open, put it
+  // back (same key, same armed row) instead of silently dropping it.
+  if (!MOVE_OPEN_KEY) return;
+  const parts = MOVE_OPEN_KEY.split('|');
+  const serverId = parseInt(parts[0], 10);
+  const name = parts.slice(1).join('|');
+  const list = document.getElementById('client-list');
+  if (!list) return;
+  let card = null;
+  try {
+    const cards = list.querySelectorAll('.card.client');
+    cards.forEach(c => {
+      if (c.dataset && String(c.dataset.server) === String(serverId) && c.dataset.name === name) card = c;
+    });
+  } catch (e) { card = null; }
+  if (!card) return;
+  const picker = card.querySelector('.move-picker');
+  if (!picker) return;
+  picker.classList.add('open');
+  picker.innerHTML = movePickerHtml(serverId, name);
+  applyMoveArmedState();
+}
 async function toggleMovePicker(btn, serverId, name) {
   // v6.2.49 (item 6): the picker is found from the CARD, not from
   // the button's next sibling — the v6.2.26 card redesign put the
@@ -6485,14 +6715,20 @@ async function toggleMovePicker(btn, serverId, name) {
     picker = btn.nextElementSibling;
   }
   if (!picker) return;
+  const openKey = serverId + '|' + name;
+  // v6.2.62 (W2, item 3): opening a DIFFERENT key's picker drops
+  // any arm on the old one (its rows are about to be emptied).
+  if (MOVE_OPEN_KEY && MOVE_OPEN_KEY !== openKey) disarmMovePicker();
   // Close any other open picker first (one picker at a time).
   document.querySelectorAll('.move-picker.open').forEach(d => {
     if (d !== picker) { d.classList.remove('open'); d.innerHTML = ''; }
   });
   if (picker.classList.contains('open')) {
-    picker.classList.remove('open'); picker.innerHTML = ''; return;
+    picker.classList.remove('open'); picker.innerHTML = '';
+    MOVE_OPEN_KEY = null; disarmMovePicker(); return;
   }
   picker.classList.add('open');
+  MOVE_OPEN_KEY = openKey;
   picker.innerHTML = '<div class="move-pick-loading">Loading servers…</div>';
   try {
     if (!MOVE_SERVERS) {
@@ -6500,6 +6736,7 @@ async function toggleMovePicker(btn, serverId, name) {
       MOVE_SERVERS = j.servers || [];
     }
     picker.innerHTML = movePickerHtml(serverId, name);
+    applyMoveArmedState();
   } catch (e) {
     picker.innerHTML = '<div class="move-pick-loading">Could not load servers: ' +
       esc(e.message) + '</div>';
@@ -6529,8 +6766,14 @@ function movePickerHtml(serverId, name) {
   const rows = servers.map(s => {
     const cur = s.id === serverId;
     const n = esc(name).replace(/'/g, "\\'");
-    return '<button type="button" class="move-pick' + (cur ? ' current' : '') + '"' +
-      (cur ? ' disabled' : ' onclick="movePickTap(' + serverId + ', \'' + n + '\', ' + s.id + ', this)"') + '>' +
+    // v6.2.62 (W2, item 3): data-move-key identifies the row by its
+    // key string, so the armed state survives a re-render (the row
+    // element itself does not). event.stopPropagation() keeps the
+    // tap off the card's own tap handler (bindClientListTap already
+    // ignores .move-picker clicks; this is the explicit guard).
+    const moveKey = serverId + '|' + name + '|' + s.id;
+    return '<button type="button" class="move-pick' + (cur ? ' current' : '') + '" data-move-key="' + moveKey + '"' +
+      (cur ? ' disabled' : ' onclick="event.stopPropagation();movePickTap(' + serverId + ', \'' + n + '\', ' + s.id + ', this)"') + '>' +
       '<span class="move-pick-name"><span class="move-pick-flag">' + flagFor(s.country) + '</span><b>' + esc(s.name) + '</b>' +
       ' <span class="muted small">— ' + esc(countryName(s.country)) + '</span></span>' +
       '<span class="move-hint">' + (cur ? 'Current server' : '') + '</span></button>';
@@ -6540,33 +6783,37 @@ function movePickerHtml(serverId, name) {
 }
 function movePickTap(serverId, name, targetId, el) {
   // Two-tap confirm, like Swap/Delete (destructive): the first tap
-  // arms the row ("Tap again to move", 4s), the second moves.
+  // arms the row ("Tap again to move"), the second moves.
+  // v6.2.62 (W2, item 3): NO 4s disarm timer any more — the arm
+  // persists while the picker is open, so a slow second tap still
+  // moves. The arm is keyed by the 'serverId|name|targetId' STRING
+  // (MOVE_ARMED_KEY), never by the row element: a quiet re-render
+  // between the taps rebuilds the rows, and the second tap lands
+  // on a NEW element for the SAME key — which must still count as
+  // the confirming tap. The armed look is (re-)applied by
+  // applyMoveArmedState() from the key, never from a stale element.
+  if (typeof event !== 'undefined' && event && event.stopPropagation) event.stopPropagation();
   const key = serverId + '|' + name + '|' + targetId;
   if (MOVE_ARMED_KEY === key) {
-    if (MOVE_ARMED_TIMER) clearTimeout(MOVE_ARMED_TIMER);
-    MOVE_ARMED_KEY = null; MOVE_ARMED_EL = null; MOVE_ARMED_TIMER = null;
+    MOVE_ARMED_KEY = null;
     doMoveKey(serverId, name, targetId, el);
     return;
   }
-  if (MOVE_ARMED_EL && MOVE_ARMED_EL.isConnected) {
-    const h = MOVE_ARMED_EL.querySelector('.move-hint');
-    if (h) h.textContent = '';
-    MOVE_ARMED_EL.classList.remove('armed');
-    if (MOVE_ARMED_TIMER) clearTimeout(MOVE_ARMED_TIMER);
+  // Disarm whatever was armed before (by key lookup — the old row
+  // may already have been rebuilt, so never trust MOVE_ARMED_EL).
+  if (MOVE_ARMED_KEY) {
+    const prev = moveArmedRow();
+    if (prev) {
+      const h = prev.querySelector('.move-hint');
+      if (h) h.textContent = '';
+      prev.classList.remove('armed');
+    }
   }
   MOVE_ARMED_KEY = key;
-  MOVE_ARMED_EL = el;
-  const hint = el.querySelector('.move-hint');
+  const row = moveArmedRow() || el;
+  const hint = row ? row.querySelector('.move-hint') : null;
   if (hint) hint.textContent = 'Tap again to move';
-  el.classList.add('armed');
-  MOVE_ARMED_TIMER = setTimeout(() => {
-    if (MOVE_ARMED_EL === el) {
-      const hh = el.querySelector('.move-hint');
-      if (hh) hh.textContent = '';
-      el.classList.remove('armed');
-    }
-    MOVE_ARMED_KEY = null; MOVE_ARMED_EL = null; MOVE_ARMED_TIMER = null;
-  }, 4000);
+  if (row) row.classList.add('armed');
 }
 async function doMoveKey(serverId, name, targetId, el) {
   clearQuietSync();
@@ -6576,7 +6823,20 @@ async function doMoveKey(serverId, name, targetId, el) {
       encodeURIComponent(name) + '/move',
       {method: 'POST', headers: {'Content-Type': 'application/json'},
        body: JSON.stringify({target_server_id: targetId})});
-    const targetName = (j.to_server && j.to_server.name) || '';
+    // v6.2.62 (W2, item 3): the move already happened server-side
+    // when the POST returns ok — never report "Move failed" for a
+    // malformed response. j.to_server SHOULD carry the destination,
+    // but if it is missing, fall back to the targetId this tap
+    // already knows (the POST went to that server) and navigate
+    // there; only if even that is gone, say the move worked and
+    // point at the destination by name instead of failing.
+    const destId = (j && j.to_server && j.to_server.id) || targetId;
+    const destName = (j && j.to_server && j.to_server.name) || '';
+    if (!destId) {
+      toast('Moved ' + name + (destName ? ' to ' + destName : '') +
+        ' — open the destination server to see it');
+      return;
+    }
     // v6.2.51 (item 4): the key goes DIRECTLY to the destination
     // server — and so does the person. The destination page (a
     // full load) shows the moved key at the TOP of its list
@@ -6587,7 +6847,7 @@ async function doMoveKey(serverId, name, targetId, el) {
     // (showActionResult + drop the card + quiet-sync) is gone:
     // the full load discards the action modal and the source
     // page's client list, so patching them is moot.
-    location.href = '/server/' + j.to_server.id + '?key=' +
+    location.href = '/server/' + destId + '?key=' +
       encodeURIComponent(name);
   } catch (e) { toast('Move failed: ' + e.message); if (el) el.disabled = false; }
 }
@@ -6642,7 +6902,11 @@ function expiredRowHtml(c) {
   // checked in its owner's section is checked in Total too.
   const proto = c.protocol || 'outline';
   const checked = EXP_SEL.has(expSelKey(c.server_id, proto, c.name)) ? ' checked' : '';
-  return '<div class="card client' + frameClass(c) + '"><div class="row">' +
+  // v6.2.62 (W2, item 8): a key whose bulk delete FAILED keeps a
+  // red edge and its reason on the row — it stays selected, so the
+  // next Delete tap retries exactly the survivors.
+  const delFail = EXP_DEL_FAILED[expSelKey(c.server_id, proto, c.name)];
+  return '<div class="card client' + frameClass(c) + (delFail ? ' exp-del-failed' : '') + '"><div class="row">' +
     '<input type="checkbox" class="key-check exp-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleExpSel(this)">' +
@@ -6650,7 +6914,8 @@ function expiredRowHtml(c) {
     // straight to that key (server page ?key= search highlight, same as
     // the sold-box buyer rows). The checkbox and buttons are untouched.
     '<div class="grow"><div class="name" style="cursor:pointer" title="Open this key" onclick="goSoldKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', event)"><span class="name-text">' + esc(c.name) + '</span></div>' +
-    '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + reason + '</div></div>' +
+    '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + reason + '</div>' +
+    (delFail ? '<div class="exp-del-fail">Delete failed: ' + esc(delFail) + ' — still selected, try again</div>' : '') + '</div>' +
     '<span class="status expired">Expired</span></div>' +
     '<div class="actions">' +
     '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Outline</button>' +
@@ -6668,6 +6933,11 @@ function expiredRowHtml(c) {
    so every selected row is visible. Deletion reuses the existing
    per-server /bulk-delete-key endpoint, grouped by server. */
 let EXP_SEL = new Set();
+let EXP_DEL_FAILED = {}; // v6.2.62 (W2, item 8): keys whose bulk
+// delete FAILED, by the same 'serverId|proto|name' key as EXP_SEL
+// -> the reason the panel gave. A failed key stays selected AND
+// stays visible with its reason (expiredRowHtml renders it) —
+// never silently dropped.
 function expSelKey(serverId, proto, name) { return serverId + '|' + proto + '|' + name; }
 function expSectionList(owner) {
   // v6.2.34 (W2, item 3): the fetched full list when cached, else
@@ -6686,7 +6956,7 @@ function expSelBarHtml(owner, list, total) {
 }
 function toggleExpSel(cb) {
   const k = expSelKey(cb.dataset.server, cb.dataset.proto, cb.dataset.name);
-  if (cb.checked) EXP_SEL.add(k); else EXP_SEL.delete(k);
+  if (cb.checked) EXP_SEL.add(k); else { EXP_SEL.delete(k); delete EXP_DEL_FAILED[k]; }
   updateExpSelBars();
 }
 async function toggleExpSelAll(owner, checked) {
@@ -6699,7 +6969,7 @@ async function toggleExpSelAll(owner, checked) {
   SEC_ALL.add(secKey(owner, 'expired'));
   list.forEach(c => {
     const k = expSelKey(c.server_id, c.protocol || 'outline', c.name);
-    if (checked) EXP_SEL.add(k); else EXP_SEL.delete(k);
+    if (checked) EXP_SEL.add(k); else { EXP_SEL.delete(k); delete EXP_DEL_FAILED[k]; }
   });
   renderServers();
   updateExpSelBars();
@@ -6743,24 +7013,85 @@ async function deleteExpiredSelected(owner, btn) {
   // (same pattern as the server-page bulk delete).
   armOrRun('exp-del:' + owner + ':' + items.length, btn, 'Delete ' + items.length + '?', async () => {
     let deleted = 0; const failed = [];
+    // v6.2.62 (W2, item 8): the 100-items-per-request cap is kept —
+    // a server with more than 100 selected keys is deleted in
+    // chunks of 100, never in one oversized request.
+    const chunk = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
+    const confirmed = []; // {serverId, name, proto} — verified gone
     for (const serverId of Object.keys(byServer)) {
-      try {
-        const j = await api('/api/server/' + serverId + '/bulk-delete-key', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({items: byServer[serverId]})});
-        (j.deleted || []).forEach(name => {
-          const proto = (byServer[serverId].find(i => i.name === name) || {}).protocol || 'outline';
-          EXP_SEL.delete(expSelKey(serverId, proto, name));
-          applyKeyPatch(parseInt(serverId, 10), name, {remove: true}, true);
-          deleted++;
-        });
-        (j.failed || []).forEach(f => failed.push(f.name));
-      } catch (e) { byServer[serverId].forEach(i => failed.push(i.name)); }
+      for (const part of chunk(byServer[serverId], 100)) {
+        try {
+          const j = await api('/api/server/' + serverId + '/bulk-delete-key', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({items: part})});
+          (j.deleted || []).forEach(name => {
+            const proto = (part.find(i => i.name === name) || {}).protocol || 'outline';
+            confirmed.push({serverId: parseInt(serverId, 10), name, proto});
+            deleted++;
+          });
+          (j.failed || []).forEach(f => failed.push({
+            serverId: parseInt(serverId, 10),
+            name: f.name, error: f.error || 'delete failed'}));
+        } catch (e) {
+          // whole-server failure (panel down / 502): every key in
+          // this chunk failed, and the reason rides along — never a
+          // bare count.
+          part.forEach(i => failed.push({
+            serverId: parseInt(serverId, 10),
+            name: i.name, error: e.message || 'server error'}));
+        }
+      }
     }
+    // v6.2.62 (W2, item 8): VERIFY the delete actually took — the
+    // backend already re-checks the panel per key, but the list
+    // below is the second witness: any name the bulk call claimed
+    // deleted that is STILL on the server's live list is a
+    // survivor, not a delete. Survivors go back to `failed` (with
+    // the reason) and stay selected + visibly marked; only
+    // confirmed-gone keys leave the list. A failed re-check fetch
+    // trusts the backend's own verification and invents no failure.
+    for (const serverId of Object.keys(byServer)) {
+      const mine = confirmed.filter(x => x.serverId === parseInt(serverId, 10));
+      if (!mine.length) continue;
+      let live = null;
+      try {
+        const j = await api('/api/server/' + serverId + '/clients');
+        live = new Set((j.clients || []).map(c => c.name));
+      } catch (e) { live = null; }
+      if (!live) continue;
+      mine.slice().forEach(x => {
+        if (live.has(x.name)) {
+          deleted--;
+          const ix = confirmed.indexOf(x);
+          if (ix >= 0) confirmed.splice(ix, 1);
+          failed.push({serverId: x.serverId, name: x.name,
+            error: 'still on server after delete'});
+        }
+      });
+    }
+    confirmed.forEach(x => {
+      EXP_SEL.delete(expSelKey(x.serverId, x.proto, x.name));
+      applyKeyPatch(x.serverId, x.name, {remove: true}, true);
+    });
+    failed.forEach(f => {
+      // the failed key's protocol may be vless/both — mark it under
+      // every protocol spelling so the mark shows whichever row the
+      // list renders (applyKeyPatch clears all three on a later
+      // successful delete).
+      ['outline', 'vless', 'both'].forEach(p => {
+        EXP_DEL_FAILED[expSelKey(f.serverId, p, f.name)] = f.error;
+      });
+    });
     // one re-render for the whole batch (applyKeyPatch was deferred)
     renderServers();
     updateExpSelBars();
-    toast('Deleted ' + deleted + ' expired keys' + (failed.length ? ' • ' + failed.length + ' failed' : ''));
+    // v6.2.62 (W2, item 8): a failure names the exact key AND the
+    // reason (first 3 in the toast; every failure also stays marked
+    // on its row, so nothing is lost when the toast fades).
+    toast('Deleted ' + deleted + ' expired keys' + (failed.length
+      ? ' • Failed: ' + failed.slice(0, 3).map(f => f.name + ' — ' + f.error).join('; ') +
+        (failed.length > 3 ? ' • +' + (failed.length - 3) + ' more' : '')
+      : ''));
   });
 }
 /* v6.1.3: bulk renew in EXPIRING sections (Total Expiring, MY
@@ -6972,7 +7303,6 @@ function resetListToNewest() {
   if (f) f.value = '';
   document.querySelectorAll('#sort-chips .chip-btn').forEach(x => x.classList.toggle('sel', x.dataset.sort === 'newest'));
 }
-const ARMED = {}; // two-click confirm state, keyed by action+name
 /* v4 SPEED: after a key action, update ONLY that key's row from the
    action's own response — no full /clients re-fetch, no health re-check
    of all 12 servers, no spinner. The list is then quietly re-synced
@@ -7005,8 +7335,7 @@ async function silentReloadServer(serverId) {
       // snapshot taken mid-rename is stale, so drop it; the action's own
       // quiet sync refreshes once it finishes.
       if (document.querySelector('.modal.open')) return;
-      ALL_CLIENTS = j.clients;
-      document.getElementById('count-all').textContent = ALL_CLIENTS.length;
+      applyClientsPayload(j);
       renderClients();
       renderServerUsage(); // v6.2.52 (item 7)
       // v6.1.5: the list is MERGED, so one re-fetch covers both
@@ -7018,6 +7347,11 @@ async function silentReloadServer(serverId) {
 }
 function applyKeyPatch(serverId, oldName, patch, skipRender) {
   // patch: {name?, expiry?, expiry_h?, gb?, limit?, used?, enable?, status?, created_at?, channel?, remove?}
+  // v6.2.62 (W2, item 8): a removed key drops any bulk-delete
+  // failure mark it carried, under every protocol spelling.
+  if (patch.remove && typeof EXP_DEL_FAILED !== 'undefined') {
+    ['outline', 'vless', 'both'].forEach(p => delete EXP_DEL_FAILED[serverId + '|' + p + '|' + oldName]);
+  }
   // skipRender (v6.1.2): the expired-section bulk delete patches many
   // keys at once and re-renders once itself — per-key re-renders would
   // rebuild the whole dashboard list for every deleted key.
@@ -7490,6 +7824,24 @@ function renderServerUsage() {
   el.textContent = 'Server Usage: ' + fmtGBBig(used) + ' / ' + fmtGBBig(limit);
   el.style.display = '';
 }
+/* v6.2.62 (item 1): TOTAL_CLIENTS — every key on this backend
+   (all owners), from /api/server/<id>/clients total_clients.
+   ALL_CLIENTS holds only this entry owner's keys now. The header
+   status ("N clients") still shows the backend TOTAL; the list
+   itself + page-info show the owner's own keys, with the total
+   beside them when it differs. */
+let TOTAL_CLIENTS = 0;
+function stampClientCounts() {
+  const ca = document.getElementById('count-all');
+  if (ca) ca.textContent = ALL_CLIENTS.length;
+  const ss = document.getElementById('srv-status');
+  if (ss) ss.textContent = (TOTAL_CLIENTS || ALL_CLIENTS.length) + ' clients';
+}
+function applyClientsPayload(j) {
+  ALL_CLIENTS = j.clients;
+  TOTAL_CLIENTS = (j.total_clients != null) ? j.total_clients : j.clients.length;
+  stampClientCounts();
+}
 async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   bindClientListTap(); // v6.2.49 (items 3 + 8): instant 1-tap Show/Hide
@@ -7529,9 +7881,7 @@ async function loadServerPage() {
   // failure the header shows offline and the error box shows why.
   try {
     const j = await api('/api/server/' + SERVER_ID + '/clients');
-    ALL_CLIENTS = j.clients;
-    document.getElementById('count-all').textContent = ALL_CLIENTS.length;
-    document.getElementById('srv-status').textContent = ALL_CLIENTS.length + ' clients';
+    applyClientsPayload(j);
     document.getElementById('srv-dot').className = 'dot on';
     // v6.2.5 (item 1): the sort/filter vars start on Newest / All,
     // as the chips render. (item 2, v6.2.29 W3 item 1): a ?key=
@@ -7724,6 +8074,10 @@ async function submitBulkCreate() {
     });
     if (typeof ALL_CLIENTS !== 'undefined') {
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
+      // v6.2.62 (item 1): the new keys are this entry owner's, so
+      // the backend TOTAL grows by the same count.
+      if (typeof TOTAL_CLIENTS !== 'undefined') TOTAL_CLIENTS += j.created_count;
+      stampClientCounts();
       resetListToNewest();
       renderClients();
     }
@@ -7999,7 +8353,7 @@ function renderClients() {
       // deleteKey() via armOrRun (first tap arms: "Sure?", 4s
       // window; second tap deletes) — unchanged, no window.confirm().
       '<button class="btn delete-btn" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
-      '<div class="move-picker"></div></div>';
+      '<div class="move-picker" onclick="event.stopPropagation()"></div></div>';
     }).join('');
   }
   // v6.2.29 (W3, item 1): the searched key's solid Violet card
@@ -8015,11 +8369,17 @@ function renderClients() {
     }
   }
   document.getElementById('page-info').textContent =
-    'Showing ' + Math.min(SHOWN, list.length) + ' of ' + list.length + ' keys';
+    'Showing ' + Math.min(SHOWN, list.length) + ' of ' + list.length + ' keys' +
+    // v6.2.62 (item 1): the backend TOTAL beside the own count,
+    // only when other owners' keys exist on this backend.
+    ((typeof TOTAL_CLIENTS !== 'undefined' && typeof ALL_CLIENTS !== 'undefined' && TOTAL_CLIENTS > ALL_CLIENTS.length) ?
+      ' • ' + TOTAL_CLIENTS + ' total on server' : '');
   document.getElementById('load-more').style.display =
     (SHOWN < list.length) ? '' : 'none';
   updateSelBar();
   fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
+  restoreMovePicker(); // v6.2.62 (W2, item 3): a quiet re-render must
+  // not silently drop an open picker (with its armed row).
 }
 function loadMoreClients() { SHOWN += PAGE_SIZE; renderClients(); }
 function filterClients() { SHOWN = PAGE_SIZE; renderClients(); }
@@ -8135,22 +8495,29 @@ async function diagnoseKey(serverId, name, btn) {
   }
   btn.disabled = false;
 }
-// Two-click arm: first click arms the button ("Sure?"), second click (within
-// 4s) runs the destructive action. No window.confirm() — automated browsers
+// Two-click arm: first click arms the button ("Sure?"), second click
+// runs the destructive action. No window.confirm() — automated browsers
 // auto-dismiss those dialogs.
+// v6.2.62 (W2, item 3 — the same fix as the Change Server arm): NO 4s
+// expiry any more. The old timer disarmed between slow taps, so the
+// second tap silently re-armed instead of running ("nothing
+// happened"). The arm now persists until the second tap, and it is
+// bound to the BUTTON ELEMENT that was armed: a re-render replaces
+// the button, so a tap on the NEW button re-arms (never runs
+// unconfirmed), while the same button's second tap — however late —
+// still runs.
+const ARMED = {}; // two-click confirm state: key -> {btn, orig label}
 function armOrRun(key, btn, armLabel, run) {
-  if (!ARMED[key]) {
-    ARMED[key] = true;
-    const orig = btn.textContent;
-    btn.textContent = armLabel;
-    setTimeout(() => {
-      ARMED[key] = false;
-      if (btn.isConnected) btn.textContent = orig;
-    }, 4000);
+  const cur = ARMED[key];
+  if (cur && cur.btn === btn) {
+    delete ARMED[key];
+    btn.textContent = cur.orig;
+    run();
     return;
   }
-  ARMED[key] = false;
-  run();
+  if (cur && cur.btn && cur.btn.isConnected) cur.btn.textContent = cur.orig;
+  ARMED[key] = {btn: btn, orig: btn.textContent};
+  btn.textContent = armLabel;
 }
 async function deleteKey(serverId, name, btn, proto) {
   armOrRun('del:' + (proto || 'outline') + ':' + name, btn, 'Sure?', async () => {
@@ -8915,6 +9282,10 @@ async function submitAddKey() {
       });
       markCardExpanded(SERVER_ID, proto, j.name);
       document.getElementById('count-all').textContent = ALL_CLIENTS.length;
+      // v6.2.62 (item 1): the new key is this entry owner's, so
+      // the backend TOTAL grows by one too.
+      if (typeof TOTAL_CLIENTS !== 'undefined') TOTAL_CLIENTS += 1;
+      stampClientCounts();
       resetListToNewest();
       renderClients();
     }
@@ -9090,6 +9461,14 @@ function initDashboardQuiet() {
   // the same for the SOLD box; the bar has no such caller on this
   // path, which is how it stayed missing until the slow scan landed.
   renderAdminDashRows();
+  // v6.2.62 (W4, items 5 + 6): a re-entry re-fetches the three FAST
+  // bar feeds at once — even when the snapshot is fresh (a fresh
+  // snapshot gets NO overview refresh by design, so without this
+  // a credit moved to another server would keep showing under its
+  // ORIGINAL server until the 60s timer fired). The feeds are DB
+  // reads / a warm cache, so this costs nothing, and each one
+  // re-renders its bar the moment it lands.
+  refreshFastBars();
   bindDashboardInputs();
   bindDashPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   startMsgTimer(); // v6.2.15 (item 13): unread badge + inbox refresh
@@ -9932,6 +10311,15 @@ async function loadBackupStatus() {
     el.innerHTML = html;
     const tok = document.getElementById('backup-token');
     if (tok) tok.value = j.token || '';
+    // v6.2.62 (item 4): the panel API token lives in its own
+    // session-admin-only endpoint (never in the backup status, so
+    // the backup token cannot read it). A failed fetch leaves the
+    // field blank — the backup status above still shows.
+    try {
+      const tj = await api('/api/api-token');
+      const atok = document.getElementById('api-token');
+      if (atok) atok.value = tj.token || '';
+    } catch (e) { /* token field stays blank */ }
     const log = document.getElementById('cleanup-log');
     if (log) {
       const dels = (j.cleanup_log || []).filter(r => r.status === 'deleted').slice(0, 10);
@@ -10036,6 +10424,21 @@ async function regenBackupToken(btn) {
     const j = await api('/api/backup/regenerate-token', {method: 'POST'});
     document.getElementById('backup-token').value = j.token;
     toast('New token — copy it to the Drive upload job');
+  } catch (e) {
+    toast('Could not make a new token: ' + e.message);
+  }
+  btn.disabled = false;
+}
+/* v6.2.62 (item 4): rotate the panel API token — mirrors
+regenBackupToken. The old token stops working at once, so the
+headless job using it must be updated with the new one. */
+async function regenApiToken(btn) {
+  if (!confirm('Make a new API token? Headless key work using the old token stops at once — update the sales loop with the new one.')) return;
+  btn.disabled = true;
+  try {
+    const j = await api('/api/api-token/regenerate', {method: 'POST'});
+    document.getElementById('api-token').value = j.token;
+    toast('New API token — copy it to the sales loop');
   } catch (e) {
     toast('Could not make a new token: ' + e.message);
   }
