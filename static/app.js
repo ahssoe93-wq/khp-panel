@@ -2634,7 +2634,9 @@ function closeDownView() {
 let SPOUSE_DATE = null;
 function openSpouseDay(ev) {
   if (ev) ev.stopPropagation();
-  if (BODY_USER !== 'www93' && !IS_ADMIN) return false;
+  /* v6.2.72: WWW ONLY (user order 2026-12-11 02:44) — the admin's
+     blue tile must not open the spouse view. */
+  if (BODY_USER !== 'www93') return false;
   const main = document.getElementById('dash-view');
   const view = document.getElementById('spouse-view');
   if (!main || !view) return false;
