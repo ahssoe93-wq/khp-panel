@@ -2596,6 +2596,12 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
 .summary-buyer-country { color: #22D3EE; font-weight: 800; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .summary-buyer .sold-chev { color: rgba(255, 255, 255, .75); }
+/* v6.2.70: missed-payment note sub-line under a sales-list row
+   ("Dec 10 ငွေလွှဲ — Dec 11 ကီးထုတ်") — yellow, exactly the
+   approved sample; indented to the name column (12px padding +
+   28px number track + 10px gap). */
+.summary-buyer-note { color: #FFFF00; font-size: 13px; font-weight: 700;
+  padding: 0 12px 2px 50px; margin-top: -4px; }
 .summary-empty { color: rgba(255, 255, 255, .85); font-size: 14px;
   padding: 6px 2px; }
 .summary-divider { background: rgba(255, 255, 255, .35); }
