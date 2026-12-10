@@ -2604,6 +2604,145 @@ function closeDownView() {
   main.hidden = false;
 }
 
+/* ---- v6.2.69: SBH's day view + online-by-server view ---- */
+/* SBH's day view — WWW's blue "Active keys" tile opens it. The tile
+   itself is visually unchanged (no TAP label, no lime frame — the
+   tap is invisible); only www93 (SBH's husband) and the admin get
+   the tap — every other reseller's tile stays dead, exactly as
+   today. The view ALWAYS opens on TODAY (its own date state,
+   independent of the dashboard's SUMMARY_DATE — WWW's own day
+   arrows never touch it); its own ‹ › arrows browse SBH's other
+   days within the same [2026-11-28, today] bounds. Summary only:
+   the endpoint never sends buyer names, so no name can ever leak
+   into this view. */
+let SPOUSE_DATE = null;
+function openSpouseDay(ev) {
+  if (ev) ev.stopPropagation();
+  if (BODY_USER !== 'www93' && !IS_ADMIN) return false;
+  const main = document.getElementById('dash-view');
+  const view = document.getElementById('spouse-view');
+  if (!main || !view) return false;
+  SPOUSE_DATE = yangonTodayIso();
+  main.hidden = true;
+  view.hidden = false;
+  window.scrollTo(0, 0);
+  loadSpouseDay();
+  return false;
+}
+async function loadSpouseDay() {
+  const card = document.getElementById('spouse-card');
+  if (!card || !SPOUSE_DATE) return;
+  card.innerHTML = '<div class="muted" style="padding:14px 4px">Loading SBH sales…</div>';
+  try {
+    const j = await api('/api/spouse-day?date=' + encodeURIComponent(SPOUSE_DATE));
+    if (!j.ok) throw new Error(j.error || 'failed');
+    renderSpouseDay(j);
+  } catch (e) {
+    card.innerHTML = '<div class="error">Could not load SBH sales: ' + esc(e.message) + '</div>';
+  }
+}
+function renderSpouseDay(j) {
+  const card = document.getElementById('spouse-card');
+  if (!card) return;
+  const d = j.date || SPOUSE_DATE;
+  const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
+  const navState = summaryDayNavState(d);
+  const navBtn = (dir, off) =>
+    '<button type="button" class="summary-drill-navbtn' + (off ? ' off' : '') +
+    '" onclick="spouseDayNav(' + dir + ', event)" aria-label="' +
+    (dir < 0 ? 'Previous day' : 'Next day') + '">' + (dir < 0 ? '‹' : '›') + '</button>';
+  const empty = !(j.keys || 0) && !(j.summary || []).length;
+  card.innerHTML = '<div class="summary-drill-card"><div class="summary-drill-total">' +
+    '<div class="summary-drill-total-head">' +
+    '<span class="summary-drill-daynav">' + navBtn(-1, !navState.canPrev) +
+    '<span class="summary-drill-daynav-date">' + esc(fmtSoldDate(d).toUpperCase()) + '</span>' +
+    navBtn(1, !navState.canNext) + '</span>' +
+    '<span class="summary-drill-total-nums">' + (j.keys || 0) + ' keys • ' + (j.months || 0) + ' mo</span></div>' +
+    '<div class="summary-drill-backrow">' +
+    '<button type="button" class="summary-drill-backpill" onclick="closeSpouseDay(event)" aria-label="Back to dashboard">‹ Back</button>' +
+    '<span class="summary-drill-backmid" onclick="closeSpouseDay(event)" aria-label="Back to dashboard"></span>' +
+    '<span class="summary-drill-money">' + fmtKs(j.money) + '</span></div>' +
+    (empty ? '' : summaryOwnerChipsHtml(j.summary || [])) +
+    '</div>' +
+    (empty ? '<div class="summary-empty">Nothing sold on ' + esc(fmtSoldDate(d)) + '.</div>' : '') +
+    '</div>';
+}
+function spouseDayNav(dir, ev) {
+  if (ev) ev.stopPropagation();
+  if (!SPOUSE_DATE) return;
+  const next = soldShiftDay(SPOUSE_DATE, dir);
+  const state = summaryDayNavState(SPOUSE_DATE);
+  if ((dir < 0 && !state.canPrev) || (dir > 0 && !state.canNext)) return;
+  SPOUSE_DATE = next;
+  loadSpouseDay();
+}
+function closeSpouseDay(ev) {
+  if (ev) ev.stopPropagation();
+  const main = document.getElementById('dash-view');
+  const view = document.getElementById('spouse-view');
+  if (!main || !view) return;
+  view.hidden = true;
+  main.hidden = false;
+}
+
+/* Users Online Now — the strip opens the online-by-server view.
+   Rows come from SERVERS (already caller-scoped) + the overview's
+   per-server online map (v6.1.4): null renders "checking…", never
+   a fake number. Sorted online-desc, unknown last; tapping a row
+   opens that server, like a down row. */
+function openOnlineView(ev) {
+  if (ev) ev.stopPropagation();
+  const main = document.getElementById('dash-view');
+  const view = document.getElementById('online-view');
+  if (!main || !view) return false;
+  renderOnlineView();
+  main.hidden = true;
+  view.hidden = false;
+  window.scrollTo(0, 0);
+  return false;
+}
+function onlineRowHtml(s) {
+  const pso = OV_PER_SERVER_ONLINE ? OV_PER_SERVER_ONLINE[s.id] : null;
+  const type = s.type === 'xui' ? '3X-UI' : 'Marzban';
+  const owner = IS_ADMIN ? ' • ' + esc(s.owner_display || s.owner || '') : '';
+  const right = (pso != null)
+    ? '<span class="srv-online"><div class="n"><span class="dot on"></span>' + pso + ' online</div></span>'
+    : '<span class="muted small">checking…</span>';
+  return '<div class="server" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
+    '<div class="flag">' + flagFor(s.country) + '</div>' +
+    '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) + '</b>' +
+    '<div class="muted small">' + type + ' • ' + esc(countryName(s.country)) + owner + '</div></div>' +
+    right + '<span class="chev chev-l3">›</span></div>';
+}
+function renderOnlineView() {
+  const list = document.getElementById('online-list');
+  const badge = document.getElementById('online-view-count');
+  if (!list) return;
+  const rows = (SERVERS || []).slice();
+  const onlineOf = s => (OV_PER_SERVER_ONLINE ? OV_PER_SERVER_ONLINE[s.id] : null);
+  rows.sort((a, b) => {
+    const oa = onlineOf(a), ob = onlineOf(b);
+    if ((oa == null) !== (ob == null)) return oa == null ? 1 : -1;
+    if ((oa || 0) !== (ob || 0)) return (ob || 0) - (oa || 0);
+    return String(serverLabel(a)).localeCompare(String(serverLabel(b)));
+  });
+  const total = rows.reduce((t, s) => t + (onlineOf(s) || 0), 0);
+  if (badge) badge.textContent = total;
+  if (!rows.length) {
+    list.innerHTML = '<div class="muted" style="padding:14px 4px">No servers yet.</div>';
+    return;
+  }
+  list.innerHTML = rows.map(onlineRowHtml).join('');
+}
+function closeOnlineView(ev) {
+  if (ev) ev.stopPropagation();
+  const main = document.getElementById('dash-view');
+  const view = document.getElementById('online-view');
+  if (!main || !view) return;
+  view.hidden = true;
+  main.hidden = false;
+}
+
 /* ---- v6.2.15 ---- */
 /* (8) The EXPIRED stat card is tappable — scroll to + expand the
    expired-keys section. Admin: TOTAL EXPIRED KEYS; reseller: their
