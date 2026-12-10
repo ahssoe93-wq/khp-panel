@@ -31,7 +31,7 @@ import json
 import os
 import re
 import secrets
-import shlex
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.70"
+APP_VERSION = "6.2.71"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -6290,6 +6290,34 @@ def _unstage_sale_today(name, server_id=None):
     db.commit()
 
 
+def _attach_paid_dates(rows_by_owner, today, db=None):
+    """v6.2.71: attach the missed-payment paid_date to TODAY's
+    live-scan buyer dicts. The scan builds buyer dicts from the
+    server client lists, which carry no paid_date; the marker lives
+    on today's sold_stage rows (and sale_notes). Without this the
+    drill-in never sees paid_date for a today sale — the patch
+    dedupe below drops the staged copy as a duplicate of the live
+    buyer (v6.2.70's live gap, found by the browser check
+    2026-12-11 02:27: DB right, note invisible). Matched by full
+    key name across entries: paid_date is a property of the sale,
+    and a moved key keeps the same full name. Mutates the dicts in
+    place (they are the scan's own fresh objects)."""
+    db = db or get_db()
+    _paid = {}
+    for r in db.execute(
+            "SELECT name, paid_date FROM sold_stage "
+            "WHERE sale_date=? AND paid_date IS NOT NULL",
+            (today.isoformat(),)).fetchall():
+        _paid[r["name"]] = r["paid_date"]
+    if not _paid:
+        return
+    for _rows in (rows_by_owner or {}).values():
+        for b in _rows or []:
+            _pd = _paid.get(b.get("key") or b.get("name") or "")
+            if _pd and not b.get("paid_date"):
+                b["paid_date"] = _pd
+
+
 def _overview_patch_state(db=None):
     """Local-DB inputs for patching a cached overview payload to the
     current mutation state — no backend scan, only small indexed
@@ -6407,14 +6435,26 @@ def _patch_day_payload(day, owner, state, add_staged=True):
             continue
         kept.append(b)
     if add_staged:
-        have = {(b.get("key") or b.get("name")) for b in kept}
+        have = {}
+        for _i, _b in enumerate(kept):
+            have[_b.get("key") or _b.get("name")] = _i
         for st in state["staged"].get(owner, []):
-            if st["key"] in have:
+            _idx = have.get(st["key"])
+            if _idx is not None:
+                # v6.2.71: the cached buyer predates the paid_date
+                # marker — backfill it from the staged row (the
+                # marker is the source of truth) without
+                # double-counting; copy the dict so the cached day
+                # object is never mutated.
+                if (not kept[_idx].get("paid_date")
+                        and st.get("paid_date")):
+                    kept[_idx] = dict(kept[_idx])
+                    kept[_idx]["paid_date"] = st["paid_date"]
                 continue
             if _overview_patch_row_excluded(state, st):
                 continue
             kept.append(st)
-            have.add(st["key"])
+            have[st["key"]] = len(kept) - 1
             total += 1
             summary[st["months"]] = summary.get(st["months"], 0) + 1
             if money is not None:
@@ -10501,6 +10541,12 @@ def _compute_overview_payload():
         today,
         server_ids=_ok_server_ids,
         freeze=not any_failed)
+    # v6.2.71: today's live-scan buyer dicts carry no paid_date —
+    # attach it from today's staged rows so the drill-in note
+    # renders (the patch dedupe below would otherwise drop the
+    # staged copy as a duplicate of the live buyer). All owners'
+    # buckets, so the admin's reseller boxes get it too.
+    _attach_paid_dates(sold_by_owner_rows, today)
     # v6.2.40 (item 4): one-time protocol/gb backfill for pre-v6.2.40
     # ledger rows — admin scans only, from the already-fetched lists
     # (see _backfill_ledger_protocol). Deliberately NOT gated on a
@@ -14760,21 +14806,58 @@ def api_version():
     return jsonify({"ok": True, "version": APP_VERSION})
 
 
+UPDATE_HELPER_PATH = "/usr/local/bin/khp-panel-update.sh"
+UPDATE_SETUP_ERROR = (
+    "Update helper not installed yet — run the one-time setup "
+    "commands on the server first (see SPEC-v6271.md).")
+
+
+def _update_helper_ready():
+    """v6.2.71: pre-flight for the in-panel update — the helper must
+    exist + be executable, sudo must exist, and `sudo -n <helper>
+    --check` must succeed (proves the sudoers entry allows this
+    exact command without a password). Returns (True, None) or
+    (False, error-message)."""
+    if shutil.which("sudo") is None:
+        return False, ("sudo is not installed on the server — run "
+                       "the one-time setup first.")
+    if not (os.path.exists(UPDATE_HELPER_PATH)
+            and os.access(UPDATE_HELPER_PATH, os.X_OK)):
+        return False, UPDATE_SETUP_ERROR
+    try:
+        _probe = subprocess.run(
+            ["sudo", "-n", UPDATE_HELPER_PATH, "--check"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, ("Update helper check failed — run the "
+                       "one-time setup first.")
+    if _probe.returncode != 0:
+        return False, ("Panel update is not permitted yet — the "
+                       "one-time server setup has not been run.")
+    return True, None
+
+
 @app.route("/api/panel/update", methods=["POST"])
 @login_required
 @require_admin
 def api_panel_update():
-    """v6.2.25 (item p): in-panel update — BACKUP FIRST, then the
-    installer runs DETACHED so this response is never killed by its
-    own restart: nohup + sleep 2s + the installer one-liner, stdout
-    to backups/panel-update.log. Returns at once; the frontend
+    """v6.2.71 (replaces the v6.2.25 nohup design): in-panel update —
+    BACKUP FIRST, then the updater runs DETACHED so this response
+    is never killed by its own restart. The old design spawned
+    ["nohup", "bash", "-c", <install.sh>] — it 500ed on the live
+    server twice over: the service PATH is only
+    /opt/khp-panel/.venv/bin (no nohup there, so Popen raised
+    FileNotFoundError), and install.sh refuses non-root while the
+    service runs as www-data. The new design runs the small
+    update.sh as ROOT via a sudoers entry for that one file only
+    (installed once by the admin — see SPEC-v6271.md): git pull
+    --ff-only + pip install + systemctl restart, logging to
+    backups/panel-update.log. No nohup anywhere (start_new_session
+    already detaches the child). Returns at once; the frontend
     polls /api/version until the version changes, then reloads.
-    The installer only replaces code — the DB and secret.key are
-    untracked, so a git pull never touches them (verified from
-    install.sh). NOTE: install.sh refuses to run as non-root, and
-    the panel service runs as www-data — on the live server this
-    needs a sudoers entry for the installer (or the update fails
-    with "Run as root." in panel-update.log)."""
+    The updater only replaces code — the DB and secret.key are
+    untracked, so a git pull never touches them."""
     backup = create_backup()
     if not backup.get("ok"):
         return jsonify({"ok": False,
@@ -14785,14 +14868,10 @@ def api_panel_update():
     meta_set("panel_update_from_version", APP_VERSION)
     meta_set("panel_update_domains", " ".join(domains))
     meta_set("panel_update_backup_file", backup.get("file", ""))
-    log_path = os.path.join(BACKUP_DIR, "panel-update.log")
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    cmd = ("sleep 2; REPO_URL=%s DOMAIN=%s bash %s >> %s 2>&1"
-           % (shlex.quote(PANEL_REPO_URL),
-              shlex.quote(" ".join(domains)),
-              shlex.quote(PANEL_INSTALL_SH),
-              shlex.quote(log_path)))
-    subprocess.Popen(["nohup", "bash", "-c", cmd],
+    ready, err = _update_helper_ready()
+    if not ready:
+        return jsonify({"ok": False, "error": err}), 503
+    subprocess.Popen(["sudo", "-n", UPDATE_HELPER_PATH],
                      stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL,
                      stdin=subprocess.DEVNULL,
