@@ -1899,8 +1899,13 @@ button, .nav-pill, .sale-badge,
 .move-pick .move-hint { flex: none; font-size: 13px; font-weight: 700; color: var(--muted); }
 .move-pick.current { opacity: 0.55; cursor: default; }
 .move-pick.current .move-hint { color: var(--muted); }
-.move-pick.armed { border-color: #22C55E; background: rgba(34, 197, 94, 0.12); }
+.move-pick.armed { border-color: #22C55E; background: rgba(34, 197, 94, 0.12); box-shadow: 0 0 0 2px #22C55E; }
 .move-pick.armed .move-hint { color: #22C55E; }
+/* v6.2.62 (W2, item 8): an expired key whose bulk delete FAILED
+   stays in the list with a red edge and its reason on the row —
+   never silently dropped, never just a count in a toast. */
+.card.client.exp-del-failed { border-color: #EF4444; }
+.exp-del-fail { color: #F87171; font-size: 13px; font-weight: 700; margin-top: 4px; overflow-wrap: anywhere; }
 /* v6.2.25 (item bb1) Key Doctor: the result box — one bold verdict
    line, then one row per check — green ✓ / red ✗ / amber ?
    (unknown, e.g. the test-connect check, which the panel never
@@ -2162,12 +2167,12 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
   background: #2563EB; color: #fff; border: 0; text-align: center;
   text-decoration: none; padding: 10px 6px; font-size: 15px;
   font-weight: 800; border-radius: 10px; }
-/* v6.2.60 (item 1): the Refresh box is a LIME SOLID box now —
-   Neon Lime #39FF14 (the same lime as the MY SERVERS subtitle,
-   v6.2.57), dark text #052e12 — NOT the regular panel green
-   #22c55e. Same size, position and re-fetch behaviour; the ghost
-   class is gone from the button in server.html. */
-.back-refresh-row .refresh-btn { flex: none; background: #39FF14;
+/* v6.2.62 (W4, item 7): the Refresh box is LIME #BFFF00 now —
+   the user's pick (B): BOTH refresh controls the same lime
+   (the floating circular button was already #BFFF00). Dark text
+   #052e12 stays; same size, position and re-fetch behaviour.
+   (v6.2.60 had it Neon Lime #39FF14.) */
+.back-refresh-row .refresh-btn { flex: none; background: #BFFF00;
   color: #052e12; border: 0; border-radius: 10px;
   padding: 10px 14px; font-size: 15px; font-weight: 800; }
 
