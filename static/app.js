@@ -8481,10 +8481,10 @@ async function handleVlessBtn(serverId, name, btn) {
 }
 /* v6.2.25 (item bb1) Key Doctor: one tap diagnoses a key — server
    up? key enabled? GB left? expiry? The verdict is one plain line
-   plus the individual checks. The panel does NOT test-connect the
-   key itself (no such mechanism exists server-side); the endpoint
-   says so in its test-connect check, and the verdict's action tells
-   the seller the last check has to happen on the customer's phone. */
+   plus the individual checks. v6.2.66: the panel DOES test-connect
+   the key itself now (panel-side probe in ssprobe.py, shown in the
+   test-connect check); the probe only proves this key's tunnel
+   works from the panel, not the customer's network. */
 async function diagnoseKey(serverId, name, btn) {
   btn.disabled = true;
   const card = btn.closest('.card');
