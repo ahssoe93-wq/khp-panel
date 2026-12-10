@@ -688,6 +688,15 @@ function fmtTime(ts) {
   if (!ts) return 'never';
   return new Date(ts * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
 }
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/* v6.2.70: "Dec 10" from a YYYY-MM-DD date — the missed-payment
+   note line ("Dec 10 ငွေလွှဲ — Dec 11 ကီးထုတ်"). */
+function fmtShortDate(iso) {
+  if (!iso || iso.length < 10) return '';
+  const m = +iso.slice(5, 7), d = +iso.slice(8, 10);
+  if (!m || m < 1 || m > 12 || !d) return '';
+  return MONTHS_SHORT[m - 1] + ' ' + d;
+}
 /* v6.2.49 (item 2): the header "Last checked" line must ALWAYS be
    visible — the two health-fill sites below only run after
    /api/health resolves, and a snapshot restore / SPA dashboard
@@ -1700,7 +1709,7 @@ function summaryMainHtml(data, viewIso, isToday) {
   h += summaryDayNavHtml(viewIso);
   return h;
 }
-function summaryBuyerRowHtml(b, i) {
+function summaryBuyerRowHtml(b, i, viewIso) {
   // Time = the KEY's created time (created_at, epoch seconds).
   const t = b.created_at ? fmtTime(b.created_at) : '';
   let cls = 'summary-buyer', extra = '';
@@ -1709,12 +1718,19 @@ function summaryBuyerRowHtml(b, i) {
     extra = ' onclick="goSoldKey(' + b.server_id + ', \'' +
       esc(b.key).replace(/'/g, "\\'") + '\', event)"';
   }
-  return '<div class="' + cls + '"' + extra + '><span class="summary-num">' + (i + 1) + '.</span>' +
+  let html = '<div class="' + cls + '"' + extra + '><span class="summary-num">' + (i + 1) + '.</span>' +
     '<span class="summary-buyer-name">' + esc(b.name) + '</span>' +
     '<span class="summary-buyer-time">' + esc(t) + '</span>' +
     '<span class="summary-buyer-dur">' + b.months + 'M</span>' +
     '<span class="summary-buyer-country">' + esc((b.country || '').toUpperCase()) + '</span>' +
     '<span class="sold-chev">›</span></div>';
+  /* v6.2.70: missed-payment note — the sale's payment date is an
+     earlier day than the issue day (viewIso): "Dec 10 ငွေလွှဲ —
+     Dec 11 ကီးထုတ်". A same-day payment never gets a note. */
+  if (b.paid_date && viewIso && b.paid_date < viewIso) {
+    html += '<div class="summary-buyer-note">' + esc(fmtShortDate(b.paid_date)) + ' ငွေလွှဲ — ' + esc(fmtShortDate(viewIso)) + ' ကီးထုတ်</div>';
+  }
+  return html;
 }
 /* v6.2.30 (W3, item 4): the drill-in TOTAL chips — the owner's own
    per-month buckets (ascending), one pill each ("1M x9"). Empty
@@ -1818,7 +1834,7 @@ function summaryDrillInHtml(data, viewIso, isToday) {
     h += '<div class="summary-empty">' + (isToday ? 'Nothing sold yet today.'
       : 'Nothing sold on ' + fmtSoldDate(viewIso) + '.') + '</div>';
   } else {
-    h += '<div class="summary-buyers">' + chrono.map(summaryBuyerRowHtml).join('') + '</div>' +
+    h += '<div class="summary-buyers">' + chrono.map((b, i) => summaryBuyerRowHtml(b, i, viewIso)).join('') + '</div>' +
       (total > buyers.length
         ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers ' +
           (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
