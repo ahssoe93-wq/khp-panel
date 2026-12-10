@@ -51,6 +51,15 @@ from panels import (GB_BYTES, MM, MONTHS_GB, PanelError, add_months,
                     client_status, expiry_for, fmt_gb, make_client,
                     marzban_expiry_s, parse_name_date, xui_expiry_ms)
 
+# v6.2.66: panel-side Shadowsocks probe (ssprobe.py) for Key Doctor
+# step 3. Guarded: if the module is missing the app still boots and
+# the probe check degrades to "probe unavailable" instead of failing
+# the whole diagnose.
+try:
+    import ssprobe
+except ImportError:  # noqa: BLE001 — probe is optional
+    ssprobe = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "khp_panel.db")
 SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
@@ -60,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.65"
+APP_VERSION = "6.2.66"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -9787,16 +9796,20 @@ def api_test(server_id):
 def api_diagnose_key(server_id, name):
     """v6.2.25 (item bb1) Key Doctor: one tap diagnoses a key, in
     order — (1) panel reachability for this server, (2) the client
-    record (enabled, GB left, expiry), (3) test connection. There
-    is NO server-side test-connect mechanism in this codebase
-    (verified: no Shadowsocks/VLESS probe anywhere in app.py or
-    panels.py — the panel only logs into the 3X-UI/Marzban panel
-    API), so step 3 is NOT performed and the verdict says so
-    plainly: the last check has to happen on the customer's phone.
+    record (enabled, GB left, expiry), (3) test connection.
+    v6.2.66: step 3 is now a REAL panel-side probe — ssprobe.py
+    test-connects this key's own ss:// link from the panel VPS and
+    reports latency and exit IP. Before v6.2.66 there was no
+    server-side test-connect mechanism in this codebase, so step 3
+    was not performed. Honest limit: the probe only proves THIS
+    key's tunnel works from the panel — it never proves the
+    customer's own network can reach the server.
     A plain TCP connect to the share host:port is included as an
     extra, clearly labelled server-side check — it proves the VPN
     port answers from the panel, never that the key itself works.
-    Read-only: nothing is created, changed or deleted."""
+    Read-only: nothing is created, changed or deleted. A probe
+    failure never fails the whole diagnose — the check reports it
+    and the other checks still return."""
     server, err = _owned_server(server_id)
     if err:
         return err
@@ -9922,13 +9935,67 @@ def api_diagnose_key(server_id, name):
                 action = ("Ask the customer to reconnect in Outline, "
                           "try mobile data or another Wi-Fi, and load "
                           "a page.")
-    # (3) test connection — NOT performed server-side (see docstring).
-    checks.append({"key": "test_connect",
-                   "label": "Test connection", "ok": None,
-                   "detail": "Not tested from the panel — the panel "
-                   "cannot test-connect a key itself. Open the key "
-                   "in Outline on the customer's phone and load a "
-                   "page."})
+    # (3) test connection — v6.2.66: a REAL panel-side probe. The
+    # link is built exactly the way api_link builds it (make_client,
+    # then get_client/get_user for the name, then build_link), and
+    # ssprobe.probe_ss_link test-connects it from the panel VPS.
+    # Any failure here degrades to one check — never the diagnose.
+    probe_check = {"key": "test_connect",
+                   "label": "Test connection", "ok": False,
+                   "detail": "key not found"}
+    probe_failed = False
+    if server_up:
+        link = None
+        try:
+            pclient = make_client(server)
+            if server["type"] == "xui":
+                pclient_rec = pclient.get_client(name)
+            else:
+                pclient_rec = pclient.get_user(name)
+            if pclient_rec:
+                link = pclient.build_link(pclient_rec)
+        except Exception:  # noqa: BLE001 — link failure is one check
+            link = None
+        if link:
+            try:
+                if ssprobe is None:
+                    raise ImportError("ssprobe module not available")
+                result = ssprobe.probe_ss_link(link, timeout=15)
+            except Exception as exc:  # noqa: BLE001 — never fatal
+                probe_check = {"key": "test_connect",
+                               "label": "Test connection", "ok": False,
+                               "detail": "probe unavailable (%s)"
+                               % type(exc).__name__}
+            else:
+                if result.get("ok"):
+                    lat = result.get("latency_ms")
+                    detail = "OK" + (" in %d ms" % lat
+                                     if lat is not None else "")
+                    if result.get("exit_ip"):
+                        detail += ", exit %s" % result.get("exit_ip")
+                    probe_check = {"key": "test_connect",
+                                   "label": "Test connection",
+                                   "ok": True, "detail": detail}
+                else:
+                    probe_failed = True
+                    probe_check = {"key": "test_connect",
+                                   "label": "Test connection",
+                                   "ok": False,
+                                   "detail": "Failed: %s"
+                                   % str(result.get("error")
+                                         or "probe failed")[:200]}
+    else:
+        probe_check = {"key": "test_connect",
+                       "label": "Test connection", "ok": None,
+                       "detail": "not tested — server is down"}
+    checks.append(probe_check)
+    if probe_failed and verdict.startswith("Key is fine"):
+        # Every record check passed but the key itself did not
+        # connect from the panel — the "customer's network" verdict
+        # would contradict the probe, so say so plainly.
+        verdict = ("Test connection failed from the panel — the key "
+                   "did not connect.")
+        action = "Try Swap for a fresh key, or check the server."
     return jsonify({"ok": True, "name": name,
                     "server": server["name"], "checks": checks,
                     "verdict": verdict, "action": action})
