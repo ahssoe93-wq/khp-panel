@@ -5462,6 +5462,24 @@ function closeAllDashboardSectionsExcept(kind, key) {
       keep.add(key);
       groupAncestors(key).forEach(k => keep.add(k));
     }
+    if (kind === 'sec' && key) {
+      // v6.2.63: opening an owner section must NOT collapse its
+      // OWN containing group. Before, keep stayed empty for 'sec',
+      // so EXPANDED.clear() dropped every group — ownerGroupHtml
+      // then rendered header-only and the section just opened
+      // vanished from the DOM entirely (the MY SERVERS EXPIRED
+      // KEY tile tap landed on TOTAL with no list shown; same
+      // for every owner section: expiring / low-GB / expired).
+      // Keep the section owner's group + ancestors (same pattern
+      // as goExpiredSection); TOTAL sections sit outside every
+      // group and keep nothing.
+      const ow = String(key).split('|')[0];
+      if (ow && ow !== 'total') {
+        const gk = ow === 'admin' ? 'owner:admin' : 'owner:' + ow;
+        keep.add(gk);
+        groupAncestors(gk).forEach(k => keep.add(k));
+      }
+    }
     if (kind === 'servers' && key) {
       // v6.2.51 (item 7): the SERVERS card itself is NOT in
       // EXPANDED (its open state lives in localStorage), but its
