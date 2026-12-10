@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.66"
+APP_VERSION = "6.2.67"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2233,6 +2233,105 @@ def credit_sids_on_backend(name, backend_ids, credit_owners):
             if sid in backend_ids]
 
 
+def panel_nonsale_owners(db=None):
+    """v6.2.67 (item 3): name -> {server_ids} with a NON-STAMP
+    panel_keys row (source='move', 'credit' or 'swap') — the mirror
+    of panel_add_owners for every panel record that is NOT a fresh
+    panel sale. A name this panel moved / credited / swapped on one
+    entry of a SHARED backend must never stage as a new native sale
+    on a SIBLING entry's bare stamp (the Dec 10 move-phantom leak:
+    WarWarKhaing moved onto server 65 by www93, then staged as an
+    ADMIN 1M sale on server 64 from its bare stamp). One query for
+    the whole overview scan."""
+    db = db or get_db()
+    owners = {}
+    for r in db.execute(
+            "SELECT name, server_id FROM panel_keys WHERE "
+            "source IN ('move', 'credit', 'swap')"):
+        owners.setdefault(r["name"], set()).add(r["server_id"])
+    return owners
+
+
+def nonsale_sids_on_backend(name, backend_ids, nonsale_owners):
+    """v6.2.67 (item 3): the server ids where `name` has a non-stamp
+    panel_keys row (move / credit / swap), restricted to one shared
+    backend. [] means the panel holds no such record for this name
+    on this backend — it may still hold one on an UNRELATED backend,
+    which must never block a sale here. The mirror of
+    credit_sids_on_backend."""
+    if not backend_ids or not name:
+        return []
+    return [sid for sid in nonsale_owners.get(name, ())
+            if sid in backend_ids]
+
+
+def panel_row_owners(db=None):
+    """v6.2.67 (item 4, refined): name -> {server_ids} with ANY
+    panel_keys row (any source — 'add', 'move', 'credit', 'swap',
+    'stamp'). The no-guess rule's test: on a shared backend, an
+    untagged key with NO recorded issuer stages as admin ONLY when
+    the panel holds NO row for it on ANY entry of the backend
+    (pure native — the Dec 4 rule, untagged = KHP's). Any row at
+    all means the panel touched it but cannot prove it is the
+    admin's, so it stages NOTHING. One query for the whole
+    overview scan."""
+    db = db or get_db()
+    owners = {}
+    for r in db.execute("SELECT name, server_id FROM panel_keys"):
+        owners.setdefault(r["name"], set()).add(r["server_id"])
+    return owners
+
+
+def row_sids_on_backend(name, backend_ids, row_owners):
+    """v6.2.67 (item 4, refined): the server ids where `name` has
+    ANY panel_keys row, restricted to one shared backend. [] means
+    the panel holds no record for this name on this backend — a
+    pure-native key. The mirror of credit_sids_on_backend."""
+    if not backend_ids or not name:
+        return []
+    return [sid for sid in row_owners.get(name, ())
+            if sid in backend_ids]
+
+
+def shared_backend_sale_owner(issuer, tag_owner, has_panel_record):
+    """v6.2.67 (item 4, refined): the bucket owner for an untagged
+    sale candidate on a SHARED backend — or None = do not stage.
+    A recorded issuer wins; then a reseller tag; then a panel
+    record with no proven owner means the panel touched the key
+    but cannot prove it is the admin's, so it stages NOTHING
+    (a missing sale is visible and fixable; a wrong sale destroys
+    trust). Only a pure-native key (no panel row on ANY entry of
+    the backend) falls back to admin by the Dec 4 rule."""
+    if issuer is not None:
+        return issuer
+    if tag_owner is not None:
+        return tag_owner
+    if has_panel_record:
+        return None
+    return "admin"
+
+
+def proven_owner_for_stage(db, server_id, name, sale_date):
+    """v6.2.67 (item 5): the username behind the LATEST audit_log
+    event (key_created / key_moved / credit_paid) for
+    (server_id, name) whose Yangon date IS sale_date — or None.
+    The audit log is the proof of who did it when the panel_keys
+    issuer was lost (YawYing: credit_paid by www93 on 2026-12-10
+    proves her sale is WWW's, never admin's). Day bounds are
+    computed in the module-level Yangon tz (MM) and applied in
+    the SQL WHERE, so no Python-side date filtering is needed."""
+    day_start = int(datetime(sale_date.year, sale_date.month,
+                             sale_date.day, tzinfo=MM).timestamp())
+    row = db.execute(
+        "SELECT username FROM audit_log WHERE server_id=? "
+        "AND target=? "
+        "AND action IN ('key_created', 'key_moved', 'credit_paid') "
+        "AND created_at >= ? AND created_at < ? "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (server_id, name, day_start, day_start + 86400)).fetchone()
+    return row["username"] if row else None
+
+
 def moved_sale_country(move_row, source_country):
     """v6.2.51 (item 5): the country a moved sale is shown under.
     Same-day buy + change: the LAST-changed country (the move's
@@ -2767,7 +2866,17 @@ def repair_orphan_issuers(db):
     already staged at creation under its issuer, and the repair
     only re-aligns the scan-derived row with that staged truth
     (same date / owner / server / name — the sold_stage PK
-    prevents any double count)."""
+    prevents any double count). v6.2.67 (item 1): a SECOND
+    set-based UPDATE, same pre-3.33 correlated-subquery pattern,
+    restores bare stamps whose latest audit event is a CREDIT
+    creation (action='key_created' AND detail LIKE '% — credit'):
+    source='credit' + issuer=creator + created_at=audit time.
+    The two event sets are disjoint (credit vs non-credit detail),
+    so the credit update runs after the add/move one. A restored
+    'credit' row is NOT a sale — sold_created_map() selects
+    source='add' only, and the credit_names check excludes it —
+    it stays a credit until Paid flips it. The stderr print counts
+    both updates."""
     # The latest qualifying audit event for one (server_id, name):
     # key_created / key_moved, non-empty target, non-NULL server,
     # excluding credit creations. Written once as a plain string
@@ -2788,6 +2897,25 @@ def repair_orphan_issuers(db):
         "AND detail NOT LIKE '% — credit' "
         "AND server_id = panel_keys.server_id "
         "AND target = panel_keys.name)")
+    # v6.2.67 (item 1): the latest CREDIT creation event for one
+    # (server_id, name) — same shape as _ev_where above, but the
+    # credit set only: action='key_created' AND detail LIKE
+    # '% — credit'. Disjoint from the add/move set, so it runs
+    # after it on the stamps that are left.
+    _ev_credit_where = (
+        "action = 'key_created' "
+        "AND target != '' AND server_id IS NOT NULL "
+        "AND detail LIKE '% — credit' "
+        "AND server_id = panel_keys.server_id "
+        "AND target = panel_keys.name "
+        "ORDER BY created_at DESC, id DESC LIMIT 1")
+    _ev_credit_exists = (
+        "EXISTS (SELECT 1 FROM audit_log WHERE "
+        "action = 'key_created' "
+        "AND target != '' AND server_id IS NOT NULL "
+        "AND detail LIKE '% — credit' "
+        "AND server_id = panel_keys.server_id "
+        "AND target = panel_keys.name)")
     try:
         cur = db.execute(
             "UPDATE panel_keys "
@@ -2801,14 +2929,311 @@ def repair_orphan_issuers(db):
             "WHERE source = 'stamp' "
             "AND (issuer IS NULL OR issuer = '') "
             "AND " + _ev_exists)
+        _add_move_count = cur.rowcount
+        # v6.2.67 (item 1): credit creations restore to
+        # source='credit' (never 'add') with the creator as issuer.
+        cur = db.execute(
+            "UPDATE panel_keys "
+            "SET source = 'credit', "
+            "issuer = (SELECT username FROM audit_log WHERE "
+            + _ev_credit_where + "), "
+            "created_at = (SELECT created_at FROM audit_log WHERE "
+            + _ev_credit_where + ") "
+            "WHERE source = 'stamp' "
+            "AND (issuer IS NULL OR issuer = '') "
+            "AND " + _ev_credit_exists)
+        _credit_count = cur.rowcount
         db.commit()
-        if cur.rowcount:
-            print("v6.2.65 orphan-issuer repair: %d panel_keys row(s) "
-                  "re-attributed from audit_log" % cur.rowcount,
+        if _add_move_count or _credit_count:
+            print("v6.2.65/6.2.67 orphan-issuer repair: %d panel_keys "
+                  "row(s) re-attributed from audit_log "
+                  "(%d add/move, %d credit)"
+                  % (_add_move_count + _credit_count,
+                     _add_move_count, _credit_count),
                   file=sys.stderr, flush=True)
     except Exception as exc:  # noqa: BLE001
         print("v6.2.65 orphan-issuer repair failed: %r" % (exc,),
               file=sys.stderr, flush=True)
+
+
+def _fix_ledger_dec10_v6267(db):
+    """v6.2.67 (item 6): ONE-TIME correction of the frozen Dec 10
+    sold_ledger rows. (i) YawYing__9_1_2027 frozen under admin moves
+    to www93 with price_ks=5000 — the credit_paid audit proves
+    owner + amount + day (WWW created her on credit Dec 9, she paid
+    Dec 10 03:20 UTC; the issuer was lost before payment, so the
+    scan re-staged her under admin). (ii) Any frozen move-phantom
+    row for 2026-12-10 is deleted: a panel_moves row exists for the
+    name with to_server_id on the SAME backend as the ledger row's
+    server AND the ledger row's server_id is neither from_server_id
+    nor to_server_id (same test as the item-5 stage repair).
+    Backends resolve live from the servers table via backend_key —
+    never hardcoded ids. (iii) Stamp-only unproven deletion: a
+    Dec 10 admin row is DELETED when ALL of these hold — (a) its
+    server is on a SHARED backend (>1 entry; single-owner rows are
+    never touched, which protects the admin's PRE2J native keys,
+    which carry stamps); (b) tag_owner_for_name(name) is None
+    (tagged keys are never touched); (c) the key HAS at least one
+    bare 'stamp' panel_keys row on the backend AND NO non-stamp
+    row (add/move/credit/swap) on any entry of it — no panel row
+    at all is pure native (Dec 4 rule) and is KEPT; (d)
+    proven_owner_for_stage() returns None for 2026-12-10 (no audit
+    proof — a proven sale is never deleted); (e) the name is NOT
+    in panel_credits on the backend (pending credit — never
+    deleted). YawYing is skipped (handled by the move). The only
+    known rows matching are the Khin trio (stamps only on entry
+    66, untagged, no audit event, admin-owned on shared backend
+    51/66) — so they are never left under admin. Only runs when
+    sold_ledger already has 2026-12-10 rows (i.e. Dec 10 is
+    frozen); if none, returns (0, 0) WITHOUT setting the flag, so
+    the next scan retries. Guarded by the meta flag
+    ledger_dec10_fix_v6267. Does NOT commit — the caller owns the
+    transaction. Returns (moved, deleted), where deleted counts
+    BOTH the move-phantoms from (ii) and the stamp-only unproven
+    rows from (iii)."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'ledger_dec10_fix_v6267'").fetchone():
+        return (0, 0)
+    if not db.execute(
+            "SELECT 1 FROM sold_ledger WHERE sale_date='2026-12-10' "
+            "LIMIT 1").fetchone():
+        return (0, 0)
+    moved = 0
+    _yy = db.execute(
+        "SELECT sale_date, owner, server_id, name, months, country, "
+        "server_name, created_at, protocol, gb, price_ks "
+        "FROM sold_ledger WHERE sale_date='2026-12-10' "
+        "AND owner='admin' AND name='YawYing__9_1_2027'").fetchone()
+    if _yy:
+        db.execute(
+            "DELETE FROM sold_ledger WHERE sale_date=? AND "
+            "server_id=? AND name=?",
+            (_yy["sale_date"], _yy["server_id"], _yy["name"]))
+        db.execute(
+            "INSERT OR IGNORE INTO sold_ledger "
+            "(sale_date, owner, server_id, name, months, country, "
+            "server_name, created_at, protocol, gb, price_ks) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (_yy["sale_date"], "www93", _yy["server_id"], _yy["name"],
+             _yy["months"], _yy["country"], _yy["server_name"],
+             _yy["created_at"], _yy["protocol"], _yy["gb"], 5000))
+        moved = 1
+    servers = {}
+    for _sid, _typ, _url, _path in db.execute(
+            "SELECT id, type, base_url, panel_path FROM servers"):
+        servers[_sid] = {"type": _typ, "base_url": _url or "",
+                         "panel_path": _path or ""}
+    deleted = 0
+    for _row in db.execute(
+            "SELECT sale_date, owner, server_id, name FROM sold_ledger "
+            "WHERE sale_date='2026-12-10'").fetchall():
+        if _row["name"] == "YawYing__9_1_2027":
+            continue  # just moved above — never a phantom
+        _sid = _row["server_id"]
+        if _sid not in servers:
+            continue
+        _bk = backend_key(servers[_sid])
+        _phantom = False
+        for _mv in db.execute(
+                "SELECT from_server_id, to_server_id FROM panel_moves "
+                "WHERE key_name=?", (_row["name"],)).fetchall():
+            _to = _mv["to_server_id"]
+            if _to not in servers:
+                continue
+            if (backend_key(servers[_to]) == _bk
+                    and _sid != _mv["from_server_id"]
+                    and _sid != _to):
+                _phantom = True
+                break
+        if _phantom:
+            db.execute(
+                "DELETE FROM sold_ledger WHERE sale_date=? AND "
+                "server_id=? AND name=?",
+                (_row["sale_date"], _sid, _row["name"]))
+            deleted += 1
+    # v6.2.67 (item 6, action iii): stamp-only unproven deletion.
+    # A Dec 10 admin row on a shared backend is deleted when it is
+    # untagged, has only bare 'stamp' panel_keys rows on the
+    # backend (no non-stamp row anywhere on it), has no audit proof
+    # of an owner, and is not a pending credit. Pure-native keys
+    # (NO panel row on the backend) are KEPT by the Dec 4 rule.
+    _by_backend = {}
+    for _sid, _s in servers.items():
+        _by_backend.setdefault(backend_key(_s), set()).add(_sid)
+    _unproven_deleted = 0
+    for _row in db.execute(
+            "SELECT sale_date, owner, server_id, name FROM sold_ledger "
+            "WHERE sale_date='2026-12-10' AND owner='admin'").fetchall():
+        if _row["name"] == "YawYing__9_1_2027":
+            continue  # handled by the move above
+        _sid = _row["server_id"]
+        if _sid not in servers:
+            continue
+        _entries = _by_backend.get(backend_key(servers[_sid]), set())
+        if len(_entries) <= 1:
+            continue  # (a) single-owner backend — never touched
+        if tag_owner_for_name(_row["name"]) is not None:
+            continue  # (b) tagged — never touched
+        _ph = ",".join("?" for _ in _entries)
+        _pk_rows = db.execute(
+            "SELECT source FROM panel_keys WHERE name=? AND "
+            "server_id IN (%s)" % _ph,
+            (_row["name"], *sorted(_entries))).fetchall()
+        if not _pk_rows:
+            continue  # (c) no panel row at all = pure native — KEEP
+        _has_stamp = any((r["source"] or "") == "stamp"
+                         for r in _pk_rows)
+        _has_non_stamp = any((r["source"] or "") != "stamp"
+                             for r in _pk_rows)
+        if not _has_stamp or _has_non_stamp:
+            continue  # (c) needs stamp-only, no non-stamp row
+        if proven_owner_for_stage(db, _sid, _row["name"],
+                                  date(2026, 12, 10)) is not None:
+            continue  # (d) audit proves an owner — never delete
+        if db.execute(
+                "SELECT 1 FROM panel_credits WHERE name=? AND "
+                "server_id IN (%s) LIMIT 1" % _ph,
+                (_row["name"], *sorted(_entries))).fetchone():
+            continue  # (e) pending credit on the backend — never delete
+        db.execute(
+            "DELETE FROM sold_ledger WHERE sale_date=? AND "
+            "server_id=? AND name=?",
+            (_row["sale_date"], _sid, _row["name"]))
+        deleted += 1
+        _unproven_deleted += 1
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('ledger_dec10_fix_v6267', '1')")
+    print("v6.2.67 Dec 10 ledger fix: %d row(s) moved to www93, "
+          "%d row(s) deleted (%d move-phantom, %d stamp-only "
+          "unproven)" % (moved, deleted, deleted - _unproven_deleted,
+                         _unproven_deleted),
+          file=sys.stderr, flush=True)
+    return (moved, deleted)
+
+
+def _fix_nainglin_dec9_v6267(db):
+    """v6.2.67 (item 10): ONE-TIME date correction for
+    NaingLin__9_3_2027 (server 6, TH-XI). He paid Dec 9 11:29 PM
+    and the key was sent after midnight, so per the user's
+    money-day rule he is a DEC 9 sale, not Dec 10 — but the live
+    loop staged him Dec 10 (3M, price 0, first seen Dec 10 00:03
+    MMT; no panel_keys row and no audit event — created natively).
+    Moves the Dec 10 staged row — or the Dec 10 ledger row if
+    already frozen — into the FROZEN Dec 9 ledger under admin, 3M,
+    price_ks=10000 (VERIFIED: admin outline 3M preset = 10,000 Ks
+    in user_presets). Also inserts a panel_keys row (server 6,
+    source='stamp', dont_count=1, created_at = the moved row's
+    created_at) so the live loop's dont_count check never re-stages
+    him Dec 10 on the next scan. If a Dec 9 ledger row for him
+    already exists, the move is skipped (already corrected) and
+    only the dont_count guard is ensured. If neither a stage row
+    nor a Dec 10 ledger row exists AND no Dec 9 row exists,
+    returns (0, 0) WITHOUT setting the flag. Guarded by the meta
+    flag ledger_nainglin_dec9_v6267. Does NOT commit — the caller
+    owns the transaction. Returns (moved, blocked), where blocked
+    is 1 when the dont_count guard is in place. CAVEAT: while
+    dont_count is on, a future renewal of NaingLin will not count
+    as a sale until it is unticked."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'ledger_nainglin_dec9_v6267'").fetchone():
+        return (0, 0)
+    _name = "NaingLin__9_3_2027"
+    _dec9 = db.execute(
+        "SELECT created_at FROM sold_ledger WHERE "
+        "sale_date='2026-12-09' AND name=? LIMIT 1",
+        (_name,)).fetchone()
+    if _dec9:
+        # Already corrected — ensure the guard, then mark done.
+        db.execute(
+            "INSERT OR IGNORE INTO panel_keys(server_id, name, "
+            "created_at, source, dont_count) "
+            "VALUES(6, ?, ?, 'stamp', 1)", (_name, _dec9["created_at"]))
+        db.execute(
+            "UPDATE panel_keys SET dont_count=1 WHERE server_id=6 "
+            "AND name=?", (_name,))
+        db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                   "VALUES('ledger_nainglin_dec9_v6267', '1')")
+        print("v6.2.67 NaingLin Dec 9 fix: already in the Dec 9 "
+              "ledger — dont_count guard ensured",
+              file=sys.stderr, flush=True)
+        return (0, 1)
+    _row = db.execute(
+        "SELECT sale_date, owner, server_id, name, months, country, "
+        "server_name, created_at, protocol, gb, price_ks "
+        "FROM sold_stage WHERE sale_date='2026-12-10' "
+        "AND owner='admin' AND server_id=6 AND name=?",
+        (_name,)).fetchone()
+    _from_ledger = False
+    if not _row:
+        _row = db.execute(
+            "SELECT sale_date, owner, server_id, name, months, "
+            "country, server_name, created_at, protocol, gb, "
+            "price_ks FROM sold_ledger WHERE "
+            "sale_date='2026-12-10' AND owner='admin' AND "
+            "server_id=6 AND name=?", (_name,)).fetchone()
+        _from_ledger = True
+    if not _row:
+        return (0, 0)
+    if _from_ledger:
+        db.execute(
+            "DELETE FROM sold_ledger WHERE sale_date=? AND "
+            "server_id=? AND name=?",
+            (_row["sale_date"], _row["server_id"], _row["name"]))
+    else:
+        db.execute(
+            "DELETE FROM sold_stage WHERE sale_date=? AND "
+            "server_id=? AND name=?",
+            (_row["sale_date"], _row["server_id"], _row["name"]))
+    db.execute(
+        "INSERT OR IGNORE INTO sold_ledger "
+        "(sale_date, owner, server_id, name, months, country, "
+        "server_name, created_at, protocol, gb, price_ks) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("2026-12-09", "admin", _row["server_id"], _row["name"],
+         _row["months"], _row["country"], _row["server_name"],
+         _row["created_at"], _row["protocol"], _row["gb"], 10000))
+    db.execute(
+        "INSERT OR IGNORE INTO panel_keys(server_id, name, "
+        "created_at, source, dont_count) "
+        "VALUES(?, ?, ?, 'stamp', 1)",
+        (_row["server_id"], _row["name"], _row["created_at"]))
+    db.execute(
+        "UPDATE panel_keys SET dont_count=1 WHERE server_id=? "
+        "AND name=?", (_row["server_id"], _row["name"]))
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('ledger_nainglin_dec9_v6267', '1')")
+    print("v6.2.67 NaingLin Dec 9 fix: moved from %s to the Dec 9 "
+          "ledger (admin, 3M, 10000 Ks); dont_count guard set"
+          % ("Dec 10 ledger" if _from_ledger else "Dec 10 stage"),
+          file=sys.stderr, flush=True)
+    return (1, 1)
+
+
+def _clear_remedy_dont_count_v6267(db):
+    """v6.2.67 (dont_count clear): ONE-TIME clear of the dont_count
+    flags the Dec 10 22:36 remedy set on WarWarKhaing(9,1,2027)ထိ
+    and WittYeeCho__10_1_2027. Those flags blocked the two keys
+    from staging while the move-phantom was being fixed; the
+    v6.2.67 stager/repair now handles phantoms generically, so the
+    flags are cleared — ONLY these two names, any other key's
+    dont_count flag is untouched. Guarded by the meta flag
+    dont_count_clear_v6267. Does NOT commit — the caller owns the
+    transaction. Returns the number of rows cleared."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'dont_count_clear_v6267'").fetchone():
+        return 0
+    cur = db.execute(
+        "UPDATE panel_keys SET dont_count=0 WHERE name IN "
+        "('WarWarKhaing(9,1,2027)ထိ', 'WittYeeCho__10_1_2027') "
+        "AND COALESCE(dont_count, 0) != 0")
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('dont_count_clear_v6267', '1')")
+    print("v6.2.67 dont_count clear: %d row(s) cleared"
+          % cur.rowcount, file=sys.stderr, flush=True)
+    return cur.rowcount
 
 
 # v6.2.32 (item 1): the sold history starts here — FIXED. The
@@ -2921,6 +3346,14 @@ def clean_misattributed_stage_rows(db=None):
             "FROM panel_moves"):
         _move_dest.setdefault((_r["from_server_id"], _r["key_name"]),
                               _r["to_server_id"])
+    # v6.2.67 (item 5): every move per key name, for the
+    # move-phantom doom below.
+    _moves_by_name = {}
+    for _r in db.execute(
+            "SELECT key_name, from_server_id, to_server_id "
+            "FROM panel_moves"):
+        _moves_by_name.setdefault(_r["key_name"], []).append(
+            (_r["from_server_id"], _r["to_server_id"]))
     for r in db.execute(
             "SELECT sale_date, owner, server_id, name FROM sold_stage"):
         _name = r["name"]
@@ -2949,6 +3382,44 @@ def clean_misattributed_stage_rows(db=None):
         if _dc_doomed:
             doomed.append((r["sale_date"], r["owner"],
                            r["server_id"], _name))
+            continue
+        # v6.2.67 (item 5): MOVE-PHANTOM doom. A move writes the
+        # issuer only on the DESTINATION entry's row; sibling
+        # entries of the same shared backend carry bare stamps,
+        # and the old stager staged the first-sight on a sibling
+        # stamp as an admin sale (WarWarKhaing / WittYeeCho on
+        # server 64). A staged row is a phantom when a move exists
+        # whose destination is on this row's backend AND this row's
+        # server is neither the move's source nor its destination.
+        # The original sale re-added on the source server is never
+        # doomed: its server IS from_server_id.
+        _phantom = False
+        if _srv is not None:
+            _bk_sids = _shared.get(backend_key(_srv), ())
+            for _from_sid, _to_sid in _moves_by_name.get(_name, ()):
+                if _to_sid in _bk_sids and r["server_id"] not in (
+                        _from_sid, _to_sid):
+                    _phantom = True
+                    break
+        if _phantom:
+            doomed.append((r["sale_date"], r["owner"],
+                           r["server_id"], _name))
+            continue
+        # v6.2.67 (item 5): AUDIT-PROVEN owner. When the latest
+        # audit event for this (server, name) on the sale's own day
+        # names an owner, that proof decides the row: doom it when
+        # it names someone else (YawYing: credit_paid by www93 on
+        # 2026-12-10 — her admin row is doomed), KEEP it when it
+        # names this row's owner — skipping the issuer/tag/untagged
+        # checks below, so the repair can never delete a
+        # correctly-attributed reseller row whose issuer was lost.
+        _proven = proven_owner_for_stage(
+            db, r["server_id"], _name,
+            datetime.fromisoformat(r["sale_date"]).date())
+        if _proven is not None:
+            if _proven != r["owner"]:
+                doomed.append((r["sale_date"], r["owner"],
+                               r["server_id"], _name))
             continue
         # v6.2.53 (item 3): a panel-recorded issuer OVERRIDES the
         # tag and untagged-shared rules below — a staged row under
@@ -4084,6 +4555,38 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
                     "WHERE sale_date=?", (d,))
                 db.execute("DELETE FROM sold_stage WHERE sale_date=?",
                            (d,))
+        # v6.2.67 (items 6 + 10 + dont_count clear): one-time
+        # ledger corrections, run on the first scan where their
+        # conditions hold. Each is flag-checked and failure-proof —
+        # a failure only prints to stderr and never aborts the scan
+        # (same pattern as the _fix_ledger_tag calls in
+        # ensure_schema); the flag stays unset so the next scan
+        # retries. The functions do NOT commit — this function's
+        # commit at the end books them.
+        if not db.execute(
+                "SELECT value FROM meta WHERE key="
+                "'ledger_dec10_fix_v6267'").fetchone():
+            try:
+                _fix_ledger_dec10_v6267(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.67 Dec 10 ledger fix failed: %r" % (exc,),
+                      file=sys.stderr, flush=True)
+        if not db.execute(
+                "SELECT value FROM meta WHERE key="
+                "'ledger_nainglin_dec9_v6267'").fetchone():
+            try:
+                _fix_nainglin_dec9_v6267(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.67 NaingLin Dec 9 fix failed: %r" % (exc,),
+                      file=sys.stderr, flush=True)
+        if not db.execute(
+                "SELECT value FROM meta WHERE key="
+                "'dont_count_clear_v6267'").fetchone():
+            try:
+                _clear_remedy_dont_count_v6267(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.67 dont_count clear failed: %r" % (exc,),
+                      file=sys.stderr, flush=True)
         me = current_user()["username"]
         if server_ids is None:
             db.execute("DELETE FROM sold_stage WHERE sale_date=? "
@@ -7463,7 +7966,12 @@ def api_credits_paid():
     can only mark their own credits paid; the admin can mark any.
     If the key no longer exists (deleted before payment), the sale
     cannot be staged — the request fails and the entry stays for
-    the admin to sort out by hand."""
+    the admin to sort out by hand. v6.2.67 (item 2): the paid flip
+    passes issuer=row["owner"] to note_key_created — the credit
+    record KNOWS the owner, so even a key whose issuer was lost
+    (pruned to a bare stamp before payment, e.g. YawYing) is
+    restored to its true issuer at payment, before the next scan
+    can re-stage it under admin by the untagged fallback."""
     u = current_user()
     data = request.get_json(force=True, silent=True) or {}
     try:
@@ -7494,7 +8002,8 @@ def api_credits_paid():
                                  "staged"}), 409
     now = int(time.time())
     # Flip to a sale dated the PAYMENT day (see docstring).
-    note_key_created(server_id, name, created_at=now, source="add")
+    note_key_created(server_id, name, created_at=now, source="add",
+                     issuer=row["owner"])
     db.execute("DELETE FROM panel_credits WHERE server_id=? AND name=?",
                (server_id, name))
     db.commit()
@@ -8737,6 +9246,13 @@ def _compute_overview_payload():
     # panel sale (see panel_add_owners), and which entries share each
     # backend (see backend_entry_ids).
     add_owners = panel_add_owners()
+    # v6.2.67 (item 3): names with a NON-STAMP panel_keys row
+    # (move/credit/swap) on any entry, and names with ANY panel_keys
+    # row at all — the live loop's sibling-stamp skip and the
+    # refined no-guess rule below need both (see
+    # panel_nonsale_owners / panel_row_owners).
+    nonsale_owners = panel_nonsale_owners()
+    row_owners = panel_row_owners()
     all_backend_ids = backend_entry_ids()
     # v6.2.53 (item 3): who issued / moved each panel key (see
     # panel_issuers) — the live loop and the move-out re-add below
@@ -9139,6 +9655,18 @@ def _compute_overview_payload():
                 if c["name"] not in sold_map and credit_sids_on_backend(
                         c["name"], same_backend_ids, credit_owners):
                     continue
+                # v6.2.67 (item 3): never stage from a sibling bare
+                # stamp. The same name has a non-stamp panel_keys
+                # row (add/move/credit/swap) on ANY entry of this
+                # backend, so the panel already knows this key — a
+                # move onto a sibling entry is not a fresh native
+                # sale here (WarWarKhaing: move row on 65, bare
+                # stamps on 34/64 — nothing stages on 64).
+                # Backend-scoped: the same name on a different
+                # backend is a different key.
+                if c["name"] not in sold_map and nonsale_sids_on_backend(
+                        c["name"], same_backend_ids, nonsale_owners):
+                    continue
                 created = (sold_map.get(c["name"])
                            or c.get("created_at")
                            or seen.get(c["name"]) or 0)
@@ -9207,13 +9735,29 @@ def _compute_overview_payload():
                     _row_entry = _backend_owner_entry.get(
                         (_bk, _tag_owner)) or full
                 elif len(all_backend_ids.get(backend_key(full), ())) > 1:
+                    # v6.2.67 (item 4, REFINED): no guessing on a
+                    # shared backend. Untagged + no recorded issuer
+                    # stages as admin ONLY when the panel holds NO
+                    # row for the key on ANY entry of the backend
+                    # (pure native — the Dec 4 rule, untagged =
+                    # KHP's). Any panel row at all (stamp /
+                    # issuer-less 'add' / move / credit / swap)
+                    # means the panel touched it but cannot prove
+                    # it is the admin's → stage NOTHING, and do
+                    # NOT mark it seen (another entry must still
+                    # get its own chance to prove an owner).
                     _bk = backend_key(full)
+                    _bucket_owner = shared_backend_sale_owner(
+                        _issuer, _tag_owner,
+                        bool(row_sids_on_backend(
+                            c["name"], same_backend_ids, row_owners)))
+                    if _bucket_owner is None:
+                        continue
                     if (_bk, c["name"]) in _sold_tagged_seen:
                         continue
                     _sold_tagged_seen.add((_bk, c["name"]))
-                    _bucket_owner = "admin"
                     _row_entry = _backend_owner_entry.get(
-                        (_bk, "admin")) or full
+                        (_bk, _bucket_owner)) or full
                 else:
                     _bucket_owner = full["owner"]
                     _row_entry = full
