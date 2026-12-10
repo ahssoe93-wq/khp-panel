@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.64"
+APP_VERSION = "6.2.65"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1134,16 +1134,19 @@ def ensure_schema():
                 except Exception as exc:  # noqa: BLE001
                     print("v6.2.56 Aung/Aungw fix failed: %r" % (exc,),
                           file=sys.stderr, flush=True)
-            # v6.2.64 (item 4): repair orphaned panel_keys rows
-            # (see repair_orphan_issuers) — bare 'stamp' rows whose
-            # 'add'/'move' row was pruned on a stale fetch. Runs
+            # v6.2.65 HOTFIX (was v6.2.64 item 4): repair orphaned
+            # panel_keys rows (see repair_orphan_issuers) — bare
+            # 'stamp' rows whose 'add'/'move' row was pruned on a
+            # stale fetch. v6.2.64's UPDATE...FROM repair silently
+            # failed on the live VPS (SQLite 3.31.1); this version
+            # uses pre-3.33 correlated-subquery syntax only. Runs
             # once per process (this function's _SCHEMA_HEALED
             # guard), NOT on every request; idempotent and
             # best-effort, same never-abort rule as the fixes above.
             try:
                 repair_orphan_issuers(db)
             except Exception as exc:  # noqa: BLE001
-                print("v6.2.64 orphan-issuer repair failed: %r" % (exc,),
+                print("v6.2.65 orphan-issuer repair failed: %r" % (exc,),
                       file=sys.stderr, flush=True)
             db.commit()
         finally:
@@ -2714,21 +2717,33 @@ def ensure_created_stamps(server_id, live_names):
 
 
 def repair_orphan_issuers(db):
-    """v6.2.64 (item 4): ONE-TIME startup repair of orphaned
-    panel_keys rows — bare 'stamp' rows (issuer='') whose key the
-    panel itself created or moved, but whose 'add'/'move' row was
-    pruned on a stale fetch (see ensure_created_stamps): the Dec 10
-    orphans KoEeeee__10_1_2027 / KHPDemo77__10_1_2027 (created by
-    www93 on server 65) and WarWarKhaing(9,1,2027)ထိ (moved by
-    www93 onto server 65), ~14 more on SBH-JP-PREMIUM, and any
-    others on shared servers. One set-based UPDATE: each bare stamp
-    takes source='add' / 'move' + issuer + created_at from the
-    LATEST audit_log key_created / key_moved event for its
-    (server_id, name). Rows with no audit event stay bare stamps;
-    non-stamp rows are untouched. Idempotent — a second run finds
-    no bare stamps with audit events. Best-effort: any failure
-    (e.g. a DB lock) is logged and never blocks startup. Takes the
-    caller's DB connection — it must NEVER call get_db() itself
+    """v6.2.65 HOTFIX: rewrite of the v6.2.64 (item 4) startup repair
+    of orphaned panel_keys rows — bare 'stamp' rows (issuer='')
+    whose key the panel itself created or moved, but whose
+    'add'/'move' row was pruned on a stale fetch (see
+    ensure_created_stamps): the Dec 10 orphans
+    KoEeeee__10_1_2027 / KHPDemo77__10_1_2027 (created by www93
+    on server 65) and WarWarKhaing(9,1,2027)ထိ (moved by www93
+    onto server 65), ~14 more on SBH-JP-PREMIUM, and any others
+    on shared servers. WHY REWRITTEN: v6.2.64's repair used
+    UPDATE...FROM (needs SQLite >= 3.33) plus a ROW_NUMBER()
+    window function, but the live panel VPS (Ubuntu 20.04) has
+    system libsqlite3 3.31.1 — the syntax error was swallowed by
+    the best-effort try/except, startup continued, version showed
+    6.2.64, but the three keys stayed bare 'stamp' rows. This
+    version uses ONLY pre-3.33 syntax: one set-based UPDATE with
+    correlated scalar subqueries (no UPDATE...FROM, no window
+    functions, no RETURNING, no JSON operators, no MATERIALIZED
+    CTEs) — verified by inspection, since this dev VM has SQLite
+    3.45.1 and "it works here" proves nothing about the live VPS.
+    Semantics unchanged: each bare stamp takes source='add' /
+    'move' + issuer + created_at from the LATEST audit_log
+    key_created / key_moved event for its (server_id, name).
+    Rows with no audit event stay bare stamps; non-stamp rows
+    are untouched. Idempotent — a second run finds no bare stamps
+    with audit events. Best-effort: any failure (e.g. a DB lock)
+    is logged and never blocks startup. Takes the caller's DB
+    connection — it must NEVER call get_db() itself
     (ensure_schema calls it while holding _SCHEMA_LOCK; get_db()
     would re-enter ensure_schema and deadlock).
     Sales safety (verified in code before writing this): NO read
@@ -2744,31 +2759,46 @@ def repair_orphan_issuers(db):
     only re-aligns the scan-derived row with that staged truth
     (same date / owner / server / name — the sold_stage PK
     prevents any double count)."""
+    # The latest qualifying audit event for one (server_id, name):
+    # key_created / key_moved, non-empty target, non-NULL server,
+    # excluding credit creations. Written once as a plain string
+    # (NO Python %-formatting anywhere near it — the '% — credit'
+    # literal would crash a % operator, exactly how v6.2.64's
+    # first landing died).
+    _ev_where = (
+        "action IN ('key_created', 'key_moved') "
+        "AND target != '' AND server_id IS NOT NULL "
+        "AND detail NOT LIKE '% — credit' "
+        "AND server_id = panel_keys.server_id "
+        "AND target = panel_keys.name "
+        "ORDER BY created_at DESC, id DESC LIMIT 1")
+    _ev_exists = (
+        "EXISTS (SELECT 1 FROM audit_log WHERE "
+        "action IN ('key_created', 'key_moved') "
+        "AND target != '' AND server_id IS NOT NULL "
+        "AND detail NOT LIKE '% — credit' "
+        "AND server_id = panel_keys.server_id "
+        "AND target = panel_keys.name)")
     try:
         cur = db.execute(
             "UPDATE panel_keys "
-            "SET source = CASE ev.action "
-            "WHEN 'key_created' THEN 'add' ELSE 'move' END, "
-            "issuer = ev.username, created_at = ev.created_at "
-            "FROM (SELECT server_id, target, action, username, "
-            "created_at, ROW_NUMBER() OVER (PARTITION BY server_id, "
-            "target ORDER BY created_at DESC, id DESC) AS rn "
-            "FROM audit_log "
-            "WHERE action IN ('key_created', 'key_moved') "
-            "AND target != '' AND server_id IS NOT NULL "
-            "AND detail NOT LIKE '% — credit') ev "
-            "WHERE ev.rn = 1 "
-            "AND panel_keys.server_id = ev.server_id "
-            "AND panel_keys.name = ev.target "
-            "AND panel_keys.source = 'stamp' "
-            "AND (panel_keys.issuer IS NULL OR panel_keys.issuer = '')")
+            "SET source = (SELECT CASE action "
+            "WHEN 'key_created' THEN 'add' ELSE 'move' END "
+            "FROM audit_log WHERE " + _ev_where + "), "
+            "issuer = (SELECT username FROM audit_log WHERE "
+            + _ev_where + "), "
+            "created_at = (SELECT created_at FROM audit_log WHERE "
+            + _ev_where + ") "
+            "WHERE source = 'stamp' "
+            "AND (issuer IS NULL OR issuer = '') "
+            "AND " + _ev_exists)
         db.commit()
         if cur.rowcount:
-            print("v6.2.64 orphan-issuer repair: %d panel_keys row(s) "
+            print("v6.2.65 orphan-issuer repair: %d panel_keys row(s) "
                   "re-attributed from audit_log" % cur.rowcount,
                   file=sys.stderr, flush=True)
     except Exception as exc:  # noqa: BLE001
-        print("v6.2.64 orphan-issuer repair failed: %r" % (exc,),
+        print("v6.2.65 orphan-issuer repair failed: %r" % (exc,),
               file=sys.stderr, flush=True)
 
 
