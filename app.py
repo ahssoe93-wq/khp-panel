@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.67"
+APP_VERSION = "6.2.68"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -3236,6 +3236,207 @@ def _clear_remedy_dont_count_v6267(db):
     return cur.rowcount
 
 
+def _pending_ledger_correction_targets(db):
+    """v6.2.68: (sale_date, name) pairs a pending one-time ledger
+    correction will move — a staged row for one must never be
+    deleted as "unproven" by clean_misattributed_stage_rows
+    first (v6.2.67: the repair deleted YawYing's staged admin
+    row, so the freeze had nothing to book and the Dec 10 ledger
+    fix found no frozen admin row to move). A pair is pending
+    while its meta flag is NOT set: YawYing__9_1_2027 on
+    2026-12-10 (flag ledger_yawying_dec10_v6268) and
+    NaingLin__9_3_2027 on 2026-12-10 (flag
+    ledger_nainglin_dec9_v6267 — already set live, so the pair
+    drops out once the flag is read). Pure function of the meta
+    table — no writes, no commit."""
+    _targets = set()
+    if not db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'ledger_yawying_dec10_v6268'").fetchone():
+        _targets.add(("2026-12-10", "YawYing__9_1_2027"))
+    if not db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'ledger_nainglin_dec9_v6267'").fetchone():
+        _targets.add(("2026-12-10", "NaingLin__9_3_2027"))
+    return _targets
+
+
+def _fix_yawying_dec10_v6268(db):
+    """v6.2.68: ONE-TIME correction for YawYing__9_1_2027 — the
+    gap v6.2.67 left. WWW created her on credit Dec 9 (audit:
+    key_created by www93, "— credit") and she paid Dec 10
+    03:20 UTC (audit: credit_paid by www93, 5000 Ks, sale dated
+    2026-12-10), but her panel_keys row on server 65 is
+    source='add', issuer='' — the issuer was lost before
+    payment, so the scan re-staged her under admin. v6.2.67
+    tested the repair and the ledger fix separately; their
+    combined order was never tested: inside
+    stage_and_freeze_sold the repair ran BEFORE the freeze and
+    deleted her staged admin row (unproven: issuer-less 'add'),
+    so the freeze had nothing to book, and
+    _fix_ledger_dec10_v6267 then found no frozen admin row to
+    move. v6.2.68 also moves the corrections before the repair,
+    so this fix now runs first — but it must ALSO handle the
+    live state v6.2.67 already produced (no staged row, no
+    ledger row at all), so it has three paths, in order:
+    (a) STAGED: a sold_stage row for 2026-12-10 under any owner
+    except www93 is re-owned to www93 with price_ks=5000, so
+    the freeze books it correctly — unless a www93 staged row
+    already exists for the same (date, name) on another server,
+    in which case the extra row is DELETED instead: re-owning
+    it would leave two www93 staged rows and the freeze would
+    book the sale twice (the v6.2.67 section-1c shape: www93 on
+    65 + admin on 64). Either way the sale ends up staged
+    exactly once, under www93. (b) FROZEN: a sold_ledger
+    row for 2026-12-10 under admin is deleted and re-inserted
+    under www93 with price_ks=5000 (same DELETE + INSERT OR
+    IGNORE shape as the v6.2.67 move) — likewise, if a www93
+    ledger row already exists on another server, the frozen
+    non-www93 row is just deleted, never duplicated. (c) MISSING — the live
+    case: no ledger row under any owner and no staged row, but
+    Dec 10 IS frozen (it has ledger rows) — INSERT the www93
+    row directly. (d) ALREADY: a www93 ledger row for
+    2026-12-10 already exists — no-op. (e) SKIP: Dec 10 has no
+    ledger rows at all (not frozen yet) and no staged row —
+    returns (0, "skip") WITHOUT setting the flag, so the next
+    scan retries; a www93 staged row is the same skip (the
+    freeze will book it, and the next scan resolves to
+    "already"). Guarded by the NEW meta flag
+    ledger_yawying_dec10_v6268 — the v6.2.67 flag is already
+    set live, so a new flag is mandatory. Does NOT commit —
+    the caller owns the transaction. Returns (affected,
+    action), where action is "staged" | "frozen" | "inserted" |
+    "already" | "skip". INSERT values (path c), verified from
+    the 2026-12-11 00:12 backup: server_id 65, months 1,
+    country JP, price_ks 5000 (credit_paid audit + WWW 1M
+    preset); server_name 'SBH-JP-PREMIUM' (her server's name,
+    and the sibling www93 Dec-10 row on 65, KoKo__10_1_2027,
+    carries it); protocol 'outline' (audit "Outline key" +
+    sibling row); created_at 1796872806 — HER OWN panel_keys
+    created_at on server 65, identical to the credit_paid
+    timestamp (2026-12-10 03:20:06 UTC, the payment moment)
+    and exactly the value _stage_sale_today would have staged
+    with — NOT the sibling's created_at (1796901112 is KoKo's
+    own creation time; copying it would stamp YawYing with
+    another key's time); gb 250 — her actual totalGB is
+    recorded nowhere in the backup (panel_keys has no gb
+    column, her panel_credits row is gone after payment), so
+    the WWW outline 1M preset, verified in user_presets
+    (www93|outline|1|250|5000)."""
+    if db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'ledger_yawying_dec10_v6268'").fetchone():
+        return (0, "already")
+    _name = "YawYing__9_1_2027"
+    _date = "2026-12-10"
+    # (a) STAGED: re-own any non-www93 staged row — or drop it
+    # when a www93 staged row already exists (see docstring).
+    if db.execute(
+            "SELECT 1 FROM sold_stage WHERE sale_date=? AND "
+            "owner='www93' AND name=? LIMIT 1",
+            (_date, _name)).fetchone():
+        _cur = db.execute(
+            "DELETE FROM sold_stage WHERE sale_date=? AND name=? "
+            "AND owner != 'www93'", (_date, _name))
+        _dup = True
+    else:
+        _cur = db.execute(
+            "UPDATE sold_stage SET owner='www93', price_ks=5000 "
+            "WHERE sale_date=? AND name=? AND owner != 'www93'",
+            (_date, _name))
+        _dup = False
+    if _cur.rowcount:
+        db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                   "VALUES('ledger_yawying_dec10_v6268', '1')")
+        if _dup:
+            print("v6.2.68 YawYing Dec 10 fix: %d duplicate staged "
+                  "row(s) dropped (www93 row already staged)"
+                  % _cur.rowcount, file=sys.stderr, flush=True)
+        else:
+            print("v6.2.68 YawYing Dec 10 fix: %d staged row(s) "
+                  "re-owned to www93 (5000 Ks)"
+                  % _cur.rowcount, file=sys.stderr, flush=True)
+        return (1, "staged")
+    # (b) FROZEN: move a frozen non-www93 row to www93. The
+    # brief names the admin row; any other non-www93 owner is
+    # moved the same way, so path (c)'s "no ledger row under ANY
+    # owner" precondition always holds below.
+    _yy = db.execute(
+        "SELECT sale_date, owner, server_id, name, months, country, "
+        "server_name, created_at, protocol, gb, price_ks "
+        "FROM sold_ledger WHERE sale_date=? AND owner != 'www93' "
+        "AND name=?", (_date, _name)).fetchone()
+    if _yy:
+        _has_www = db.execute(
+            "SELECT 1 FROM sold_ledger WHERE sale_date=? AND "
+            "owner='www93' AND name=? LIMIT 1",
+            (_date, _name)).fetchone()
+        db.execute(
+            "DELETE FROM sold_ledger WHERE sale_date=? AND "
+            "server_id=? AND name=?",
+            (_yy["sale_date"], _yy["server_id"], _yy["name"]))
+        if not _has_www:
+            db.execute(
+                "INSERT OR IGNORE INTO sold_ledger "
+                "(sale_date, owner, server_id, name, months, country, "
+                "server_name, created_at, protocol, gb, price_ks) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (_yy["sale_date"], "www93", _yy["server_id"],
+                 _yy["name"], _yy["months"], _yy["country"],
+                 _yy["server_name"], _yy["created_at"],
+                 _yy["protocol"], _yy["gb"], 5000))
+        db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                   "VALUES('ledger_yawying_dec10_v6268', '1')")
+        if _has_www:
+            print("v6.2.68 YawYing Dec 10 fix: frozen duplicate "
+                  "%s row dropped (www93 row already in the ledger)"
+                  % _yy["owner"], file=sys.stderr, flush=True)
+        else:
+            print("v6.2.68 YawYing Dec 10 fix: frozen %s row moved "
+                  "to www93 (5000 Ks)" % _yy["owner"],
+                  file=sys.stderr, flush=True)
+        return (1, "frozen")
+    # (d) ALREADY: a www93 ledger row exists — no-op.
+    if db.execute(
+            "SELECT 1 FROM sold_ledger WHERE sale_date=? AND "
+            "owner='www93' AND name=? LIMIT 1",
+            (_date, _name)).fetchone():
+        db.execute("INSERT OR IGNORE INTO meta(key, value) "
+                   "VALUES('ledger_yawying_dec10_v6268', '1')")
+        print("v6.2.68 YawYing Dec 10 fix: already in www93's "
+              "Dec 10 ledger — nothing to do",
+              file=sys.stderr, flush=True)
+        return (0, "already")
+    # (e) SKIP: Dec 10 not frozen yet and no staged row — retry
+    # next scan, flag NOT set. A www93 staged row is the same
+    # skip: the freeze will book it.
+    if not db.execute(
+            "SELECT 1 FROM sold_ledger WHERE sale_date=? LIMIT 1",
+            (_date,)).fetchone():
+        return (0, "skip")
+    if db.execute(
+            "SELECT 1 FROM sold_stage WHERE sale_date=? AND "
+            "owner='www93' AND name=? LIMIT 1",
+            (_date, _name)).fetchone():
+        return (0, "skip")
+    # (c) MISSING — the live case: Dec 10 is frozen, YawYing is
+    # in no ledger and no stage. INSERT her www93 row directly
+    # (values verified from the backup — see docstring).
+    db.execute(
+        "INSERT OR IGNORE INTO sold_ledger "
+        "(sale_date, owner, server_id, name, months, country, "
+        "server_name, created_at, protocol, gb, price_ks) "
+        "VALUES ('2026-12-10', 'www93', 65, "
+        "'YawYing__9_1_2027', 1, 'JP', 'SBH-JP-PREMIUM', "
+        "1796872806, 'outline', 250, 5000)")
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('ledger_yawying_dec10_v6268', '1')")
+    print("v6.2.68 YawYing Dec 10 fix: inserted missing www93 "
+          "row (server 65, 1M, JP, 5000 Ks)",
+          file=sys.stderr, flush=True)
+    return (1, "inserted")
+
+
 # v6.2.32 (item 1): the sold history starts here — FIXED. The
 # panel only started tracking per-day sales ~Nov 29-30 (the frozen
 # ledger exists from Nov 30; Nov 28-29 survive via the Nov 29
@@ -3298,6 +3499,9 @@ def clean_misattributed_stage_rows(db=None):
     shared-backend row under a non-admin); untagged rows on a
     single-owner server are never touched, and sold_ledger is never
     touched (a frozen day is FINAL — the v6.2.50 repair handles it).
+    v6.2.68: rows a pending one-time ledger correction will move
+    (see _pending_ledger_correction_targets) are never deleted —
+    the repair must not eat the correction's row first.
     The right owner's row, when staged, stays; when it isn't staged
     yet, the 23:58 recount re-stages it before the freeze. Returns
     the number of rows deleted. Does NOT commit — the caller owns the
@@ -3354,9 +3558,25 @@ def clean_misattributed_stage_rows(db=None):
             "FROM panel_moves"):
         _moves_by_name.setdefault(_r["key_name"], []).append(
             (_r["from_server_id"], _r["to_server_id"]))
+    # v6.2.68: rows a pending one-time ledger correction will move
+    # (see _pending_ledger_correction_targets) are never deleted —
+    # the repair must not eat the correction's row first (YawYing,
+    # v6.2.67: her staged admin row was deleted, so the freeze had
+    # nothing to book and the ledger fix found nothing to move).
+    _pending = _pending_ledger_correction_targets(db)
     for r in db.execute(
             "SELECT sale_date, owner, server_id, name FROM sold_stage"):
         _name = r["name"]
+        # v6.2.68: skip a staged row a pending ledger correction
+        # will move. Belt and braces: proven_owner_for_stage
+        # already keeps a www93 YawYing row on server 65 (the
+        # credit_paid audit proves www93), but a www93 row staged
+        # on a sibling entry (34/64 — the audit names only 65)
+        # would fall through to the untagged-shared rule below and
+        # be doomed, so the exemption covers every server/owner
+        # shape of the row.
+        if (r["sale_date"], _name) in _pending:
+            continue
         # v6.2.50 (items 1+2): a change / credit-tagged name is
         # never a sale, under any owner.
         if is_change_key(_name) or is_credit_tagged(_name):
@@ -4538,31 +4758,23 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
     with _SOLD_LEDGER_LOCK:
         db = get_db()
         today_iso = today.isoformat()
-        # v6.2.46: repair any misattributed staged rows BEFORE the
-        # freeze below books them into the ledger.
-        clean_misattributed_stage_rows(db)
-        if freeze:
-            for (d,) in db.execute(
-                    "SELECT DISTINCT sale_date FROM sold_stage "
-                    "WHERE sale_date < ?", (today_iso,)).fetchall():
-                db.execute(
-                    "INSERT OR IGNORE INTO sold_ledger "
-                    "(sale_date, owner, server_id, name, months, country, "
-                    "server_name, created_at, protocol, gb, price_ks) "
-                    "SELECT sale_date, owner, server_id, name, months, "
-                    "country, server_name, created_at, protocol, gb, "
-                    "price_ks FROM sold_stage "
-                    "WHERE sale_date=?", (d,))
-                db.execute("DELETE FROM sold_stage WHERE sale_date=?",
-                           (d,))
-        # v6.2.67 (items 6 + 10 + dont_count clear): one-time
-        # ledger corrections, run on the first scan where their
-        # conditions hold. Each is flag-checked and failure-proof —
-        # a failure only prints to stderr and never aborts the scan
-        # (same pattern as the _fix_ledger_tag calls in
-        # ensure_schema); the flag stays unset so the next scan
-        # retries. The functions do NOT commit — this function's
-        # commit at the end books them.
+        # v6.2.67 (items 6 + 10 + dont_count clear) + v6.2.68
+        # (YawYing): one-time ledger corrections, run on the first
+        # scan where their conditions hold. Each is flag-checked
+        # and failure-proof — a failure only prints to stderr and
+        # never aborts the scan (same pattern as the
+        # _fix_ledger_tag calls in ensure_schema); the flag stays
+        # unset so the next scan retries. The functions do NOT
+        # commit — this function's commit at the end books them.
+        # v6.2.68: the corrections run FIRST, before the repair
+        # and the freeze below. v6.2.67 ran them after the freeze,
+        # so the repair deleted YawYing's staged admin row before
+        # the Dec 10 fix could move it, and the freeze then had
+        # nothing to book. (One-scan consequence: on the first
+        # scan of a new day a day-bound fix now sees the day
+        # unfrozen and retries on the next scan — Dec 10 is
+        # already frozen live, so this does not affect the live
+        # YawYing fix.)
         if not db.execute(
                 "SELECT value FROM meta WHERE key="
                 "'ledger_dec10_fix_v6267'").fetchone():
@@ -4587,6 +4799,31 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.67 dont_count clear failed: %r" % (exc,),
                       file=sys.stderr, flush=True)
+        if not db.execute(
+                "SELECT value FROM meta WHERE key="
+                "'ledger_yawying_dec10_v6268'").fetchone():
+            try:
+                _fix_yawying_dec10_v6268(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.68 YawYing Dec 10 fix failed: %r" % (exc,),
+                      file=sys.stderr, flush=True)
+        # v6.2.46: repair any misattributed staged rows BEFORE the
+        # freeze below books them into the ledger.
+        clean_misattributed_stage_rows(db)
+        if freeze:
+            for (d,) in db.execute(
+                    "SELECT DISTINCT sale_date FROM sold_stage "
+                    "WHERE sale_date < ?", (today_iso,)).fetchall():
+                db.execute(
+                    "INSERT OR IGNORE INTO sold_ledger "
+                    "(sale_date, owner, server_id, name, months, country, "
+                    "server_name, created_at, protocol, gb, price_ks) "
+                    "SELECT sale_date, owner, server_id, name, months, "
+                    "country, server_name, created_at, protocol, gb, "
+                    "price_ks FROM sold_stage "
+                    "WHERE sale_date=?", (d,))
+                db.execute("DELETE FROM sold_stage WHERE sale_date=?",
+                           (d,))
         me = current_user()["username"]
         if server_ids is None:
             db.execute("DELETE FROM sold_stage WHERE sale_date=? "
