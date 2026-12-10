@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.72"
+APP_VERSION = "6.2.73"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -14821,13 +14821,30 @@ UPDATE_SETUP_ERROR = (
     "commands on the server first (see SPEC-v6271.md).")
 
 
+def _find_sudo():
+    """v6.2.73: locate sudo by ABSOLUTE path. The panel service runs
+    with PATH=/opt/khp-panel/.venv/bin ONLY (see the v6.2.71 design
+    note in api_panel_update), so shutil.which() — a PATH lookup —
+    can never find /usr/bin/sudo. v6.2.71 used which() and wrongly
+    reported 'sudo is not installed' on the live server at 03:00
+    even though the one-time setup was correct (the user's Termius
+    shell has a normal PATH, so `command -v sudo` worked there).
+    Absolute candidates first, PATH lookup only as a fallback."""
+    for _cand in ("/usr/bin/sudo", "/bin/sudo"):
+        if os.path.isfile(_cand) and os.access(_cand, os.X_OK):
+            return _cand
+    return shutil.which("sudo")
+
+
 def _update_helper_ready():
     """v6.2.71: pre-flight for the in-panel update — the helper must
     exist + be executable, sudo must exist, and `sudo -n <helper>
     --check` must succeed (proves the sudoers entry allows this
     exact command without a password). Returns (True, None) or
-    (False, error-message)."""
-    if shutil.which("sudo") is None:
+    (False, error-message). v6.2.73: sudo is located by _find_sudo()
+    (absolute path), never by PATH lookup alone."""
+    _sudo = _find_sudo()
+    if _sudo is None:
         return False, ("sudo is not installed on the server — run "
                        "the one-time setup first.")
     if not (os.path.exists(UPDATE_HELPER_PATH)
@@ -14835,7 +14852,7 @@ def _update_helper_ready():
         return False, UPDATE_SETUP_ERROR
     try:
         _probe = subprocess.run(
-            ["sudo", "-n", UPDATE_HELPER_PATH, "--check"],
+            [_sudo, "-n", UPDATE_HELPER_PATH, "--check"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
@@ -14880,7 +14897,10 @@ def api_panel_update():
     ready, err = _update_helper_ready()
     if not ready:
         return jsonify({"ok": False, "error": err}), 503
-    subprocess.Popen(["sudo", "-n", UPDATE_HELPER_PATH],
+    # v6.2.73: spawn via the absolute sudo path from _find_sudo() —
+    # the worker PATH cannot resolve a bare "sudo" (see above).
+    _sudo = _find_sudo()
+    subprocess.Popen([_sudo, "-n", UPDATE_HELPER_PATH],
                      stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL,
                      stdin=subprocess.DEVNULL,
