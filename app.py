@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.63"
+APP_VERSION = "6.2.64"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1134,6 +1134,17 @@ def ensure_schema():
                 except Exception as exc:  # noqa: BLE001
                     print("v6.2.56 Aung/Aungw fix failed: %r" % (exc,),
                           file=sys.stderr, flush=True)
+            # v6.2.64 (item 4): repair orphaned panel_keys rows
+            # (see repair_orphan_issuers) — bare 'stamp' rows whose
+            # 'add'/'move' row was pruned on a stale fetch. Runs
+            # once per process (this function's _SCHEMA_HEALED
+            # guard), NOT on every request; idempotent and
+            # best-effort, same never-abort rule as the fixes above.
+            try:
+                repair_orphan_issuers(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.64 orphan-issuer repair failed: %r" % (exc,),
+                      file=sys.stderr, flush=True)
             db.commit()
         finally:
             db.close()
@@ -2633,30 +2644,132 @@ def ensure_created_stamps(server_id, live_names):
     overwritten). v6.2.13: stamps carry source='stamp', NEVER 'add' —
     a stamp is an observation for the Newest sort, not a sale; with
     'add' they flooded TODAY'S SOLD KEY (770 phantom sales Nov 30).
-    Rows for names no longer live are pruned, so a direct-panel
-    rename re-stamps as newest on the next load ("re-issued" view)
-    and a deleted + recreated name is fresh. Marzban servers NEVER
-    call this — their users carry a real created_at, and a stamp here
-    would override it (api_clients prefers the panel value). Called
-    only from api_clients, after a successful fetch — the comparator
-    lives only on the server page, so the dashboard/search paths need
-    no stamps."""
+    v6.2.64 (items 1+2): (1) the prune below deletes ONLY
+    source='stamp' rows — an 'add'/'move'/'credit'/'swap' row (or a
+    NULL-source row, which predates the source column and means
+    'add') is NEVER deleted on a missed sighting: a stale fetch
+    (the 60s inbounds cache, before the api_clients live refresh)
+    used to delete the just-written row for a key created seconds
+    earlier, and the later re-stamp then orphaned it (issuer='',
+    invisible in every entry list on a shared backend). Stamp rows
+    for non-live names are still pruned (their purpose for
+    renames/deletes). (2) A NEW stamp first looks up audit_log for
+    the latest key_created / key_moved event for this (server_id,
+    name) and, when found, writes source='add' / 'move' with
+    issuer=actor and created_at=audit time instead of a bare stamp
+    — the pruned row rebuilds itself with its owner on the next
+    fetch. Credit creations audit as key_created too (detail ends
+    ' — credit'), so they are excluded — a credit is never an 'add'
+    sale until Paid flips the row itself. Names with no audit event
+    stay bare 'stamp'. Marzban servers NEVER call this — their users
+    carry a real created_at, and a stamp here would override it
+    (api_clients prefers the panel value). Called only from
+    api_clients, after a successful fetch — the comparator lives
+    only on the server page, so the dashboard/search paths need no
+    stamps."""
     db = get_db()
     now = int(time.time())
     live = set(live_names)
     existing = {r["name"] for r in db.execute(
         "SELECT name FROM panel_keys WHERE server_id=?",
         (server_id,)).fetchall()}
-    for n in live:
-        if n not in existing:
+    new_names = [n for n in live if n not in existing]
+    audit = {}
+    if new_names:
+        # v6.2.64 (item 2): one query for the new names only — the
+        # latest panel key_created / key_moved event per name.
+        # (The bulk-create audit carries no per-name target, so a
+        # bulk-created key keeps a bare stamp — see the docstring.)
+        _ph = ",".join("?" for _ in new_names)
+        for r in db.execute(
+                "SELECT target, action, username, created_at "
+                "FROM audit_log WHERE server_id=? AND target IN (" +
+                _ph + ") "
+                "AND action IN ('key_created', 'key_moved') "
+                "AND detail NOT LIKE '% — credit' "
+                "ORDER BY created_at DESC, id DESC",
+                (server_id, *new_names)).fetchall():
+            if r["target"] not in audit:
+                audit[r["target"]] = r
+    for n in new_names:
+        ev = audit.get(n)
+        if ev is not None:
+            db.execute("INSERT OR IGNORE INTO panel_keys"
+                       "(server_id, name, created_at, source, issuer) "
+                       "VALUES(?, ?, ?, ?, ?)",
+                       (server_id, n, ev["created_at"],
+                        "add" if ev["action"] == "key_created"
+                        else "move",
+                        ev["username"]))
+        else:
             db.execute("INSERT OR IGNORE INTO panel_keys"
                        "(server_id, name, created_at, source) "
                        "VALUES(?, ?, ?, 'stamp')", (server_id, n, now))
     for n in existing:
         if n not in live:
             db.execute("DELETE FROM panel_keys "
-                       "WHERE server_id=? AND name=?", (server_id, n))
+                       "WHERE server_id=? AND name=? AND source='stamp'",
+                       (server_id, n))
     db.commit()
+
+
+def repair_orphan_issuers(db):
+    """v6.2.64 (item 4): ONE-TIME startup repair of orphaned
+    panel_keys rows — bare 'stamp' rows (issuer='') whose key the
+    panel itself created or moved, but whose 'add'/'move' row was
+    pruned on a stale fetch (see ensure_created_stamps): the Dec 10
+    orphans KoEeeee__10_1_2027 / KHPDemo77__10_1_2027 (created by
+    www93 on server 65) and WarWarKhaing(9,1,2027)ထိ (moved by
+    www93 onto server 65), ~14 more on SBH-JP-PREMIUM, and any
+    others on shared servers. One set-based UPDATE: each bare stamp
+    takes source='add' / 'move' + issuer + created_at from the
+    LATEST audit_log key_created / key_moved event for its
+    (server_id, name). Rows with no audit event stay bare stamps;
+    non-stamp rows are untouched. Idempotent — a second run finds
+    no bare stamps with audit events. Best-effort: any failure
+    (e.g. a DB lock) is logged and never blocks startup. Takes the
+    caller's DB connection — it must NEVER call get_db() itself
+    (ensure_schema calls it while holding _SCHEMA_LOCK; get_db()
+    would re-enter ensure_schema and deadlock).
+    Sales safety (verified in code before writing this): NO read
+    path stages a sale merely because a panel_keys row exists —
+    sold_created_map() selects source='add' only, and the overview
+    scan's live loop dates a key from sold_map / the native
+    created_at / key_first_seen, never from panel_keys existence
+    (sold_stage is written at mutation time by _stage_sale_today
+    and by stage_and_freeze_sold from scan-derived rows; frozen
+    sold_ledger days win over live rows). So created_at IS set to
+    the audit event time (the true creation time): the sale was
+    already staged at creation under its issuer, and the repair
+    only re-aligns the scan-derived row with that staged truth
+    (same date / owner / server / name — the sold_stage PK
+    prevents any double count)."""
+    try:
+        cur = db.execute(
+            "UPDATE panel_keys "
+            "SET source = CASE ev.action "
+            "WHEN 'key_created' THEN 'add' ELSE 'move' END, "
+            "issuer = ev.username, created_at = ev.created_at "
+            "FROM (SELECT server_id, target, action, username, "
+            "created_at, ROW_NUMBER() OVER (PARTITION BY server_id, "
+            "target ORDER BY created_at DESC, id DESC) AS rn "
+            "FROM audit_log "
+            "WHERE action IN ('key_created', 'key_moved') "
+            "AND target != '' AND server_id IS NOT NULL "
+            "AND detail NOT LIKE '% — credit') ev "
+            "WHERE ev.rn = 1 "
+            "AND panel_keys.server_id = ev.server_id "
+            "AND panel_keys.name = ev.target "
+            "AND panel_keys.source = 'stamp' "
+            "AND (panel_keys.issuer IS NULL OR panel_keys.issuer = '')")
+        db.commit()
+        if cur.rowcount:
+            print("v6.2.64 orphan-issuer repair: %d panel_keys row(s) "
+                  "re-attributed from audit_log" % cur.rowcount,
+                  file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print("v6.2.64 orphan-issuer repair failed: %r" % (exc,),
+              file=sys.stderr, flush=True)
 
 
 # v6.2.32 (item 1): the sold history starts here — FIXED. The
@@ -6105,7 +6218,16 @@ def api_clients(server_id):
             # v6.1.5: ONE row per customer (email) — dual Outline+VLESS
             # customers come back as a single protocol='both' record
             # carrying both links; VLESS-only as protocol='vless'.
-            clients = client.list_merged_clients()
+            # v6.2.64: refresh=True forces a LIVE inbounds fetch —
+            # the 60s cross-request cache would otherwise serve a
+            # stale pre-create list on a Refresh right after Add,
+            # and ensure_created_stamps below would then prune the
+            # just-written 'add'/'move' row for the new key (the
+            # Dec 10 orphan bug: KoEeeee / KHPDemo77 /
+            # WarWarKhaing on server 65). Dashboard / search keep
+            # the cached path (no prune there, a 60s delay is
+            # harmless).
+            clients = client.list_merged_clients(refresh=True)
             # v6.1: one extra POST for the currently-connected list; a
             # failed read returns None and the pill is omitted (never
             # "everyone Offline"). Marzban users already carry "online"
