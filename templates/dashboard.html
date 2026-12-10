@@ -13,7 +13,7 @@
 <div id="khp-notice-box"></div>
 <div class="stats">
   <div class="stat stat-green"><b class="stat-green" id="stat-servers">–</b><span>Servers online</span></div>
-  <div class="stat stat-blue"><b class="stat-blue" id="stat-keys">–</b><span>Active keys</span></div>
+  <div class="stat stat-blue" id="stat-keys-box" role="button" tabindex="0" onclick="return openSpouseDay(event)" onkeydown="if(event.key==='Enter')openSpouseDay(event)" title="Tap to see SBH's daily sales"><b class="stat-blue" id="stat-keys">–</b><span>Active keys</span></div>
   <div class="stat stat-yellow stat-dead"><b class="stat-yellow" id="stat-expiring3">–</b><span>Expiring in 3 days</span></div>
   <div class="stat stat-red stat-tappable" id="stat-expired-box" role="button" tabindex="0" onclick="return goExpiredSection(event)" onkeydown="if(event.key==='Enter')goExpiredSection(event)" title="Tap to see expired keys"><b class="stat-red" id="stat-expired">–</b><span>Expired key</span></div>
 </div>
@@ -25,7 +25,7 @@
    servers, so resellers see only their own down servers). #}
 <div id="dash-view">
 <div class="online-row" id="online-row">
-  <div class="online-strip"><span class="os-top"><span class="dot on"></span><b id="stat-online">–</b></span><span class="os-label">users online now</span></div>
+  <div class="online-strip" id="online-strip" role="button" tabindex="0" onclick="return openOnlineView(event)" onkeydown="if(event.key==='Enter')openOnlineView(event)" title="Tap to see online users by server"><span class="os-top"><span class="dot on"></span><b id="stat-online">–</b></span><span class="os-label">users online now</span></div>
   <button type="button" class="down-strip" id="down-strip" onclick="openDownView()" aria-label="Show down servers"><span class="os-top"><span class="dot off"></span><b id="stat-down">–</b><span class="os-chev">›</span></span><span class="os-label">Down Servers</span></button>
 </div>
 {# v6.2.27 (item 9b): the 90% strip moved to Settings > STATS
@@ -67,6 +67,30 @@
   </div>
   <div class="muted small" style="margin-bottom:10px">Tap a server to open its page</div>
   <div id="down-list"></div>
+</div>
+
+{# v6.2.69: SBH's day view — opened by tapping the blue Active keys
+   tile (www93 + admin only; the tile itself is visually unchanged).
+   The card is rendered by app.js renderSpouseDay() into
+   #spouse-card, reusing the drill-in TOTAL box classes so it looks
+   exactly like photo 2: day nav + keys • mo + Back pill + money +
+   month chips. Summary only — no key names, ever. #}
+<div id="spouse-view" hidden>
+  <div id="spouse-card"></div>
+</div>
+
+{# v6.2.69: online-by-server view — opened by tapping the Users
+   Online Now strip (everyone; the strip is visually unchanged).
+   Rows render from SERVERS + OV_PER_SERVER_ONLINE; tapping a row
+   opens that server, like a down row. #}
+<div id="online-view" hidden>
+  <div class="down-view-head">
+    <button type="button" class="down-back" onclick="closeOnlineView()" aria-label="Back to dashboard">‹</button>
+    <h2>Users online now</h2>
+    <span class="down-count-badge" id="online-view-count">0</span>
+  </div>
+  <div class="muted small" style="margin-bottom:10px">Tap a server to open its page</div>
+  <div id="online-list"></div>
 </div>
 
 {# v6.2.15 (items 13/14): Messages — inbox (thread list) + 1:1
