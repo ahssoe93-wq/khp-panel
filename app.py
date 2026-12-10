@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.68"
+APP_VERSION = "6.2.69"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -9134,6 +9134,82 @@ def _admin_day_money(resp, day):
     for owner in owners:
         by_owner[owner] = _day_money(payloads.get(owner), owner)
     return {"by_owner": by_owner, "total": sum(by_owner.values())}
+
+
+# ---------------------------------------------------------------- v6.2.69: SBH sales behind WWW's blue tile
+# WWW (www93) is SBH's (sbh04's) husband — the only spouse pair.
+# The blue "Active keys" tile on WWW's dashboard opens SBH's day
+# summary (summary only, never key names). The endpoint below serves
+# it; the tile itself is wired in templates/dashboard.html +
+# static/app.js with NO visual change (no TAP label, no lime frame).
+SPOUSE_OF = {"www93": "sbh04"}
+
+
+def _spouse_day_summary(owner, day):
+    """v6.2.69: one owner's day summary from the DB only — today
+    reads sold_stage, a past day reads frozen sold_ledger. No scan:
+    the overview scan is caller-scoped (a www93 scan never sees
+    sbh04's servers), and a fresh scan per tap would be heavy. The
+    rows are the same ones the dashboard's own day view renders, so
+    a native key created moments ago reaches the stage on the next
+    scan, exactly like every dashboard number. Money is the exact UI
+    money rule: _price_for_row per row (actual price_ks wins, else
+    the owner's own per-protocol preset). Returns
+    (keys, months, money, summary) with summary = [{months, count}]
+    ascending. A pre-floor day is empty zeros (v6.2.32 rule)."""
+    if day < SOLD_HISTORY_START:
+        return 0, 0, 0, []
+    db = get_db()
+    today = today_mm_date()
+    table = "sold_stage" if day == today else "sold_ledger"
+    rows = [dict(r) for r in db.execute(
+        "SELECT months, protocol, gb, price_ks FROM %s "
+        "WHERE sale_date=? AND owner=?" % table,
+        (day.isoformat(), owner)).fetchall()]
+    presets = get_user_presets(owner)
+    money = sum(_price_for_row(owner, r, presets) for r in rows)
+    buckets = {}
+    months = 0
+    for r in rows:
+        m = r["months"]
+        buckets[m] = buckets.get(m, 0) + 1
+        months += m
+    summary = [{"months": m, "count": buckets[m]}
+               for m in sorted(buckets)]
+    return len(rows), months, money, summary
+
+
+@app.route("/api/spouse-day")
+@login_required
+def api_spouse_day():
+    """v6.2.69: SBH's day summary for WWW's blue-tile tap — summary
+    ONLY (keys / months / money / month buckets). Buyer names are
+    never sent: the response carries no buyers list and no name.
+    Caller must be www93 (spouse of sbh04) or admin; anyone else
+    gets 403. Admin may pass ?owner= (default sbh04); a non-admin
+    asking for any other owner gets 403. Date bounds match the
+    ?day= contract: future or more than 29 days back -> 400."""
+    u = current_user()
+    spouse = SPOUSE_OF.get(u["username"])
+    if u["role"] != "admin" and not spouse:
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    owner = (request.args.get("owner") or "").strip() or spouse or "sbh04"
+    if u["role"] != "admin" and owner != spouse:
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    raw_date = (request.args.get("date") or "").strip()
+    today = today_mm_date()
+    try:
+        day = (datetime.strptime(raw_date, "%Y-%m-%d").date()
+               if raw_date else today)
+    except ValueError:
+        return jsonify({"ok": False, "error": "bad date"}), 400
+    if day > today or (today - day).days > 29:
+        return jsonify({"ok": False,
+                        "error": "date out of range"}), 400
+    keys, months, money, summary = _spouse_day_summary(owner, day)
+    return jsonify({"ok": True, "date": day.isoformat(), "owner": owner,
+                    "keys": keys, "months": months, "money": money,
+                    "summary": summary})
 
 
 @app.route("/api/key-overview")
