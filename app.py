@@ -60,7 +60,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.61"
+APP_VERSION = "6.2.62"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1432,6 +1432,18 @@ def init_db():
     if not row:
         db.execute("INSERT INTO meta(key, value) VALUES('backup_token', ?)",
                    (secrets.token_hex(24),))
+    # v6.2.62 (item 4): the panel API token authenticates headless
+    # key work (Bearer auth on the key APIs — no browser session,
+    # no password in any script). Generated once, stored in meta,
+    # shown in Settings (admin only) — a restore brings the same
+    # token back because it lives in the backed-up DB. Same pattern
+    # as the backup token above; token_urlsafe(32) = 32 bytes of
+    # entropy (the backup token's token_hex(24) is 24 bytes).
+    row = db.execute("SELECT value FROM meta WHERE key='api_token'"
+                     ).fetchone()
+    if not row:
+        db.execute("INSERT INTO meta(key, value) VALUES('api_token', ?)",
+                   (secrets.token_urlsafe(32),))
     db.commit()
     migrate_legacy_admin(db)
     db.close()
@@ -4693,6 +4705,18 @@ def login_required(fn):
     def wrapper(*args, **kwargs):
         if not session.get("logged_in"):
             if request.path.startswith("/api/"):
+                # v6.2.62 (item 4): a VALID panel API token on a
+                # non-key route is out of scope, not unauthenticated
+                # — 403, so a script can tell "wrong route" from
+                # "not logged in". Any other (or no) credential is
+                # still 401, exactly as before.
+                auth = (request.headers.get("Authorization") or "")
+                tok = auth[7:].strip() \
+                    if auth.startswith("Bearer ") else ""
+                want = _api_token()
+                if tok and want and hmac.compare_digest(tok, want):
+                    return jsonify({"ok": False,
+                                    "error": "admin only"}), 403
                 return jsonify({"ok": False, "error": "login required"}), 401
             return redirect(url_for("login"))
         # v6.2.25 (W3): a login registers a panel_sessions row; a
@@ -4752,6 +4776,41 @@ def require_admin(fn):
                                 "error": "admin only"}), 403
             abort(403)
         return fn(*args, **kwargs)
+    return wrapper
+
+
+def _api_token():
+    return meta_get("api_token") or ""
+
+
+def api_token_auth(fn):
+    """v6.2.62 (item 4): key APIs accept a logged-in session (ANY
+    user — resellers keep working exactly as today, via the
+    login_required checks below) OR the panel API token
+    (Authorization: Bearer <token>). A token call acts as the
+    admin: current_user() defaults to admin with no session, so
+    _owned_server() sees every server and _audit() records the
+    calls as admin, exactly like a logged-in admin session. The
+    token is scoped to the key APIs ONLY — it is NEVER accepted on
+    admin routes (servers, users, settings, backup); those keep
+    login_required, which answers a valid API token with 403 (see
+    there). No credentials at all -> 401 (same as login_required);
+    a wrong or rotated-old token -> 403. The token value is never
+    logged, never printed, and never appears in any response other
+    than the Settings get/regenerate endpoints."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if session.get("logged_in"):
+            return login_required(fn)(*args, **kwargs)
+        auth = (request.headers.get("Authorization") or "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not token:
+            return jsonify({"ok": False, "error": "login required"}), 401
+        want = _api_token()
+        if want and hmac.compare_digest(token, want):
+            g.api_token_auth = True
+            return fn(*args, **kwargs)
+        return jsonify({"ok": False, "error": "admin only"}), 403
     return wrapper
 
 
@@ -6035,7 +6094,7 @@ def api_health():
 
 
 @app.route("/api/server/<int:server_id>/clients")
-@login_required
+@api_token_auth
 def api_clients(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -6136,16 +6195,40 @@ def api_clients(server_id):
                 _ca.get("limit") or 0, _proto, _gb,
                 server.get("owner") or "admin", _presets)
         _clients_out.append(_pc)
+    # v6.2.62 (item 1): the server page lists ONLY this entry's
+    # owner's keys — the Dec 7 two-part attribution (see
+    # _list_key_owner): a panel-issued key belongs to its issuer
+    # (panel_keys.issuer wins — 'add' rows, plus 'move' rows, whose
+    # issuer rode along to the destination entry), a native key to
+    # its name tag, untagged on a shared backend to admin. Shared
+    # backends are resolved live via backend_key (never a hardcoded
+    # server list), so any future shared server follows the same
+    # rule. The TOTAL count (all owners' keys on this backend) is
+    # still returned, and each listed client carries its owner.
+    _entry_owner = server.get("owner") or "admin"
+    _issuers = panel_issuers("add")
+    for _k, _v in panel_issuers("move").items():
+        _issuers.setdefault(_k, _v)
+    _all_backend_ids = backend_entry_ids()
+    _total_clients = len(_clients_out)
+    _owned_out = []
+    for _pc in _clients_out:
+        _pc["owner"] = _list_key_owner(_pc["name"], server, _issuers,
+                                       _all_backend_ids)
+        if _pc["owner"] == _entry_owner:
+            _owned_out.append(_pc)
     return jsonify({"ok": True, "server": server["name"],
                     "vless": vless_info,
+                    "owner": _entry_owner,
+                    "total_clients": _total_clients,
                     # v6.2.8 (item 4): the panel's own created_at wins;
                     # otherwise the server's own (Marzban users carry
                     # created_at; 3X-UI clients have none, so 0).
-                    "clients": _clients_out})
+                    "clients": _owned_out})
 
 
 @app.route("/api/server/<int:server_id>/link/<path:name>")
-@login_required
+@api_token_auth
 def api_link(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -6177,7 +6260,7 @@ def _parse_expiry_time(data):
 
 
 @app.route("/api/server/<int:server_id>/add-key", methods=["POST"])
-@login_required
+@api_token_auth
 def api_add_key(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -6365,7 +6448,7 @@ def api_add_key(server_id):
 
 
 @app.route("/api/server/<int:server_id>/delete-key", methods=["POST"])
-@login_required
+@api_token_auth
 def api_delete_key(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -6723,7 +6806,7 @@ def _merged_links(client, rec):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/renew",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_renew_key(server_id, name):
     """Renew +1..+6 months: new expiry = old expiry + 30..180 days.
     The key is RENAMED to the new date (the name encodes the expiry) and
@@ -6776,7 +6859,7 @@ def api_renew_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/swap",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_swap_key(server_id, name):
     """Swap: DELETE the old client first, then create a fresh one with the
     SAME name / expiry / GB but a fresh password. Used when a key does not
@@ -6820,7 +6903,7 @@ def api_swap_key(server_id, name):
 # ---------------------------------------------------------------- v6.2.22 (W2, items 2+4): change server + moved keys
 @app.route("/api/server/<int:server_id>/clients/<path:name>/move",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_move_key(server_id, name):
     """Change Server: move a key to another server the caller owns.
     The old key is DELETED and a new one is created on the target
@@ -7277,9 +7360,36 @@ def api_credits_paid():
                     "paid_date": today_mm_date().isoformat()})
 
 
+@app.route("/api/check-keys")
+@login_required
+def api_check_keys():
+    """v6.2.62 (W4, item 5): CHECK KEYS from its own FAST feed —
+    the same check_keys / check_keys_by_owner the overview scan
+    computes with check_key_issues, read off the warm 60s overview
+    cache (_overview_cache_entry: per-viewer keying, patched to the
+    current mutation sequence) — NO backend scan, so this answers
+    in milliseconds even while a full 62-server scan is still
+    running. When the cache is cold (no overview has ever landed
+    for this viewer) it answers {loading: true} with no data and
+    triggers NO scan: the dashboard keeps its last-known bars (or
+    the loading state) instead of blanking or showing a fake 0.
+    Same shapes as the /api/key-overview fields, so the frontend
+    applies them with one shared applyCheckKeys."""
+    ent = _overview_cache_entry()
+    if not ent:
+        return jsonify({"ok": True, "loading": True,
+                        "check_keys": None,
+                        "check_keys_by_owner": None})
+    main = ent[1] or {}
+    return jsonify({"ok": True, "loading": False,
+                    "check_keys": main.get("check_keys"),
+                    "check_keys_by_owner":
+                        main.get("check_keys_by_owner")})
+
+
 @app.route("/api/server/<int:server_id>/clients/<path:name>/toggle",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_toggle_key(server_id, name):
     """Disable / enable a key. Body: {"enable": true/false}."""
     server, err = _key_action_server(server_id)
@@ -7304,7 +7414,7 @@ def api_toggle_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/gb",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_gb_key(server_id, name):
     """Change a key's GB limit. Body: {"gb": 400|500|1000|1500}."""
     server, err = _key_action_server(server_id)
@@ -7335,7 +7445,7 @@ def api_gb_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/edit",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_edit_key(server_id, name):
     """Edit a key (v3): custom GB limit and/or expiry date. Body:
     {"gb": <GB number, optional>, "expiry_date": "YYYY-MM-DD", optional,
@@ -7608,7 +7718,7 @@ def _parse_vless_link(q):
 
 
 @app.route("/api/search")
-@login_required
+@api_token_auth
 def api_search():
     q_raw = (request.args.get("q") or "").strip()
     if len(q_raw) < 2:
@@ -7717,7 +7827,7 @@ def api_search():
 
 
 @app.route("/api/server/<int:server_id>/match-link", methods=["POST"])
-@login_required
+@api_token_auth
 def api_match_link(server_id):
     # v6.2.25 (item i): the server page's pasted-WHOLE-link search.
     # The browser payload (public_client) deliberately omits
@@ -9481,7 +9591,7 @@ def _compute_overview_payload():
 
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/last-online")
-@login_required
+@api_token_auth
 def api_client_last_online(server_id, name):
     """v6.2.29 (W1, item 6): last time this key was online, on TAP
     only (never with the key list or the dashboard). 3X-UI: POST
@@ -9504,7 +9614,7 @@ def api_client_last_online(server_id, name):
 
 
 @app.route("/api/server/<int:server_id>/test", methods=["POST"])
-@login_required
+@api_token_auth
 def api_test(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -9521,7 +9631,7 @@ def api_test(server_id):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/diagnose",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_diagnose_key(server_id, name):
     """v6.2.25 (item bb1) Key Doctor: one tap diagnoses a key, in
     order — (1) panel reachability for this server, (2) the client
@@ -9779,7 +9889,7 @@ def api_delete_server(server_id):
 
 # ---------------------------------------------------------------- VLESS (v6, 3X-UI only)
 @app.route("/api/server/<int:server_id>/vless-clients")
-@login_required
+@api_token_auth
 def api_vless_clients(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -9807,7 +9917,7 @@ def api_vless_clients(server_id):
 
 
 @app.route("/api/server/<int:server_id>/vless-link/<path:name>")
-@login_required
+@api_token_auth
 def api_vless_link(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -9827,7 +9937,7 @@ def api_vless_link(server_id, name):
 
 
 @app.route("/api/server/<int:server_id>/subscription-link/<path:name>")
-@login_required
+@api_token_auth
 def api_subscription_link(server_id, name):
     """v6.2.6: the client's SUBSCRIPTION link — what 3xui shows in its
     Sub-info dialog — not the ss:///vless:// key links, which already
@@ -9850,7 +9960,7 @@ def api_subscription_link(server_id, name):
 
 
 @app.route("/api/server/<int:server_id>/add-vless-key", methods=["POST"])
-@login_required
+@api_token_auth
 def api_add_vless_key(server_id):
     """Create a VLESS key: the SAME UUID on every vless inbound.
     Same name/GB/date rules as the Outline add-key route."""
@@ -10027,7 +10137,7 @@ def api_add_vless_key(server_id):
 
 # ---------------------------------------------------------------- v6.1 bulk keys
 @app.route("/api/server/<int:server_id>/bulk-add-key", methods=["POST"])
-@login_required
+@api_token_auth
 def api_bulk_add_key(server_id):
     """Create N keys at once: {base}-{i}___DD_MM_YYYY, i = 1..N.
     The GB comes from the SERVER OWNER's preset tier for the chosen
@@ -10147,8 +10257,47 @@ def api_bulk_add_key(server_id):
                     "limit": total_bytes})
 
 
+def _bulk_delete_present(client, server_type, proto, name):
+    """True if the key is still on the panel (the side being deleted),
+    False if it is gone, None if the lookup itself failed (unknown —
+    the caller then trusts the delete call, which raises on failure).
+    v6.2.62 (W2, item 8): the bulk delete VERIFIES every key instead
+    of trusting a silent panel call."""
+    try:
+        if server_type == "marzban":
+            return client.get_user(name) is not None
+        if proto == "vless":
+            return client.get_vless_client(name) is not None
+        if proto == "both":
+            return client.get_merged_client(name) is not None
+        return client.get_client(name) is not None
+    except Exception:
+        return None
+
+
+def _bulk_delete_exact_name(client, server_type, name):
+    """The panel's exact stored spelling of `name` (case-insensitive
+    match), or `name` unchanged. v6.2.62 (W2, item 8): a Marzban
+    delete used to fail outright on a name-case mismatch while the
+    key survived — deleting under the panel's own spelling fixes it.
+    Only called when the exact lookup missed, so the common path
+    pays no extra list fetch."""
+    try:
+        if server_type == "marzban":
+            names = [u.get("name") for u in client.list_users()]
+        else:
+            names = [c.get("name")
+                     for c in client.list_merged_clients()]
+    except Exception:
+        return name
+    for n in names or []:
+        if n and n.lower() == name.lower():
+            return n
+    return name
+
+
 @app.route("/api/server/<int:server_id>/bulk-delete-key", methods=["POST"])
-@login_required
+@api_token_auth
 def api_bulk_delete_key(server_id):
     """Delete several keys at once. Body: {"items": [{"name": ...,
     "protocol": "outline"|"vless"|"both"}]} (protocol defaults to
@@ -10178,16 +10327,52 @@ def api_bulk_delete_key(server_id):
         if not name:
             failed.append({"name": name, "error": "empty name"})
             continue
-        try:
+
+        def _do_delete(nm):
             if server["type"] == "marzban":
-                client.delete_user(name)
+                client.delete_user(nm)
             elif proto == "vless":
-                client.delete_vless_client(name)
+                client.delete_vless_client(nm)
             elif proto == "both":
-                client.delete_merged_client(name)
+                client.delete_merged_client(nm)
             else:
-                client.delete_client(name)
-            note_key_deleted(server_id, name)
+                client.delete_client(nm)
+
+        try:
+            # v6.2.62 (W2, item 8): verify, don't trust. A key that
+            # is already gone (deleted elsewhere, or a panel that
+            # 404s the name) counts as deleted — unless it is there
+            # under a different spelling (Marzban name mismatch),
+            # in which case delete under the panel's own spelling.
+            exact = name
+            if _bulk_delete_present(client, server["type"], proto,
+                                    name) is False:
+                exact = _bulk_delete_exact_name(client, server["type"],
+                                                name)
+                if exact == name:
+                    note_key_deleted(server_id, name)
+                    deleted.append(name)
+                    continue
+            _do_delete(exact)
+            # The delete call returned without raising — check the
+            # key is REALLY gone. A silent panel no-op used to be
+            # reported as deleted, and the row then resurrected on
+            # the next scan. One retry, then an honest failure
+            # naming the key.
+            still = _bulk_delete_present(client, server["type"], proto,
+                                         exact)
+            if still is True:
+                try:
+                    _do_delete(exact)
+                except Exception:
+                    pass
+                still = _bulk_delete_present(client, server["type"],
+                                             proto, exact)
+            if still is True:
+                failed.append({"name": name,
+                               "error": "still on panel after delete"})
+                continue
+            note_key_deleted(server_id, exact)
             deleted.append(name)
         except Exception as exc:  # noqa: BLE001
             failed.append({"name": name, "error": str(exc)[:120]})
@@ -10198,7 +10383,7 @@ def api_bulk_delete_key(server_id):
 
 
 @app.route("/api/server/<int:server_id>/bulk-renew-key", methods=["POST"])
-@login_required
+@api_token_auth
 def api_bulk_renew_key(server_id):
     """v6.1.3: renew several EXPIRING keys at once. Body:
     {"items": [{"name": ..., "protocol": "outline"|"vless"|"both"}],
@@ -10268,7 +10453,7 @@ def api_bulk_renew_key(server_id):
 
 
 @app.route("/api/server/<int:server_id>/export")
-@login_required
+@api_token_auth
 def api_export_server(server_id):
     """v6.1.3: download ALL keys on one server as CSV (backup).
     Columns: name, link, vless_link, expiry, gb_limit, used_gb,
@@ -10327,7 +10512,7 @@ def api_export_server(server_id):
 
 
 @app.route("/api/server/<int:server_id>/delete-vless-key", methods=["POST"])
-@login_required
+@api_token_auth
 def api_delete_vless_key(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -10363,7 +10548,7 @@ def _vless_action_response(name, rec, links):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/renew",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_renew_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -10393,7 +10578,7 @@ def api_renew_vless_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/swap",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_swap_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -10417,7 +10602,7 @@ def api_swap_vless_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/toggle",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_toggle_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -10437,7 +10622,7 @@ def api_toggle_vless_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/gb",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_gb_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -10465,7 +10650,7 @@ def api_gb_vless_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/edit",
            methods=["POST"])
-@login_required
+@api_token_auth
 def api_edit_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -13281,6 +13466,31 @@ def api_backup_regenerate_token():
     # itself out from under the nightly job by accident).
     token = secrets.token_hex(24)
     meta_set("backup_token", token)
+    return jsonify({"ok": True, "token": token})
+
+
+@app.route("/api/api-token")
+@login_required
+@require_admin
+def api_api_token():
+    # v6.2.62 (item 4): the current panel API token, for the
+    # Settings page. Session admin ONLY — never token auth, and
+    # never via the backup endpoints, so neither the backup token
+    # nor the API token itself can read it back.
+    return jsonify({"ok": True, "token": _api_token()})
+
+
+@app.route("/api/api-token/regenerate", methods=["POST"])
+@login_required
+@require_admin
+def api_api_token_regenerate():
+    # v6.2.62 (item 4): rotate the panel API token. Session admin
+    # only (never token auth — a token must not rotate itself out
+    # from under the sales loop by accident). The old token stops
+    # working at once; the new one is returned here and shown in
+    # Settings — copy it to the headless job that uses it.
+    token = secrets.token_urlsafe(32)
+    meta_set("api_token", token)
     return jsonify({"ok": True, "token": token})
 
 
