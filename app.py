@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.71"
+APP_VERSION = "6.2.72"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -9364,6 +9364,11 @@ def _admin_day_money(resp, day):
 # summary (summary only, never key names). The endpoint below serves
 # it; the tile itself is wired in templates/dashboard.html +
 # static/app.js with NO visual change (no TAP label, no lime frame).
+# v6.2.72: WWW ONLY — the admin's own blue tile must NOT open the
+# spouse view (user order 2026-12-11 02:44: "WWW အတွက်ပဲလေ"). The
+# admin already sees every reseller's numbers in the channel boxes,
+# so the admin needs no spouse view; the admin's tile behaves as it
+# did before v6.2.69 (no tap action).
 SPOUSE_OF = {"www93": "sbh04"}
 
 
@@ -9407,16 +9412,20 @@ def api_spouse_day():
     """v6.2.69: SBH's day summary for WWW's blue-tile tap — summary
     ONLY (keys / months / money / month buckets). Buyer names are
     never sent: the response carries no buyers list and no name.
-    Caller must be www93 (spouse of sbh04) or admin; anyone else
-    gets 403. Admin may pass ?owner= (default sbh04); a non-admin
-    asking for any other owner gets 403. Date bounds match the
-    ?day= contract: future or more than 29 days back -> 400."""
+    v6.2.72: WWW ONLY — caller must be www93 (spouse of sbh04), per
+    the user's order 2026-12-11 02:44 ("WWW အတွက်ပဲလေ"). The admin
+    gets 403 too: the admin's own blue tile must not open this view,
+    and the admin already sees every reseller's numbers in the
+    channel boxes. A ?owner= that differs from the caller's spouse
+    is still 403. Date bounds match the ?day= contract: future or
+    more than 29 days back -> 400."""
     u = current_user()
     spouse = SPOUSE_OF.get(u["username"])
-    if u["role"] != "admin" and not spouse:
+    if not spouse:
         return jsonify({"ok": False, "error": "forbidden"}), 403
-    owner = (request.args.get("owner") or "").strip() or spouse or "sbh04"
-    if u["role"] != "admin" and owner != spouse:
+    owner = spouse
+    _req_owner = (request.args.get("owner") or "").strip()
+    if _req_owner and _req_owner != spouse:
         return jsonify({"ok": False, "error": "forbidden"}), 403
     raw_date = (request.args.get("date") or "").strip()
     today = today_mm_date()
