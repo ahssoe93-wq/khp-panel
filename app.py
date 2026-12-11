@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.81"
+APP_VERSION = "6.2.82"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2660,7 +2660,13 @@ def sale_bucket_owner(issuer, tag_owner, entry_owner,
         # '' = conflicting sales records -> uncertain (ask).
         return sales_owner or None
     owners = set(backend_owners or ())
-    if len(owners) <= 1:
+    if len(owners) == 1:
+        # The backend's ONE real owner (v6.2.82: the scanned
+        # entry may be a khp77777 test clone of that owner's
+        # entry — the key still belongs to the real owner,
+        # never to the clone's owner).
+        return next(iter(owners))
+    if not owners:
         return entry_owner
     if has_nonstamp_record:
         return None
@@ -3072,16 +3078,57 @@ def backend_entry_ids():
     return groups
 
 
+def khp77777_clone_entry_ids(db=None):
+    """v6.2.82: server ids of the khp77777 TEST-CLONE entries
+    created by _seed_khp77777_all_servers_v6281 (recorded in
+    meta 'khp77777_all_servers_v6281_entries'). Those parallel
+    entries exist so @KHP77777 can test as a reseller on every
+    admin backend — they must NOT turn admin's own backends
+    into shared backends for attribution: v6.2.81 did exactly
+    that, and the v6.2.75 hard rule then read untagged native
+    keys on admin's own 12 servers (KYan on PRE5S, SawMoeYan
+    on PRE2J, Dec 11) as genuinely uncertain and dropped them
+    from his sales list. Keys with recorded issuer=khp77777
+    are unaffected (issuer wins before backend owners are
+    consulted). His v6.2.78 TH157-OUTLINE entry is NOT a
+    v6.2.81 clone and is not in the list; TH157 stays shared
+    either way. Absent/bad meta -> empty set (no clones known,
+    behavior exactly as before). Index-based row access so
+    both tuple and sqlite3.Row connections work."""
+    db = db or get_db()
+    try:
+        row = db.execute(
+            "SELECT value FROM meta WHERE "
+            "key='khp77777_all_servers_v6281_entries'"
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - no meta table yet
+        return set()
+    if not row:
+        return set()
+    try:
+        return {int(i) for i in json.loads(row[0] or "[]")}
+    except (TypeError, ValueError):
+        return set()
+
+
 def backend_owners_map(db=None):
     """v6.2.75: backend_key -> {owners with an entry on it},
     across ALL servers (same all-entries scope as
     backend_entry_ids — a reseller caller must still see that a
     backend is shared, or the hard rule would read their entry
-    as single-owner)."""
+    as single-owner). v6.2.82: khp77777 test-clone entries do
+    not count as a backend owner here (see
+    khp77777_clone_entry_ids) — admin's own backends stay
+    single-owner admin for attribution, while a key he issues
+    still books under khp77777 via its recorded issuer."""
     db = db or get_db()
+    clones = khp77777_clone_entry_ids(db)
     groups = {}
     for r in db.execute(
-            "SELECT type, base_url, panel_path, owner FROM servers"):
+            "SELECT id, type, base_url, panel_path, owner "
+            "FROM servers"):
+        if r["id"] in clones:
+            continue
         groups.setdefault(backend_key(dict(r)), set()).add(r["owner"])
     return groups
 
@@ -4048,6 +4095,11 @@ def _pending_ledger_correction_targets(db):
             "SELECT value FROM meta WHERE key="
             "'bhone_mintikyi_dec11_v6275'").fetchone():
         _targets.add(("2026-12-11", "11-1-2027-BhoneMinTiKyi"))
+    if not db.execute(
+            "SELECT value FROM meta WHERE "
+            "key='kyan_sawmoeyan_dec11_v6282'").fetchone():
+        _targets.add(("2026-12-11", "KYan__11_3_2027"))
+        _targets.add(("2026-12-11", "SawMoeYan__11_1_2027"))
     return _targets
 
 
@@ -4085,6 +4137,94 @@ def _fix_kyan_paid_date_v6270(db):
                "VALUES('paid_date_kyan_dec11_v6270', '1')")
     print("v6.2.70 KYan paid-date fix: marker set (paid 2026-12-10, "
           "issued 2026-12-11)", file=sys.stderr, flush=True)
+
+
+def _fix_kyan_sawmoeyan_dec11_v6282(db):
+    """v6.2.82: ONE-TIME correction restoring KYan__11_3_2027
+    (entry 7 PRE5S, SG 3M) and SawMoeYan__11_1_2027 (entry 9
+    PRE2J, JP 1M) to the Dec 11 ADMIN sales list. Both were
+    native-issued on admin's own servers in the first hour of
+    Dec 11 and staged correctly, until v6.2.81's khp77777
+    test clones made those backends read as shared and the
+    hard rule dropped both rows as uncertain (Dec 11 admin
+    showed 17 of the real 19). The clone fix re-stages them
+    naturally on a same-day scan; this correction covers an
+    install after midnight, when Dec 11 is already frozen and
+    the live scan can no longer stage that day. For each key:
+    an existing Dec 11 row under admin is left exactly as is;
+    a row under another owner is re-owned to admin; no row at
+    all inserts one (stage — the freeze in the same scan
+    books it if Dec 11 already passed; ledger directly when
+    Dec 11 rows already froze). price_ks stays 0 (UI fills
+    admin's preset: 3M 10,000 / 1M 4,000 — never hardcoded);
+    KYan keeps his Dec 10 paid_date note. Flag
+    kyan_sawmoeyan_dec11_v6282 sets only when both rows stand
+    under admin; missing entries 7/9 retry next scan. Never
+    touches any other row or day. Does NOT commit."""
+    _targets = (
+        # server_id, name, months, country, paid_date,
+        # fallback created_at (panel row times Dec 11)
+        (7, "KYan__11_3_2027", 3, "SG", "2026-12-10",
+         int(datetime(2026, 12, 11, 0, 30,
+                      tzinfo=MM).timestamp())),
+        (9, "SawMoeYan__11_1_2027", 1, "JP", None,
+         int(datetime(2026, 12, 11, 0, 37,
+                      tzinfo=MM).timestamp())),
+    )
+    _done = True
+    for _sid, _name, _months, _cc, _paid, _created in _targets:
+        _srv = db.execute(
+            "SELECT name, country FROM servers WHERE id=?",
+            (_sid,)).fetchone()
+        if _srv is None:
+            _done = False
+            continue
+        _found = False
+        for _tbl in ("sold_stage", "sold_ledger"):
+            _row = db.execute(
+                "SELECT owner FROM %s WHERE sale_date="
+                "'2026-12-11' AND name=? LIMIT 1" % _tbl,
+                (_name,)).fetchone()
+            if _row is None:
+                continue
+            _found = True
+            if _row[0] != "admin":
+                db.execute(
+                    "UPDATE %s SET owner='admin' WHERE "
+                    "sale_date='2026-12-11' AND name=?" % _tbl,
+                    (_name,))
+            if _paid:
+                db.execute(
+                    "UPDATE %s SET paid_date=? WHERE "
+                    "sale_date='2026-12-11' AND name=? AND "
+                    "(paid_date IS NULL OR paid_date='')"
+                    % _tbl, (_paid, _name))
+        if _found:
+            continue
+        _stamp = db.execute(
+            "SELECT created_at FROM panel_keys WHERE "
+            "server_id=? AND name=?", (_sid, _name)).fetchone()
+        if _stamp and _stamp[0]:
+            _created = _stamp[0]
+        _frozen = db.execute(
+            "SELECT 1 FROM sold_ledger WHERE "
+            "sale_date='2026-12-11' LIMIT 1").fetchone()
+        _tbl = "sold_ledger" if _frozen else "sold_stage"
+        db.execute(
+            "INSERT OR IGNORE INTO %s(sale_date, owner, "
+            "server_id, name, months, country, server_name, "
+            "created_at, protocol, gb, price_ks, paid_date) "
+            "VALUES('2026-12-11', 'admin', ?, ?, ?, ?, ?, ?, "
+            "'outline', NULL, 0, ?)" % _tbl,
+            (_sid, _name, _months, _srv[1] or _cc, _srv[0],
+             _created, _paid))
+    if _done:
+        db.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES"
+            "('kyan_sawmoeyan_dec11_v6282', '1')")
+        print("v6.2.82 KYan/SawMoeYan fix: Dec 11 admin rows "
+              "restored", file=sys.stderr, flush=True)
+    return _done
 
 
 def _fix_bhone_mintikyi_dec11_v6275(db):
@@ -4770,10 +4910,16 @@ def clean_misattributed_stage_rows(db=None):
         _servers[_r[0]] = dict(_r)
     _shared = {}
     _backend_owners = {}
+    # v6.2.82: khp77777 test clones never make a backend
+    # shared for attribution (see khp77777_clone_entry_ids) —
+    # without this the repair doomed KYan/SawMoeYan's Dec 11
+    # admin stage rows as "uncertain" on admin's own servers.
+    _clones = khp77777_clone_entry_ids(db)
     for _sid, _s in _servers.items():
         _shared.setdefault(backend_key(_s), set()).add(_sid)
-        _backend_owners.setdefault(
-            backend_key(_s), set()).add(_s["owner"])
+        if _sid not in _clones:
+            _backend_owners.setdefault(
+                backend_key(_s), set()).add(_s["owner"])
     # v6.2.75: non-stamp panel records per (server, name) and the
     # unassigned state, for the hard-rule check at the end.
     _nonstamp = {(r[0], r[1]) for r in db.execute(
@@ -6142,6 +6288,14 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
                 _fix_kohein_kohein_v6276(db)
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.76 KOHEIN_KOHEIN fix failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
+        if not db.execute(
+                "SELECT value FROM meta WHERE "
+                "key='kyan_sawmoeyan_dec11_v6282'").fetchone():
+            try:
+                _fix_kyan_sawmoeyan_dec11_v6282(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.82 KYan/SawMoeYan fix failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
         # v6.2.76: heal blank-issuer move/swap/credit rows from
         # audit/credit proof before the repair judges staged
