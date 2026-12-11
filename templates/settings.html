@@ -15,6 +15,8 @@
     <button type="button" class="set-menu-btn set-m-users" onclick="openSettingsSection('users')">RESELLERS <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-adduser" onclick="openSettingsSection('add-reseller')">ADD A RESELLER <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-backup" onclick="openSettingsSection('backup')">BACKUP AND CLEAN UP <span>›</span></button>
+    {# v6.2.74: Telegram Admin Bot — bot token + Telegram user links. #}
+    <button type="button" class="set-menu-btn set-m-bot" onclick="openSettingsSection('bot')">TELEGRAM BOT <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-import" onclick="openSettingsSection('import')">IMPORT SERVER IN BULK <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-security" onclick="openSettingsSection('security')">SECURITY <span>›</span></button>
     {# v6.2.25 (W4, r) — BEGIN W4 BLOCK: KHP notice.
@@ -132,6 +134,40 @@
       <button class="btn ghost" onclick="copyText(document.getElementById('api-token').value, 'Token copied')">Copy</button>
       <button class="btn ghost" onclick="regenApiToken(this)">New token</button>
     </div>
+  </div>
+</div>
+
+{# v6.2.74: Telegram Admin Bot — its own token + the Telegram ->
+   panel-user links. The bot talks to the panel with the bot token
+   only (never the panel API token); a Telegram user can act only
+   as the panel user they are linked to below. Pending rows came
+   from the bot (/start) and do nothing until approved here. #}
+<div id="set-sec-bot" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec">Telegram Bot</h2>
+  <div class="card">
+    <p class="muted small">The Telegram Admin Bot uses this token to talk to the panel. Keep it private — copy it into the bot's settings only. A new token stops the old one at once.</p>
+    <label>Bot token (for the Telegram Admin Bot — keep it private)</label>
+    <div class="row">
+      <input id="bot-token" readonly style="flex:1">
+      <button class="btn ghost" onclick="copyText(document.getElementById('bot-token').value, 'Token copied')">Copy</button>
+      <button class="btn ghost" onclick="regenBotToken(this)">New token</button>
+    </div>
+  </div>
+  <div class="card">
+    <h3 style="margin-bottom:4px">Telegram users</h3>
+    <p class="muted small">Who may use the bot, and as which panel user. A pending user cannot do anything until you approve them — tap Approve and enter their panel username.</p>
+    <div id="tg-mapping-list"><div class="spin">Loading…</div></div>
+    <div style="height:12px"></div>
+    <label>Telegram username (without @)</label>
+    <input id="tg-map-username" placeholder="e.g. www461" autocapitalize="off" autocomplete="off">
+    <label>Telegram ID (number, optional)</label>
+    <input id="tg-map-id" placeholder="e.g. 123456789" inputmode="numeric" autocomplete="off">
+    <label>Panel user</label>
+    <input id="tg-map-panel" placeholder="e.g. www93" autocapitalize="off" autocomplete="off">
+    <div style="height:10px"></div>
+    <button class="btn block" onclick="addTgMapping()">Add link</button>
+    <div class="muted small" id="tg-map-msg" style="margin-top:8px"></div>
   </div>
 </div>
 
