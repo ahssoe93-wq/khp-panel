@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.75"
+APP_VERSION = "6.2.76"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1214,6 +1214,15 @@ def ensure_schema():
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.65 orphan-issuer repair failed: %r" % (exc,),
                       file=sys.stderr, flush=True)
+            # v6.2.76: KOHEIN_KOHEIN personal-key stamp — runs
+            # here (first DB use per process) so it lands BEFORE
+            # the first overview scan builds its issuer maps and
+            # the backfill could record it as uncertain.
+            try:
+                _fix_kohein_kohein_v6276(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.76 KOHEIN_KOHEIN fix failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
             db.commit()
         finally:
             db.close()
@@ -1788,6 +1797,20 @@ def note_key_created(server_id, name, created_at=None, source="add",
     db.commit()
 
 
+def _issuer_or_actor(server_id, name, actor):
+    """v6.2.76: the recorded issuer when one exists, else the
+    acting user — swap/move paths must never leave a blank
+    issuer (a blank-issuer non-stamp row on a shared backend
+    buckets uncertain and vanishes from every entry list:
+    KoKyawHtet, moved natively-issued TH-XI -> TH157 by the API
+    token 2026-12-11, issuer='' on the destination row)."""
+    row = get_db().execute(
+        "SELECT COALESCE(issuer, '') FROM panel_keys "
+        "WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    return (row[0] if row else "") or actor
+
+
 def note_key_edited(server_id, name, issuer, actual_price_ks):
     """v6.2.53 (item 2): record an Edit's editor + final price on the
     panel record WITHOUT fabricating a sale. An existing row keeps its
@@ -2060,7 +2083,8 @@ def _with_carried(c, move_row):
 
 
 def _list_key_owner(name, entry, issuer_map, all_backend_ids,
-                    backend_owners=None, unassigned_map=None):
+                    backend_owners=None, unassigned_map=None,
+                    proof_map=None, credit_map=None):
     """v6.2.57 (item 3): which owner a LIVE key belongs to in the
     key-overview lists (expired / expiring / low_gb) — the SAME
     rule as the sold rows. v6.2.75: that rule is now the hard
@@ -2069,19 +2093,36 @@ def _list_key_owner(name, entry, issuer_map, all_backend_ids,
     never admin's; a genuinely uncertain shared-backend key
     buckets as 'unassigned' (in nobody's list, matching the
     unassigned sales list) instead of being dumped into admin.
-    An admin-assigned unassigned key buckets to its chosen
-    owner. backend_owners maps backend_key -> owner set (all
-    entries, not just visible); when a caller cannot supply it,
-    the visible entries' owners are unknown, so a shared
-    backend reads as uncertain rather than admin."""
+    v6.2.76: sales-record proof sits between tag and the
+    untagged rule — a key whose frozen/staged sale row on this
+    backend names an owner buckets to that owner (the Dec 10
+    native TH157 sales show in admin entry 70's list again);
+    conflicting records bucket 'unassigned'. An admin-assigned
+    unassigned key buckets to its chosen owner. backend_owners
+    maps backend_key -> owner set (all entries, not just
+    visible); when a caller cannot supply it, the visible
+    entries' owners are unknown, so a shared backend reads as
+    uncertain rather than admin."""
+    if name in KHIN_TRIO:
+        # Ordered out of EVERY list (see KHIN_TRIO) — buckets
+        # nobody's, and record_unassigned_sale never records it.
+        return "unassigned"
     _bk = backend_key(entry)
     _issuer = issuer_for_backend(
         name, all_backend_ids.get(_bk, ()), issuer_map)
     if _issuer is not None:
         return _issuer
+    _credit_owner = (credit_map or {}).get(
+        (_backend_key_str(_bk), name))
+    if _credit_owner:
+        return _credit_owner
     _tag = tag_owner_for_name(name, th_xi=_is_th_xi_entry(entry))
     if _tag is not None:
         return _tag
+    _proof = proof_owner(
+        (proof_map or {}).get((_backend_key_str(_bk), name)))
+    if _proof is not None:
+        return _proof or "unassigned"
     if unassigned_map:
         _st = unassigned_map.get((_backend_key_str(_bk), name))
         if _st and _st[0] in ("assigned", "resolved") and _st[1]:
@@ -2545,11 +2586,23 @@ KHIN_TRIO = frozenset(("10-1-2027-Khin", "10-1-2027-Khin1",
 
 
 def sale_bucket_owner(issuer, tag_owner, entry_owner,
-                      backend_owners, has_nonstamp_record=False):
+                      backend_owners, has_nonstamp_record=False,
+                      sales_owner=None):
     """v6.2.75 HARD RULE (user 2026-12-11 14:41-14:50): whose sale
     is this — or None = genuinely uncertain, ask the admin (the
     unassigned list), never guess. Order: (1) recorded issuer
-    wins unconditionally; (2) name tag wins; (3) untagged native:
+    wins unconditionally; (2) name tag wins; (3) v6.2.76 SALES-
+    RECORD PROOF: a sold_ledger / sold_stage row for this name on
+    an entry of the same backend proves that row's owner (the
+    Dec 10 native Telegram sales on TH157-OUTLINE have no
+    panel_keys row at all, but their frozen ledger rows prove
+    admin — v6.2.75 hid them from every entry list as
+    "uncertain"). sales_owner is that proven owner, '' when the
+    records CONFLICT (rows under two owners — uncertain, ask,
+    never guess), or None when there is no record. Tag stays
+    above proof: a tagged key buckets to its tag owner even if
+    an old record names someone else (no live case; the tag is
+    on the key itself). (4) untagged native:
     a backend with ONE owner belongs to that owner (admin's own
     12 servers -> admin; a reseller's own server -> that
     reseller, NEVER admin); a shared backend WITH an admin entry
@@ -2561,7 +2614,8 @@ def sale_bucket_owner(issuer, tag_owner, entry_owner,
     / credit / swap) with no issuer on a SHARED backend is a
     conflicting signal — the panel touched it and lost the proof
     — so it is uncertain even where the untagged rule would be
-    clear (v6.2.67 no-guess, preserved). A bare stamp is only a
+    clear (v6.2.67 no-guess, preserved), UNLESS sales-record
+    proof (3) decides it first. A bare stamp is only a
     first-sight observation, not a record, so stamp-only native
     keys follow the untagged rule. entry_owner is the scanned
     entry's owner (the single-owner fallback); backend_owners is
@@ -2570,6 +2624,9 @@ def sale_bucket_owner(issuer, tag_owner, entry_owner,
         return issuer
     if tag_owner is not None:
         return tag_owner
+    if sales_owner is not None:
+        # '' = conflicting sales records -> uncertain (ask).
+        return sales_owner or None
     owners = set(backend_owners or ())
     if len(owners) <= 1:
         return entry_owner
@@ -2605,6 +2662,84 @@ def _backend_key_str(bk):
     return "%s|%s|%s" % (bk[0], bk[1] or "", bk[2] or "")
 
 
+def sales_record_proof_map(db=None):
+    """v6.2.76: (backend_key_str, name) -> [(owner, sale_date)]
+    from sold_ledger + sold_stage — the sales-record ownership
+    proof (see sale_bucket_owner step 3). A row proves its owner
+    only on entries of the SAME backend it was booked on: the
+    same name on an unrelated backend is a different key and
+    proves nothing there. Rows on a deleted server (backend
+    unknown) prove nothing. The Khin trio never proves anything
+    (ordered out of every list — a stray row must not resurrect
+    them). One pass over both tables for the whole scan."""
+    db = db or get_db()
+    sid_backend = {}
+    for r in db.execute(
+            "SELECT id, type, base_url, panel_path FROM servers"):
+        sid_backend[r[0]] = _backend_key_str(backend_key(dict(r)))
+    proof = {}
+    for tbl in ("sold_ledger", "sold_stage"):
+        for r in db.execute(
+                "SELECT owner, server_id, name, sale_date FROM "
+                + tbl):
+            if r[2] in KHIN_TRIO:
+                continue
+            bk = sid_backend.get(r[1])
+            if bk is None:
+                continue
+            proof.setdefault((bk, r[2]), []).append((r[0], r[3]))
+    return proof
+
+
+def credit_owner_map(db=None):
+    """v6.2.76: (backend_key_str, name) -> pending-credit owner.
+    A panel credit KNOWS its owner (panel_credits.owner) even
+    when the panel_keys issuer was lost — that is recorded-
+    issuer-grade proof for list bucketing, so a pending credit
+    on a shared backend shows in its owner's list instead of
+    vanishing as uncertain."""
+    db = db or get_db()
+    sid_backend = {}
+    for r in db.execute(
+            "SELECT id, type, base_url, panel_path FROM servers"):
+        sid_backend[r[0]] = _backend_key_str(backend_key(dict(r)))
+    out = {}
+    for r in db.execute(
+            "SELECT server_id, name, owner FROM panel_credits"):
+        bk = sid_backend.get(r[0])
+        if bk is not None and r[2]:
+            out.setdefault((bk, r[1]), r[2])
+    return out
+
+
+def proof_owner(entries, exclude_date=None):
+    """Resolve sales-record proof entries [(owner, sale_date)] to
+    the proven owner, '' when records under two owners conflict
+    (uncertain — ask), or None when there is no proof.
+    exclude_date drops rows of that sale_date — clean_misattri-
+    buted_stage_rows passes the staged row's own date so a row
+    can never prove ITSELF (today's stage row is the thing being
+    judged; an older ledger/stage row is real proof)."""
+    owners = {o for o, d in (entries or ())
+              if exclude_date is None or d != exclude_date}
+    if not owners:
+        return None
+    if len(owners) > 1:
+        return ""
+    return next(iter(owners))
+
+
+def proof_latest_date(entries):
+    """Latest sale_date among proof entries (ISO string), or ''
+    when there are none. The scan compares it with the key's
+    creation date: proof OLDER than the sighting means the sale
+    is already booked — the sighting must not stage a second
+    sale for the same old key."""
+    dates = [d for _o, d in (entries or ()) if d]
+    return max(dates) if dates else ""
+
+
+
 def _unassigned_cutoff(db):
     row = db.execute(
         "SELECT value FROM meta WHERE "
@@ -2627,7 +2762,8 @@ def unassigned_state_map(db=None):
         "FROM unassigned_sales")}
 
 
-def record_unassigned_sale(db, bk, row, reason, first_seen_ts=0):
+def record_unassigned_sale(db, bk, row, reason, first_seen_ts=0,
+                           backfill=False):
     """Persist one uncertain sale candidate for the admin to
     assign. row carries server_id / key / months / country /
     server / created_at / protocol / gb / price_ks (the sold-row
@@ -2642,8 +2778,39 @@ def record_unassigned_sale(db, bk, row, reason, first_seen_ts=0):
     if not name or name in KHIN_TRIO:
         return False
     _ensure_unassigned_sales(db)
+    # v6.2.76: a key with sales-record proof on this backend is
+    # NOT uncertain — it never enters the unassigned list (the
+    # scan buckets it to the proven owner; this guard keeps any
+    # other caller honest too). Conflicting records ('' proof)
+    # ARE uncertain and still enter, for the admin to decide.
+    if proof_owner(sales_record_proof_map(db).get(
+            (_backend_key_str(bk), name))):
+        return False
+    # v6.2.76: a recorded issuer (add/move row) on any entry of
+    # this backend is proof too — never unassigned. (KOHEIN_
+    # KOHEIN, stamped admin by the one-time correction, is the
+    # named case; the guard is general.)
+    _bk_sids = [r[0] for r in db.execute(
+        "SELECT id, type, base_url, panel_path FROM servers")
+        if _backend_key_str(backend_key(dict(r)))
+        == _backend_key_str(bk)]
+    if _bk_sids:
+        _ph = ",".join("?" for _ in _bk_sids)
+        if db.execute(
+                "SELECT 1 FROM panel_keys WHERE name=? AND "
+                "source IN ('add', 'move') AND "
+                "COALESCE(issuer, '') != '' AND "
+                "server_id IN (%s) LIMIT 1" % _ph,
+                (name, *_bk_sids)).fetchone():
+            return False
     created = int(row.get("created_at") or 0)
-    if max(created, int(first_seen_ts or 0)) < _unassigned_cutoff(db):
+    # v6.2.76 backfill: the one-time pre-existing-uncertain pass
+    # bypasses the v6.2.75 first-seen cutoff — old uncertain keys
+    # live on a shared backend right now must surface in the ask
+    # list instead of staying invisible in every entry list.
+    if not backfill and \
+            max(created, int(first_seen_ts or 0)) \
+            < _unassigned_cutoff(db):
         return False
     now = int(time.time())
     sale_date = datetime.fromtimestamp(created, MM).date() \
@@ -2688,6 +2855,12 @@ def _book_assigned_sale(db, urow, owner):
     else the representative entry it was recorded from. Price
     stays as recorded (0 = the UI fills the owner's preset).
     Does NOT commit. Returns 'stage' or 'ledger'."""
+    if not (urow["months"] or 0):
+        # v6.2.76: a months=0 row is an ownership question, not a
+        # sale (personal key with no expiry, Don't-count, swap /
+        # move arrival, change/credit-tagged) — assigning it
+        # decides the list it shows in, books nothing.
+        return "none"
     server_id = urow["server_id"]
     server_name = urow["server_name"]
     country = urow["country"]
@@ -2733,8 +2906,12 @@ def _book_assigned_sale(db, urow, owner):
 
 def resolve_unassigned_sale(db, bk, name, owner):
     """Auto-resolve: a pending unassigned key gained proof
-    (issuer / tag / clear owner) — book it under the proven
-    owner and close the row. No-op when nothing is pending.
+    (issuer / tag / clear owner / v6.2.76 sales record) — book
+    it under the proven owner and close the row. v6.2.76: when
+    the sale is ALREADY booked (a sold_stage / sold_ledger row
+    for this name on the unassigned row's sale_date exists —
+    the sales-record proof itself), close WITHOUT booking a
+    second sale. No-op when nothing is pending.
     Does NOT commit."""
     _ensure_unassigned_sales(db)
     urow = db.execute(
@@ -2743,7 +2920,22 @@ def resolve_unassigned_sale(db, bk, name, owner):
         (_backend_key_str(bk), name)).fetchone()
     if not urow:
         return False
-    _book_assigned_sale(db, urow, owner)
+    _bk_sids = [r[0] for r in db.execute(
+        "SELECT id, type, base_url, panel_path FROM servers")
+        if _backend_key_str(backend_key(dict(r)))
+        == urow["backend_key"]]
+    _booked = None
+    if _bk_sids:
+        _ph = ",".join("?" for _ in _bk_sids)
+        _booked = db.execute(
+            "SELECT 1 FROM sold_stage WHERE sale_date=? AND "
+            "name=? AND server_id IN (%s) UNION ALL SELECT 1 "
+            "FROM sold_ledger WHERE sale_date=? AND name=? AND "
+            "server_id IN (%s) LIMIT 1" % (_ph, _ph),
+            (urow["sale_date"], name, *_bk_sids,
+             urow["sale_date"], name, *_bk_sids)).fetchone()
+    if not _booked:
+        _book_assigned_sale(db, urow, owner)
     db.execute(
         "UPDATE unassigned_sales SET status='resolved', "
         "assigned_owner=?, assigned_at=? WHERE id=?",
@@ -4084,6 +4276,88 @@ def sold_payload(buyers, today, owner=None):
 _SOLD_LEDGER_LOCK = threading.Lock()
 
 
+def repair_blank_issuers(db=None):
+    """v6.2.76: heal blank-issuer move/swap/credit panel_keys
+    rows from proof — audit_log key_moved / key_swapped actor
+    (latest event for that destination server+name), or the
+    panel_credits owner for a pending credit. A blank issuer on
+    a shared backend buckets uncertain and the key vanishes
+    from every entry list (KoKyawHtet__7_2_2027, API move
+    TH-XI -> TH157 2026-12-11: destination row issuer='').
+    Rows with no proof stay blank (unassigned/ask governs them).
+    Idempotent, old-SQLite-safe; runs before the clean repair
+    in stage_and_freeze_sold. Does NOT commit. Returns the
+    number of rows healed."""
+    db = db or get_db()
+    healed = 0
+    for r in db.execute(
+            "SELECT server_id, name, source FROM panel_keys "
+            "WHERE COALESCE(issuer, '') = '' AND source IN "
+            "('move', 'swap', 'credit')").fetchall():
+        actor = None
+        if r[2] == "credit":
+            crow = db.execute(
+                "SELECT owner FROM panel_credits WHERE "
+                "server_id=? AND name=?",
+                (r[0], r[1])).fetchone()
+            actor = crow[0] if crow else None
+        if not actor:
+            action = {"move": "key_moved",
+                      "swap": "key_swapped"}.get(r[2])
+            if action:
+                arow = db.execute(
+                    "SELECT username FROM audit_log WHERE "
+                    "server_id=? AND target=? AND action=? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (r[0], r[1], action)).fetchone()
+                actor = arow[0] if arow else None
+        if actor:
+            db.execute(
+                "UPDATE panel_keys SET issuer=? WHERE "
+                "server_id=? AND name=? AND "
+                "COALESCE(issuer, '') = ''",
+                (actor, r[0], r[1]))
+            healed += 1
+    return healed
+
+
+def _fix_kohein_kohein_v6276(db):
+    """v6.2.76 ONE-TIME correction (user direct order
+    2026-12-11 15:47): KOHEIN_KOHEIN is the admin's own personal
+    key — the first key he issued from his Marzban panel, before
+    TH157-OUTLINE was added to the Family Panel. Stamp it
+    admin-owned on the admin TH157 entry (70) so it shows in his
+    entry-70 key list. PERSONAL, never a sale: dont_count=1 and
+    created_at=0, so no scan ever stages/counts it, and the
+    recorded issuer keeps it out of the unassigned backfill.
+    Flag-guarded; absent entry 70 -> retry on a later scan
+    (flag stays unset). Does NOT commit."""
+    if db.execute(
+            "SELECT value FROM meta WHERE "
+            "key='kohein_kohein_v6276'").fetchone():
+        return False
+    row = db.execute(
+        "SELECT id, owner FROM servers WHERE id=70").fetchone()
+    if not row or row[1] != "admin":
+        return False
+    db.execute(
+        "INSERT INTO panel_keys(server_id, name, created_at, "
+        "source, issuer, dont_count) "
+        "VALUES(70, 'KOHEIN_KOHEIN', 0, 'add', 'admin', 1) "
+        "ON CONFLICT(server_id, name) DO UPDATE SET "
+        "source='add', issuer='admin', dont_count=1")
+    _ensure_unassigned_sales(db)
+    db.execute(
+        "UPDATE unassigned_sales SET status='resolved', "
+        "assigned_owner='admin', assigned_at=? "
+        "WHERE name='KOHEIN_KOHEIN' AND status='pending'",
+        (int(time.time()),))
+    db.execute(
+        "INSERT OR IGNORE INTO meta(key, value) "
+        "VALUES('kohein_kohein_v6276', '1')")
+    return True
+
+
 def clean_misattributed_stage_rows(db=None):
     """v6.2.46: delete sold_stage rows whose key-name tag proves a
     different owner than the row's owner (e.g. a WWW-tagged key staged
@@ -4131,6 +4405,11 @@ def clean_misattributed_stage_rows(db=None):
         "SELECT server_id, name FROM panel_keys "
         "WHERE source != 'stamp'")}
     _unassigned = unassigned_state_map(db)
+    # v6.2.76: sales-record proof — a staged row whose key has an
+    # older ledger/stage row on this backend stands under the
+    # proven owner (and is doomed under anyone else); conflicting
+    # records doom it under every owner (uncertain — ask).
+    _proof_map = sales_record_proof_map(db)
     doomed = []
     # v6.2.51 (item 3): a PENDING panel credit is never a sale —
     # a staged row for one, under ANY owner, is a pre-fix leak
@@ -4301,7 +4580,25 @@ def clean_misattributed_stage_rows(db=None):
                 _bk = backend_key(_srv)
                 _st = _unassigned.get(
                     (_backend_key_str(_bk), _name))
-                if _st and _st[0] in ("assigned", "resolved") \
+                _proof_entries = [
+                    e for e in _proof_map.get(
+                        (_backend_key_str(_bk), _name), ())
+                    if e[1] != r["sale_date"]]
+                _proof = proof_owner(_proof_entries)
+                if _proof is not None:
+                    # v6.2.76: sales-record proof decides ('' =
+                    # conflicting records: doomed under every
+                    # owner, it belongs in unassigned). Proof
+                    # OLDER than this staged row means the sale
+                    # is already booked on its own day — this
+                    # row is a re-stage phantom, doomed even
+                    # under the proven owner.
+                    if _proof != r["owner"] or \
+                            proof_latest_date(_proof_entries) \
+                            < r["sale_date"]:
+                        doomed.append((r["sale_date"], r["owner"],
+                                       r["server_id"], _name))
+                elif _st and _st[0] in ("assigned", "resolved") \
                         and _st[1]:
                     if _st[1] != r["owner"]:
                         doomed.append((r["sale_date"], r["owner"],
@@ -5463,6 +5760,22 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.75 BhoneMinTiKyi fix failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
+        if not db.execute(
+                "SELECT value FROM meta WHERE "
+                "key='kohein_kohein_v6276'").fetchone():
+            try:
+                _fix_kohein_kohein_v6276(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.76 KOHEIN_KOHEIN fix failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
+        # v6.2.76: heal blank-issuer move/swap/credit rows from
+        # audit/credit proof before the repair judges staged
+        # rows (KoKyawHtet shape).
+        try:
+            repair_blank_issuers(db)
+        except Exception as exc:  # noqa: BLE001
+            print("v6.2.76 blank-issuer repair failed: %r"
+                  % (exc,), file=sys.stderr, flush=True)
         # v6.2.46: repair any misattributed staged rows BEFORE the
         # freeze below books them into the ledger.
         clean_misattributed_stage_rows(db)
@@ -7907,12 +8220,15 @@ def api_clients(server_id):
     _all_backend_ids = backend_entry_ids()
     _backend_owners = backend_owners_map()
     _unassigned_map = unassigned_state_map()
+    _proof_map = sales_record_proof_map()
+    _credit_map = credit_owner_map()
     _total_clients = len(_clients_out)
     _owned_out = []
     for _pc in _clients_out:
         _pc["owner"] = _list_key_owner(
             _pc["name"], server, _issuers, _all_backend_ids,
-            _backend_owners, _unassigned_map)
+            _backend_owners, _unassigned_map, _proof_map,
+            _credit_map)
         if _pc["owner"] == _entry_owner:
             _owned_out.append(_pc)
     return jsonify({"ok": True, "server": server["name"],
@@ -8365,8 +8681,9 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
                        (server_id, new_name))
         else:
             db.execute("INSERT INTO panel_keys(server_id, name, "
-                       "created_at, source) VALUES(?, ?, 0, 'credit')",
-                       (server_id, new_name))
+                       "created_at, source, issuer) "
+                       "VALUES(?, ?, 0, 'credit', ?)",
+                       (server_id, new_name, editor))
     elif credit_param is False and _was_credit:
         # The money arrived today: the credit becomes a sale dated the
         # edit day, under the editor, at the final terms.
@@ -8374,10 +8691,11 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
                    "WHERE server_id=? AND name=?",
                    (server_id, new_name))
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
-                   "source) VALUES(?, ?, ?, 'add') "
+                   "source, issuer) VALUES(?, ?, ?, 'add', ?) "
                    "ON CONFLICT(server_id, name) DO UPDATE SET "
-                   "created_at=excluded.created_at, source='add'",
-                   (server_id, new_name, now))
+                   "created_at=excluded.created_at, source='add', "
+                   "issuer=excluded.issuer",
+                   (server_id, new_name, now, editor))
     elif credit_param is None and _was_credit:
         # Credit untouched, but its terms refresh to the final state
         # (months / GB / price). v6.2.58 (item 3, rule 5): the owner
@@ -8581,7 +8899,10 @@ def api_swap_key(server_id, name):
     # Swap = delete + fresh create, so it is a NEW key: fresh created_at.
     # v6.2.9: source='swap' — a swap is a replacement, not a sale, so
     # the sold-key box ignores it.
-    note_key_created(server_id, name, source="swap")
+    note_key_created(
+        server_id, name, source="swap",
+        issuer=_issuer_or_actor(
+            server_id, name, current_user()["username"]))
     _audit("key_swapped", "Key %s swapped (new password/UUID)" % name, target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.2.9: a swap changes the sold-key box
@@ -8688,8 +9009,12 @@ def api_move_key(server_id, name):
             "SELECT COALESCE(issuer, '') FROM panel_keys "
             "WHERE server_id=? AND name=?",
             (server_id, name)).fetchone()
+        # v6.2.76: a native key (no source row / blank issuer)
+        # records the ACTOR as issuer — never blank (see
+        # _issuer_or_actor). current_user() is the session user,
+        # the API token's admin, or the bot-mapped reseller.
         _moved_issuer = (_moved_issuer_row[0]
-                         if _moved_issuer_row else "") or None
+                         if _moved_issuer_row else "") or me
         # v6.2.57 (item 2): the channel rides along too — a moved
         # TG/VB key keeps its pill on the destination card.
         _moved_channel_row = get_db().execute(
@@ -10521,8 +10846,26 @@ def _compute_overview_payload():
     # v6.2.53 (item 3): who issued / moved each panel key (see
     # panel_issuers) — the live loop and the move-out re-add below
     # both need it, so both maps are built once here.
+    # v6.2.76: heal blank-issuer move/swap/credit rows BEFORE
+    # the issuer maps are built, so a KoKyawHtet-shape key
+    # buckets to its audit-proven actor on the FIRST scan and
+    # never lands in the unassigned backfill.
+    try:
+        _rdb = get_db()
+        if repair_blank_issuers(_rdb):
+            _rdb.commit()
+    except Exception as exc:  # noqa: BLE001
+        print("v6.2.76 blank-issuer repair failed: %r" % (exc,),
+              file=sys.stderr, flush=True)
     issuer_map = panel_issuers("add")
     move_issuer_map = panel_issuers("move")
+    # v6.2.76: LIST bucketing sees move issuers too (the server
+    # page already merges them) — a moved key whose issuer rode
+    # to the destination row must show in its owner's expired /
+    # expiring / low-GB lists, not vanish as uncertain.
+    _list_issuer_map = dict(issuer_map)
+    for _k, _v in move_issuer_map.items():
+        _list_issuer_map.setdefault(_k, _v)
     # v6.2.51 (item 3): which names are PENDING panel credits, per
     # entry (see panel_credit_owners) — the live loop and the
     # move-out re-add below both need it, so it is built once here.
@@ -10564,6 +10907,17 @@ def _compute_overview_payload():
     # read once — the hard rule and the ask-the-admin list.
     _backend_owners = backend_owners_map()
     _unassigned_map = unassigned_state_map()
+    # v6.2.76: sales-record proof, read once for the whole scan.
+    _proof_map = sales_record_proof_map()
+    _credit_map = credit_owner_map()
+    # v6.2.76: one-time pre-existing-uncertain backfill — while
+    # the flag is unset, the classification loop records EVERY
+    # live uncertain key into unassigned_sales (cutoff bypassed);
+    # the flag sets after the first complete ADMIN scan (admin
+    # sees every backend; a reseller scan must not complete it).
+    _backfill_pending = not get_db().execute(
+        "SELECT value FROM meta WHERE "
+        "key='unassigned_backfill_v6276'").fetchone()
     _unassigned_actions = []  # (kind, bk, row, reason, first_seen)
     _backend_owner_entry = {}
     for _s in servers:
@@ -10706,10 +11060,12 @@ def _compute_overview_payload():
             # (the same rule as the sold rows, see _list_key_owner).
             # Computed here, once per key, so the online / total /
             # active counters below can bucket by owner too.
-            _owner = _list_key_owner(c["name"], full, issuer_map,
+            _owner = _list_key_owner(c["name"], full,
+                                     _list_issuer_map,
                                      all_backend_ids,
                                      _backend_owners,
-                                     _unassigned_map)
+                                     _unassigned_map, _proof_map,
+                                     _credit_map)
             _ost = _owner_stats.setdefault(
                 _owner, {"total": 0, "active": 0, "online": 0})
             if c.get("online") is True or (
@@ -10720,6 +11076,69 @@ def _compute_overview_payload():
                     _ost["online"] += 1
             if not _first:
                 continue
+            # v6.2.76: every live key lands in exactly one
+            # bucket — an owner's list, or the admin's
+            # unassigned ask list. An uncertain key (no issuer /
+            # tag / credit owner / sales-record proof) records
+            # into unassigned_sales from THIS classification
+            # pass, so keys the sold loop never sees (no expiry,
+            # older than 30 days, personal keys like
+            # KOHEIN_KOHEIN) still surface for the admin to
+            # assign. While the one-time backfill flag is unset
+            # the v6.2.75 first-seen cutoff is bypassed, so
+            # PRE-EXISTING uncertain keys enter too; afterwards
+            # only keys first seen since the cutoff enter. Only
+            # keys present in this scan are recorded — long-dead
+            # keys never flood the list. The Khin trio never
+            # enters. months=0 (no expiry / Don't-count / swap /
+            # move arrival / change- or credit-tagged / test)
+            # means assign decides ownership only, books no
+            # sale. A pending row whose key now buckets to a
+            # proven owner auto-resolves (no double booking).
+            _ust = _unassigned_map.get(
+                (_backend_key_str(_bk), c["name"]))
+            if _owner == "unassigned" \
+                    and c["name"] not in KHIN_TRIO \
+                    and not is_test_key(c["name"]):
+                _c_created = (c.get("created_at")
+                              or created.get(c["name"]) or 0)
+                _c_exp = c.get("expiry") or 0
+                _c_months = 0
+                if _c_created and _c_exp and \
+                        (_c_exp - _c_created) >= 15 * 86400 and \
+                        not is_test_key(c["name"]) and \
+                        not is_change_key(c["name"]) and \
+                        not is_credit_tagged(c["name"]) and \
+                        not dont_count_sids_on_backend(
+                            c["name"],
+                            all_backend_ids.get(_bk, ()),
+                            dc_owners) and \
+                        not nonsale_sids_on_backend(
+                            c["name"],
+                            all_backend_ids.get(_bk, ()),
+                            nonsale_owners):
+                    _c_months = months_for_duration(
+                        _c_created, _c_exp) or 0
+                _c_proto, _c_gb = _sold_proto_gb(
+                    full["type"], c)
+                _unassigned_actions.append((
+                    "record", _bk, {
+                        "server_id": full["id"],
+                        "key": c["name"], "months": _c_months,
+                        "country": full["country"],
+                        "server": full["name"],
+                        "created_at": _c_created,
+                        "protocol": _c_proto, "gb": _c_gb,
+                        "price_ks": 0},
+                    "pre-existing uncertain (v6.2.76 backfill)"
+                    if _backfill_pending else
+                    "shared backend, no issuer/tag/proof",
+                    _c_created, _backfill_pending))
+            elif _ust and _ust[0] == "pending" \
+                    and _owner != "unassigned":
+                _unassigned_actions.append((
+                    "resolve", _bk,
+                    {"key": c["name"], "owner": _owner}, "", 0))
             total += 1
             _ost["total"] += 1
             # v6.2.57 (item 4): the lifetime usage (carried + live,
@@ -10851,8 +11270,10 @@ def _compute_overview_payload():
                     c, latest_move_maps[full["id"]].get(c["name"]))
                 _c_proto, _c_gb = _sold_proto_gb(full["type"], _ca)
                 _c_owner = _list_key_owner(
-                    c["name"], full, issuer_map, all_backend_ids,
-                    _backend_owners, _unassigned_map)
+                    c["name"], full, _list_issuer_map,
+                    all_backend_ids,
+                    _backend_owners, _unassigned_map, _proof_map,
+                    _credit_map)
                 _c_entry = _backend_owner_entry.get(
                     (backend_key(full), _c_owner)) or full
                 _c_presets = _check_presets.get(_c_owner)
@@ -11000,10 +11421,13 @@ def _compute_overview_payload():
                     or [sid for sid in
                         add_owners.get(c["name"]) or ()
                         if sid in same_backend_ids])
+                _proof_entries = _proof_map.get(
+                    (_backend_key_str(_bk), c["name"]))
                 _bucket_owner = sale_bucket_owner(
                     _issuer, _tag_owner, full["owner"],
                     _backend_owners.get(_bk, ()),
-                    has_nonstamp_record=_has_ns)
+                    has_nonstamp_record=_has_ns,
+                    sales_owner=proof_owner(_proof_entries))
                 if _bucket_owner is None and _has_ns:
                     # Audit proof (YawYing pattern): the latest
                     # key_created / credit_paid event on the sale
@@ -11021,6 +11445,25 @@ def _compute_overview_payload():
                         _ustate[0] in ("assigned", "resolved") \
                         and _ustate[1]:
                     _bucket_owner = _ustate[1]
+                if _issuer is None and _tag_owner is None and \
+                        _proof_entries and \
+                        proof_latest_date(_proof_entries) \
+                        < cdate.isoformat():
+                    # v6.2.76: the sale is already booked on an
+                    # earlier day (sales-record proof) — this
+                    # sighting (e.g. a fresh first-sight stamp
+                    # on an old native key) must not stage a
+                    # second sale. The key still buckets to its
+                    # proven owner in every list; only the sale
+                    # row is suppressed. A pending unassigned
+                    # row for it auto-resolves without booking.
+                    if _ustate and _ustate[0] == "pending" and \
+                            _bucket_owner:
+                        _unassigned_actions.append((
+                            "resolve", _bk,
+                            {"key": c["name"],
+                             "owner": _bucket_owner}, "", 0))
+                    continue
                 _row_entry = _backend_owner_entry.get(
                     (_bk, _bucket_owner)) or full
                 _price = _price_map.get((_row_entry["id"], c["name"]))
@@ -11178,7 +11621,10 @@ def _compute_overview_payload():
                 _m_bucket = sale_bucket_owner(
                     _m_issuer, _m_tag, full["owner"],
                     _backend_owners.get(_m_bk, ()),
-                    has_nonstamp_record=False)
+                    has_nonstamp_record=False,
+                    sales_owner=proof_owner(_proof_map.get(
+                        (_backend_key_str(_m_bk),
+                         m["key_name"]))))
                 if _m_bucket is None:
                     for _sid in same_backend_ids:
                         _proven = proven_owner_for_stage(
@@ -11218,6 +11664,16 @@ def _compute_overview_payload():
                         "resolve", _m_bk,
                         {"key": m["key_name"],
                          "owner": _m_bucket}, "", 0))
+                _m_proof = _proof_map.get(
+                    (_backend_key_str(_m_bk), m["key_name"]))
+                if _m_issuer is None and _m_tag is None and \
+                        _m_proof and \
+                        proof_latest_date(_m_proof) \
+                        < mdate.isoformat():
+                    # v6.2.76: already booked on an earlier day
+                    # (sales-record proof) — never re-add a
+                    # second sale for the same old key.
+                    continue
                 _cur_sid = _latest_move_dest.get(m["key_name"])
                 _cur_bk = _sid_to_backend.get(_cur_sid or 0)
                 if not _cur_bk or not any(
@@ -11300,15 +11756,31 @@ def _compute_overview_payload():
     # v6.2.75: persist this scan's unassigned records / auto-
     # resolves BEFORE staging, so clean_misattributed_stage_rows
     # sees assigned rows as proven and pending rows as nobody's.
-    if _unassigned_actions:
+    if _unassigned_actions or (_backfill_pending
+                                and not any_failed
+                                and me == "admin"):
         _udb = get_db()
-        for _kind, _bk, _row, _reason, _fs in _unassigned_actions:
+        for _act in _unassigned_actions:
+            _kind, _bk, _row, _reason, _fs = _act[:5]
             if _kind == "record":
-                record_unassigned_sale(_udb, _bk, _row, _reason,
-                                       first_seen_ts=_fs)
+                record_unassigned_sale(
+                    _udb, _bk, _row, _reason, first_seen_ts=_fs,
+                    backfill=bool(len(_act) > 5 and _act[5]))
             else:
                 resolve_unassigned_sale(_udb, _bk, _row["key"],
                                         _row["owner"])
+        if _backfill_pending and not any_failed \
+                and me == "admin":
+            # v6.2.76: the backfill completes only on a complete
+            # ADMIN scan — every backend answered, so every live
+            # uncertain key was seen and recorded above. A
+            # partial or reseller scan leaves the flag unset and
+            # the next complete admin scan retries (records
+            # dedupe on (backend, name)).
+            _udb.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES"
+                "('unassigned_backfill_v6276', ?)",
+                (str(int(time.time())),))
         _udb.commit()
     stage_and_freeze_sold(
         [b for b in sold_all
@@ -12678,7 +13150,10 @@ def api_swap_vless_key(server_id, name):
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     # v6.2.9: source='swap' — a swap is a replacement, not a sale.
-    note_key_created(server_id, name, source="swap")
+    note_key_created(
+        server_id, name, source="swap",
+        issuer=_issuer_or_actor(
+            server_id, name, current_user()["username"]))
     _audit("key_swapped", "VLESS key %s swapped (new UUID)" % name, target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.2.9: see api_swap_key — a swap changes
