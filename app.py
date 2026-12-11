@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.76"
+APP_VERSION = "6.2.77"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1222,6 +1222,15 @@ def ensure_schema():
                 _fix_kohein_kohein_v6276(db)
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.76 KOHEIN_KOHEIN fix failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
+            # v6.2.77: legacy-backend visibility rule — stamp the
+            # legacy backend set and clear the pending unassigned
+            # rows on those backends BEFORE the first scan, so
+            # the ask card never shows the old shared keys again.
+            try:
+                _fix_unassigned_legacy_clear_v6277(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.77 legacy unassigned clear failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
             db.commit()
         finally:
@@ -2777,6 +2786,12 @@ def record_unassigned_sale(db, bk, row, reason, first_seen_ts=0,
     name = row.get("key") or row.get("name") or ""
     if not name or name in KHIN_TRIO:
         return False
+    # v6.2.77: a LEGACY backend never asks — its keys are
+    # all-visible in every entry's list again (user 2026-12-11
+    # 16:53), so an uncertain legacy key records nowhere. Only
+    # TH157-OUTLINE onward / future servers surface here.
+    if is_legacy_backend(bk, db):
+        return False
     _ensure_unassigned_sales(db)
     # v6.2.76: a key with sales-record proof on this backend is
     # NOT uncertain — it never enters the unassigned list (the
@@ -3046,6 +3061,71 @@ def backend_owners_map(db=None):
             "SELECT type, base_url, panel_path, owner FROM servers"):
         groups.setdefault(backend_key(dict(r)), set()).add(r["owner"])
     return groups
+
+
+# v6.2.77: TH157-OUTLINE's entries are ids 67-70 — the first
+# shared backend added under the issuer-sees-own-keys rule
+# (2026-12-10). Every backend whose earliest entry predates it
+# is a LEGACY backend: it was shared-sold for months with no
+# recorded issuers, and re-splitting those old keys by owner
+# hid them from every list and flooded the unassigned ask card
+# (89 keys, user overwhelmed 2026-12-11 16:53). His rule:
+# legacy backends show ALL keys in every entry's server list
+# again and never enter the unassigned ask list; issuer-own
+# visibility + ask-assign apply ONLY from TH157-OUTLINE onward
+# and to servers added in future. Sales attribution is NOT
+# changed by this — the v6.2.75/76 hard rules stage exactly as
+# before on both classes; only LIST VISIBILITY and the ask
+# list differ.
+LEGACY_BACKEND_FIRST_NEW_ID = 67
+
+
+def legacy_backend_key_strs(db=None):
+    """v6.2.77: {backend_key_str} of the legacy backends (see
+    above). Computed ONCE and stamped in meta
+    ('legacy_backends_v6277', JSON list) so the class can never
+    flip later: a legacy backend gaining a new entry, or being
+    deleted and re-added, stays legacy; a backend first added
+    after the stamp (TH157-OUTLINE itself, min entry id 67, and
+    every future add, ids > 70) is never in the set, so future
+    servers default to the NEW behavior with no code change.
+    At stamp time a backend is legacy when its earliest entry
+    id is < 67 (predates TH157-OUTLINE). Index-based row access
+    so both the raw ensure_schema connection (tuples) and
+    get_db() (sqlite3.Row) work. Does NOT commit — the caller's
+    transaction does; an unstamped crash simply recomputes the
+    same set next time."""
+    db = db or get_db()
+    row = db.execute(
+        "SELECT value FROM meta WHERE "
+        "key='legacy_backends_v6277'").fetchone()
+    if row:
+        try:
+            return set(json.loads(row[0] or "[]"))
+        except (TypeError, ValueError):
+            pass
+    earliest = {}
+    for r in db.execute(
+            "SELECT id, type, base_url, panel_path FROM servers"):
+        bk = _backend_key_str(backend_key(
+            {"type": r[1], "base_url": r[2],
+             "panel_path": r[3] or ""}))
+        if bk not in earliest or r[0] < earliest[bk]:
+            earliest[bk] = r[0]
+    legacy = sorted(bk for bk, first_id in earliest.items()
+                    if first_id < LEGACY_BACKEND_FIRST_NEW_ID)
+    db.execute(
+        "INSERT OR IGNORE INTO meta(key, value) "
+        "VALUES('legacy_backends_v6277', ?)",
+        (json.dumps(legacy),))
+    return set(legacy)
+
+
+def is_legacy_backend(bk, db=None, legacy_set=None):
+    """v6.2.77: is this backend (backend_key tuple) legacy?"""
+    if legacy_set is None:
+        legacy_set = legacy_backend_key_strs(db)
+    return _backend_key_str(bk) in legacy_set
 
 
 # v6.2.9: buyer-list names strip the date customers see in the
@@ -4356,6 +4436,39 @@ def _fix_kohein_kohein_v6276(db):
         "INSERT OR IGNORE INTO meta(key, value) "
         "VALUES('kohein_kohein_v6276', '1')")
     return True
+
+
+def _fix_unassigned_legacy_clear_v6277(db):
+    """v6.2.77 ONE-TIME cleanup (user rule 2026-12-11 16:53):
+    the unassigned ask card held 89 pending keys, every one on
+    a LEGACY shared backend (TH-XI 80, SBH-JP-PREMIUM 7,
+    ALL-JP2 2 — verified from the live backup; none on
+    TH157-OUTLINE). Legacy backends are all-visible again and
+    never ask, so their PENDING rows are deleted. Assigned /
+    resolved rows are KEPT: they are ownership proof the
+    bucketing reads, and deleting one could re-attribute a
+    December sale — December must stay exact and earlier data
+    is left as-is (user 16:54). No sold_stage / sold_ledger
+    row is touched. Flag-guarded; returns rows cleared.
+    Does NOT commit."""
+    if db.execute(
+            "SELECT value FROM meta WHERE "
+            "key='unassigned_legacy_clear_v6277'").fetchone():
+        return 0
+    _ensure_unassigned_sales(db)
+    legacy = legacy_backend_key_strs(db)
+    cleared = 0
+    if legacy:
+        _ph = ",".join("?" for _ in legacy)
+        cur = db.execute(
+            "DELETE FROM unassigned_sales WHERE "
+            "status='pending' AND backend_key IN (%s)" % _ph,
+            tuple(sorted(legacy)))
+        cleared = cur.rowcount or 0
+    db.execute(
+        "INSERT OR IGNORE INTO meta(key, value) "
+        "VALUES('unassigned_legacy_clear_v6277', '1')")
+    return cleared
 
 
 def clean_misattributed_stage_rows(db=None):
@@ -8224,12 +8337,20 @@ def api_clients(server_id):
     _credit_map = credit_owner_map()
     _total_clients = len(_clients_out)
     _owned_out = []
+    # v6.2.77: a LEGACY backend (shared-sold before
+    # TH157-OUTLINE, see legacy_backend_key_strs) lists ALL its
+    # keys in every entry again — the pre-owner-filter behavior
+    # the user ordered back 2026-12-11 16:53. Each client still
+    # carries its bucket owner for display; only the filter is
+    # lifted. TH157-OUTLINE and future servers keep the
+    # issuer-own filter exactly as v6.2.76.
+    _legacy_list = is_legacy_backend(backend_key(server))
     for _pc in _clients_out:
         _pc["owner"] = _list_key_owner(
             _pc["name"], server, _issuers, _all_backend_ids,
             _backend_owners, _unassigned_map, _proof_map,
             _credit_map)
-        if _pc["owner"] == _entry_owner:
+        if _legacy_list or _pc["owner"] == _entry_owner:
             _owned_out.append(_pc)
     return jsonify({"ok": True, "server": server["name"],
                     "vless": vless_info,
@@ -10984,6 +11105,15 @@ def _compute_overview_payload():
     _check_presets = {}
     per_server_online = {}
     buckets = {}
+    # v6.2.77: legacy backends (shared-sold before TH157-
+    # OUTLINE) are all-visible in the dashboard lists again —
+    # a legacy key's expired/expiring/low-GB/CHECK row goes to
+    # EVERY backend owner's bucket, not only its bucket
+    # owner's. Sales staging and owner stats are unchanged
+    # (bucket owner only); _total_rows keeps the merged total
+    # lists one-row-per-key exactly as before.
+    _legacy_bks = legacy_backend_key_strs()
+    _total_rows = {"expiring": [], "low_gb": [], "expired": []}
     # v6.2.12: fetch each backend ONCE and share the client list
     # across the entries on it (same 4x TH backend). The per-entry
     # loop below still buckets by each entry's own owner/country/
@@ -11160,19 +11290,50 @@ def _compute_overview_payload():
             _rcreated = created_maps[_row_entry["id"]]
             _rmeta = meta_maps[_row_entry["id"]]
             _rchannels = channel_maps[_row_entry["id"]]
+            # v6.2.77: on a legacy backend the dashboard lists
+            # are all-visible — the row goes to every backend
+            # owner's bucket (plus the bucket owner, who may
+            # have no entry here), each copy pointing at that
+            # owner's entry. The merged total keeps ONE row.
+            _is_legacy = _backend_key_str(_bk) in _legacy_bks
+            if _is_legacy:
+                _list_owners = sorted(
+                    (set(_backend_owners.get(_bk, ()))
+                     | {_owner}) - {"unassigned"}) or [_owner]
+            else:
+                _list_owners = [_owner]
+
+            def _append_list(which, nkey, extra):
+                for _lo in _list_owners:
+                    _le = _backend_owner_entry.get(
+                        (_bk, _lo)) or full
+                    _lb = bucket(buckets, _lo)
+                    _lb[nkey] += 1
+                    _lpc = public_client(
+                        _le["id"], _ca,
+                        created_maps.get(_le["id"], {}).get(
+                            c["name"]),
+                        _is_new_for(
+                            meta_maps.get(_le["id"], {}), _ca,
+                            now),
+                        channel=channel_maps.get(
+                            _le["id"], {}).get(c["name"]))
+                    _lpc["server_name"] = _le["name"]
+                    _lpc.update(extra)
+                    _lb[which].append(_lpc)
+                    if _lo == _owner or (
+                            _owner == "unassigned"
+                            and _lo == _list_owners[0]):
+                        _total_rows[which].append(_lpc)
+
             is_expired = bool((exp and exp <= now) or
                               (limit and used >= limit))
             if is_expired:
                 n_expired += 1
-                _rb["n_expired"] += 1
-                pc = public_client(_row_entry["id"], _ca,
-                                   _rcreated.get(c["name"]),
-                                   _is_new_for(_rmeta, _ca, now),
-                                   channel=_rchannels.get(c["name"]))
-                pc["server_name"] = _row_entry["name"]
-                pc["expired_reason"] = ("date" if exp and exp <= now
-                                        else "gb")
-                _rb["expired"].append(pc)
+                _append_list(
+                    "expired", "n_expired",
+                    {"expired_reason": (
+                        "date" if exp and exp <= now else "gb")})
                 continue
             if enable and (not exp or exp > now) and \
                     (not limit or used < limit):
@@ -11195,25 +11356,16 @@ def _compute_overview_payload():
                         over90_keys.append(_pc)
             if exp and now < exp <= now + 3 * 86400:
                 n_expiring += 1
-                _rb["n_expiring"] += 1
-                pc = public_client(_row_entry["id"], _ca,
-                                   _rcreated.get(c["name"]),
-                                   _is_new_for(_rmeta, _ca, now),
-                                   channel=_rchannels.get(c["name"]))
-                pc["server_name"] = _row_entry["name"]
-                pc["days_left"] = max(0, int((exp - now) // 86400))
-                _rb["expiring"].append(pc)
+                _append_list(
+                    "expiring", "n_expiring",
+                    {"days_left": max(
+                        0, int((exp - now) // 86400))})
             if limit and 0 < (limit - used) <= LOW_GB_BYTES:
                 n_low += 1
-                _rb["n_low"] += 1
-                pc = public_client(_row_entry["id"], _ca,
-                                   _rcreated.get(c["name"]),
-                                   _is_new_for(_rmeta, _ca, now),
-                                   channel=_rchannels.get(c["name"]))
-                pc["server_name"] = _row_entry["name"]
-                pc["remaining"] = limit - used
-                pc["remaining_h"] = fmt_gb(limit - used)
-                _rb["low_gb"].append(pc)
+                _append_list(
+                    "low_gb", "n_low",
+                    {"remaining": limit - used,
+                     "remaining_h": fmt_gb(limit - used)})
         # v6.1.4: per-server online count from the same scan; null
         # when the scan failed (server down) — never a fake number.
         per_server_online[full["id"]] = (
@@ -11285,14 +11437,33 @@ def _compute_overview_payload():
                     _ca.get("used") or 0, _ca.get("limit") or 0,
                     _c_proto, _c_gb, _c_owner, _c_presets)
                 if _issues:
-                    _check_by_owner.setdefault(_c_owner, []).append({
-                        "name": strip_key_date(c["name"]),
-                        "key": c["name"],
-                        "server": _c_entry["name"],
-                        "server_id": _c_entry["id"],
-                        "country": _c_entry.get("country") or "",
-                        "owner": _c_owner,
-                        "issues": _issues})
+                    # v6.2.77: legacy backend CHECK rows are
+                    # all-visible too — one copy per backend
+                    # owner (plus the bucket owner), each
+                    # pointing at that owner's entry. Issues
+                    # are judged once, as before.
+                    _cbk = backend_key(full)
+                    if _backend_key_str(_cbk) in _legacy_bks:
+                        _check_owners = sorted(
+                            (set(_backend_owners.get(_cbk, ()))
+                             | {_c_owner})
+                            - {"unassigned"}) or [_c_owner]
+                    else:
+                        _check_owners = [_c_owner]
+                    for _co in _check_owners:
+                        _ce = _backend_owner_entry.get(
+                            (_cbk, _co)) or full
+                        _check_by_owner.setdefault(
+                            _co, []).append({
+                                "name": strip_key_date(
+                                    c["name"]),
+                                "key": c["name"],
+                                "server": _ce["name"],
+                                "server_id": _ce["id"],
+                                "country": (
+                                    _ce.get("country") or ""),
+                                "owner": _co,
+                                "issues": _issues})
             for c in clients:
                 if c["name"] in swaps:
                     continue  # v6.2.9: a swap is never a sale
@@ -11725,20 +11896,21 @@ def _compute_overview_payload():
             "expired": b["expired"][:OVERVIEW_LIST_CAP]}
     # v6.1.2: the "total" aggregate — the same three lists merged
     # across ALL visible servers, same sort orders, same 100-row cap.
-    # The bucket lists are still the FULL (uncapped) lists here; the
-    # caps above only sliced copies into by_owner.
+    # v6.2.77: sourced from _total_rows (one primary row per key)
+    # instead of merging the owner buckets — legacy all-visible
+    # copies would otherwise duplicate every legacy key here.
+    # For non-legacy keys the row set is identical to before.
     total_bucket = {
         "totals": {"expiring_3d": n_expiring, "low_gb": n_low,
                    "expired": n_expired},
         "expiring": sorted(
-            (pc for b in buckets.values() for pc in b["expiring"]),
+            _total_rows["expiring"],
             key=lambda r: r["expiry"])[:OVERVIEW_LIST_CAP],
         "low_gb": sorted(
-            (pc for b in buckets.values() for pc in b["low_gb"]),
+            _total_rows["low_gb"],
             key=lambda r: r["remaining"])[:OVERVIEW_LIST_CAP],
         "expired": sorted(
-            (pc for b in buckets.values() for pc in b["expired"]),
-            key=lambda r: r["expiry"],
+            _total_rows["expired"], key=lambda r: r["expiry"],
             reverse=True)[:OVERVIEW_LIST_CAP]}
     # v6.2.15 (item 4): stage today's live list + freeze any earlier
     # staged day into the closing-total ledger. v6.2.49 (item 12):
@@ -11762,6 +11934,12 @@ def _compute_overview_payload():
         _udb = get_db()
         for _act in _unassigned_actions:
             _kind, _bk, _row, _reason, _fs = _act[:5]
+            # v6.2.77: legacy backends never ask and never
+            # auto-resolve — a stray pending legacy row (the
+            # one-time clear removes them) must not book a
+            # sale through the resolve path either.
+            if _backend_key_str(_bk) in _legacy_bks:
+                continue
             if _kind == "record":
                 record_unassigned_sale(
                     _udb, _bk, _row, _reason, first_seen_ts=_fs,
