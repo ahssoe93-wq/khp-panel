@@ -211,6 +211,11 @@ body.settings-page nav.bottom .nav-inner.nav-settings-back {
   margin-bottom: 12px;
 }
 .card h2 { font-size: 18px; margin-bottom: 4px; }
+/* v6.2.75: unassigned sales card (admin only) */
+.unassigned-card { border-color: #F59E0B; }
+.unassigned-row { padding: 10px 0; border-top: 1px solid var(--border); }
+.unassigned-main { margin-bottom: 8px; overflow-wrap: anywhere; }
+.unassigned-btns { display: flex; flex-wrap: wrap; gap: 8px; }
 .muted { color: var(--muted); }
 .small { font-size: 13px; }
 .row { display: flex; align-items: center; gap: 10px; }
