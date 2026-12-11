@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.74"
+APP_VERSION = "6.2.75"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -722,6 +722,45 @@ def _ensure_ledger_protocol_cols(db):
                        % _tbl)
 
 
+def _ensure_unassigned_sales(db):
+    """v6.2.75: unassigned_sales — sale candidates whose owner is
+    genuinely uncertain (sale_bucket_owner -> None). They count in
+    NOBODY's totals until the admin assigns them one-tap in the
+    panel ("if unsure whose list, ask me" — user 2026-12-11
+    14:50). One row per (backend, key name) so sibling entries of
+    a shared backend can never double-list a key. The meta cutoff
+    unassigned_since_v6275 is stamped the first time this runs
+    (install): only keys first seen from then on enter the list,
+    so pre-existing keys — the Khin trio above all — are never
+    resurrected into it. Same CREATE TABLE IF NOT EXISTS
+    self-heal pattern as sale_notes; old-SQLite (3.31) safe."""
+    db.execute("""CREATE TABLE IF NOT EXISTS unassigned_sales (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      backend_key TEXT NOT NULL,
+                      name TEXT NOT NULL,
+                      server_id INTEGER NOT NULL,
+                      sale_date TEXT NOT NULL,
+                      months INTEGER NOT NULL,
+                      country TEXT NOT NULL DEFAULT '',
+                      server_name TEXT NOT NULL DEFAULT '',
+                      created_at INTEGER NOT NULL,
+                      protocol TEXT NOT NULL DEFAULT '',
+                      gb REAL,
+                      price_ks INTEGER NOT NULL DEFAULT 0,
+                      reason TEXT NOT NULL DEFAULT '',
+                      status TEXT NOT NULL DEFAULT 'pending',
+                      assigned_owner TEXT NOT NULL DEFAULT '',
+                      first_seen_at INTEGER NOT NULL,
+                      last_seen_at INTEGER NOT NULL,
+                      assigned_at INTEGER NOT NULL DEFAULT 0,
+                      UNIQUE (backend_key, name))""")
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('unassigned_since_v6275', ?)",
+               (str(int(time.time())),))
+
+
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -913,6 +952,7 @@ def ensure_schema():
                               paid_date TEXT NOT NULL,
                               created_at INTEGER NOT NULL,
                               PRIMARY KEY (server_id, name))""")
+            _ensure_unassigned_sales(db)
             _ensure_ledger_protocol_cols(db)
             db.execute("""CREATE TABLE IF NOT EXISTS deleted_servers (
                               server_id INTEGER NOT NULL,
@@ -1490,6 +1530,7 @@ def init_db():
                       paid_date TEXT NOT NULL,
                       created_at INTEGER NOT NULL,
                       PRIMARY KEY (server_id, name))""")
+    _ensure_unassigned_sales(db)
     _ensure_ledger_protocol_cols(db)
     db.execute("""CREATE TABLE IF NOT EXISTS deleted_servers (
                       server_id INTEGER NOT NULL,
@@ -2018,15 +2059,21 @@ def _with_carried(c, move_row):
     return ca
 
 
-def _list_key_owner(name, entry, issuer_map, all_backend_ids):
+def _list_key_owner(name, entry, issuer_map, all_backend_ids,
+                    backend_owners=None, unassigned_map=None):
     """v6.2.57 (item 3): which owner a LIVE key belongs to in the
     key-overview lists (expired / expiring / low_gb) — the SAME
-    rule as the sold rows (see the live loop: issuer first, then
-    tag, then untagged-shared -> admin; single-owner backend ->
-    entry owner). The lists used to bucket by the SERVER ENTRY's
-    owner, so every shared-backend key landed in EVERY entry
-    owner's list (SBH's EXPIRED KEY list held X- and WW-tagged
-    keys). Returns the owner username."""
+    rule as the sold rows. v6.2.75: that rule is now the hard
+    rule (see sale_bucket_owner): issuer, then tag, then the
+    untagged rule — a reseller's own server is that reseller's,
+    never admin's; a genuinely uncertain shared-backend key
+    buckets as 'unassigned' (in nobody's list, matching the
+    unassigned sales list) instead of being dumped into admin.
+    An admin-assigned unassigned key buckets to its chosen
+    owner. backend_owners maps backend_key -> owner set (all
+    entries, not just visible); when a caller cannot supply it,
+    the visible entries' owners are unknown, so a shared
+    backend reads as uncertain rather than admin."""
     _bk = backend_key(entry)
     _issuer = issuer_for_backend(
         name, all_backend_ids.get(_bk, ()), issuer_map)
@@ -2035,10 +2082,17 @@ def _list_key_owner(name, entry, issuer_map, all_backend_ids):
     _tag = tag_owner_for_name(name, th_xi=_is_th_xi_entry(entry))
     if _tag is not None:
         return _tag
-    if len(all_backend_ids.get(_bk, ())) > 1:
-        return "admin"
-    return entry["owner"]
-
+    if unassigned_map:
+        _st = unassigned_map.get((_backend_key_str(_bk), name))
+        if _st and _st[0] in ("assigned", "resolved") and _st[1]:
+            return _st[1]
+    _owners = (backend_owners or {}).get(_bk)
+    if _owners is None:
+        if len(all_backend_ids.get(_bk, ())) > 1:
+            return "unassigned"
+        return entry["owner"]
+    return sale_bucket_owner(None, None, entry["owner"],
+                             _owners) or "unassigned"
 
 def is_new_key(meta_row, native_created_at, now=None):
     """v6.2.18 (item 1): does this key get the green New badge?
@@ -2474,23 +2528,265 @@ def row_sids_on_backend(name, backend_ids, row_owners):
             if sid in backend_ids]
 
 
-def shared_backend_sale_owner(issuer, tag_owner, has_panel_record):
-    """v6.2.67 (item 4, refined): the bucket owner for an untagged
-    sale candidate on a SHARED backend — or None = do not stage.
-    A recorded issuer wins; then a reseller tag; then a panel
-    record with no proven owner means the panel touched the key
-    but cannot prove it is the admin's, so it stages NOTHING
-    (a missing sale is visible and fixable; a wrong sale destroys
-    trust). Only a pure-native key (no panel row on ANY entry of
-    the backend) falls back to admin by the Dec 4 rule."""
+# v6.2.75: sellers who ALWAYS tag their native keys (SBH anywhere,
+# WWW prefix / ထိW suffix, X- prefix / TH-XI end suffix). On a
+# shared backend with no admin entry, an untagged native key can
+# only belong to a NON-tagging owner — the user's 2026-12-11 rule
+# for MK's server 51 (MK + WWW share the backend; WWW tags, so
+# untagged = MK's). Admin is NOT in this set: admin's untagged
+# native keys are clear only on admin's own single-owner servers.
+TAGGING_OWNERS = frozenset(("sbh04", "www93", "xxx09"))
+
+# v6.2.75: the Dec 10 Khin trio — ordered out of EVERY list
+# (2026-12-10 23:27 + reaffirmed 2026-12-11). They must never be
+# staged, and never resurrected into the unassigned list either.
+KHIN_TRIO = frozenset(("10-1-2027-Khin", "10-1-2027-Khin1",
+                       "10-1-2027-WaiPhyoNaung"))
+
+
+def sale_bucket_owner(issuer, tag_owner, entry_owner,
+                      backend_owners, has_nonstamp_record=False):
+    """v6.2.75 HARD RULE (user 2026-12-11 14:41-14:50): whose sale
+    is this — or None = genuinely uncertain, ask the admin (the
+    unassigned list), never guess. Order: (1) recorded issuer
+    wins unconditionally; (2) name tag wins; (3) untagged native:
+    a backend with ONE owner belongs to that owner (admin's own
+    12 servers -> admin; a reseller's own server -> that
+    reseller, NEVER admin); a shared backend WITH an admin entry
+    is uncertain (admin is only one of several sellers there —
+    "never dump everything into my list"); a shared backend with
+    NO admin entry: exactly one non-tagging owner -> that owner
+    (MK/WWW backend -> mk10, his explicit server-51 rule), zero
+    or several -> uncertain. A non-stamp panel record (add / move
+    / credit / swap) with no issuer on a SHARED backend is a
+    conflicting signal — the panel touched it and lost the proof
+    — so it is uncertain even where the untagged rule would be
+    clear (v6.2.67 no-guess, preserved). A bare stamp is only a
+    first-sight observation, not a record, so stamp-only native
+    keys follow the untagged rule. entry_owner is the scanned
+    entry's owner (the single-owner fallback); backend_owners is
+    every owner with an entry on the backend."""
     if issuer is not None:
         return issuer
     if tag_owner is not None:
         return tag_owner
-    if has_panel_record:
+    owners = set(backend_owners or ())
+    if len(owners) <= 1:
+        return entry_owner
+    if has_nonstamp_record:
         return None
-    return "admin"
+    if "admin" in owners:
+        return None
+    nontagging = owners - TAGGING_OWNERS
+    if len(nontagging) == 1:
+        return next(iter(nontagging))
+    return None
 
+
+def shared_backend_sale_owner(issuer, tag_owner, has_panel_record,
+                              entry_owner="admin",
+                              backend_owners=None):
+    """Back-compat wrapper (v6.2.67 name). v6.2.75 semantics: see
+    sale_bucket_owner. Callers that pass only the old three
+    arguments get the uncertain answer (None) for an untagged
+    shared-backend key instead of the old admin dump."""
+    if backend_owners is None:
+        # Old three-argument call: shared backend, owners
+        # unknown — uncertain, never the old admin dump.
+        if issuer is not None:
+            return issuer
+        return tag_owner
+    return sale_bucket_owner(issuer, tag_owner, entry_owner,
+                             backend_owners,
+                             has_nonstamp_record=has_panel_record)
+
+
+def _backend_key_str(bk):
+    return "%s|%s|%s" % (bk[0], bk[1] or "", bk[2] or "")
+
+
+def _unassigned_cutoff(db):
+    row = db.execute(
+        "SELECT value FROM meta WHERE "
+        "key='unassigned_since_v6275'").fetchone()
+    try:
+        return int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def unassigned_state_map(db=None):
+    """{(backend_key_str, name): (status, assigned_owner)} for
+    every unassigned_sales row — the scan reads it once so an
+    assigned key buckets to its chosen owner and a pending key
+    is never staged for anybody."""
+    db = db or get_db()
+    _ensure_unassigned_sales(db)
+    return {(r[0], r[1]): (r[2], r[3]) for r in db.execute(
+        "SELECT backend_key, name, status, assigned_owner "
+        "FROM unassigned_sales")}
+
+
+def record_unassigned_sale(db, bk, row, reason, first_seen_ts=0):
+    """Persist one uncertain sale candidate for the admin to
+    assign. row carries server_id / key / months / country /
+    server / created_at / protocol / gb / price_ks (the sold-row
+    shape). Eligibility (first-seen cutoff): the key's creation
+    time or its first-sight stamp must be at/after the v6.2.75
+    install cutoff — older keys never enter, and the Khin trio
+    never enters at any date. Re-scans refresh a PENDING row's
+    facts; an assigned/resolved row is never reopened. Does NOT
+    commit — the caller owns the transaction. Returns True when
+    a pending row stands after the call."""
+    name = row.get("key") or row.get("name") or ""
+    if not name or name in KHIN_TRIO:
+        return False
+    _ensure_unassigned_sales(db)
+    created = int(row.get("created_at") or 0)
+    if max(created, int(first_seen_ts or 0)) < _unassigned_cutoff(db):
+        return False
+    now = int(time.time())
+    sale_date = datetime.fromtimestamp(created, MM).date() \
+        if created else today_mm_date()
+    db.execute(
+        "INSERT INTO unassigned_sales(backend_key, name, "
+        "server_id, sale_date, months, country, server_name, "
+        "created_at, protocol, gb, price_ks, reason, status, "
+        "first_seen_at, last_seen_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', "
+        "?, ?) ON CONFLICT(backend_key, name) DO UPDATE SET "
+        "server_id=excluded.server_id, "
+        "sale_date=excluded.sale_date, months=excluded.months, "
+        "country=excluded.country, "
+        "server_name=excluded.server_name, "
+        "created_at=excluded.created_at, "
+        "protocol=excluded.protocol, gb=excluded.gb, "
+        "price_ks=excluded.price_ks, reason=excluded.reason, "
+        "last_seen_at=excluded.last_seen_at "
+        "WHERE unassigned_sales.status='pending'",
+        (_backend_key_str(bk), name, int(row.get("server_id") or 0),
+         sale_date.isoformat(), int(row.get("months") or 0),
+         row.get("country") or "", row.get("server") or "",
+         created, row.get("protocol") or "", row.get("gb"),
+         int(row.get("price_ks") or 0), reason or "", now, now))
+    got = db.execute(
+        "SELECT status FROM unassigned_sales WHERE "
+        "backend_key=? AND name=?",
+        (_backend_key_str(bk), name)).fetchone()
+    return bool(got and got[0] == "pending")
+
+
+def _book_assigned_sale(db, urow, owner):
+    """Book an unassigned row as `owner`'s sale on its first-seen
+    date, exactly once (the caller flips the status in the same
+    transaction). Today -> sold_stage (the scan re-stages it
+    under the assigned owner from then on); a past date ->
+    sold_ledger, like the one-time corrections, replacing any
+    staged/wrong-owner row for that date+name so it can never
+    double-count. The row points at the chosen owner's own entry
+    on the backend when one exists (a tap target they can open),
+    else the representative entry it was recorded from. Price
+    stays as recorded (0 = the UI fills the owner's preset).
+    Does NOT commit. Returns 'stage' or 'ledger'."""
+    server_id = urow["server_id"]
+    server_name = urow["server_name"]
+    country = urow["country"]
+    for r in db.execute(
+            "SELECT id, type, base_url, panel_path, owner, name, "
+            "country FROM servers"):
+        if r["owner"] == owner and _backend_key_str(
+                backend_key(dict(r))) == urow["backend_key"]:
+            server_id = r["id"]
+            server_name = r["name"]
+            country = r["country"] or country
+            break
+    vals = (urow["sale_date"], owner, server_id, urow["name"],
+            urow["months"], country, server_name,
+            urow["created_at"], urow["protocol"], urow["gb"],
+            urow["price_ks"])
+    if urow["sale_date"] >= today_mm_date().isoformat():
+        db.execute(
+            "INSERT INTO sold_stage(sale_date, owner, server_id, "
+            "name, months, country, server_name, created_at, "
+            "protocol, gb, price_ks) VALUES (?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?) ON CONFLICT(sale_date, server_id, "
+            "name) DO UPDATE SET owner=excluded.owner, "
+            "months=excluded.months, country=excluded.country, "
+            "server_name=excluded.server_name, "
+            "created_at=excluded.created_at, "
+            "protocol=excluded.protocol, gb=excluded.gb, "
+            "price_ks=excluded.price_ks", vals)
+        return "stage"
+    db.execute(
+        "DELETE FROM sold_stage WHERE sale_date=? AND name=?",
+        (urow["sale_date"], urow["name"]))
+    db.execute(
+        "DELETE FROM sold_ledger WHERE sale_date=? AND name=? "
+        "AND owner != ?", (urow["sale_date"], urow["name"], owner))
+    db.execute(
+        "INSERT OR IGNORE INTO sold_ledger(sale_date, owner, "
+        "server_id, name, months, country, server_name, "
+        "created_at, protocol, gb, price_ks) VALUES (?, ?, ?, "
+        "?, ?, ?, ?, ?, ?, ?, ?)", vals)
+    return "ledger"
+
+
+def resolve_unassigned_sale(db, bk, name, owner):
+    """Auto-resolve: a pending unassigned key gained proof
+    (issuer / tag / clear owner) — book it under the proven
+    owner and close the row. No-op when nothing is pending.
+    Does NOT commit."""
+    _ensure_unassigned_sales(db)
+    urow = db.execute(
+        "SELECT * FROM unassigned_sales WHERE backend_key=? "
+        "AND name=? AND status='pending'",
+        (_backend_key_str(bk), name)).fetchone()
+    if not urow:
+        return False
+    _book_assigned_sale(db, urow, owner)
+    db.execute(
+        "UPDATE unassigned_sales SET status='resolved', "
+        "assigned_owner=?, assigned_at=? WHERE id=?",
+        (owner, int(time.time()), urow["id"]))
+    return True
+
+
+def pending_unassigned_sales(db=None):
+    """The admin's unassigned list (oldest first) with the
+    one-tap owner choices: every owner with an entry on the
+    key's backend, admin first, plus admin when he has no entry
+    there. Display names from users; usernames are the values
+    the assign endpoint takes."""
+    db = db or get_db()
+    _ensure_unassigned_sales(db)
+    displays = {r[0]: (r[1] or r[0]) for r in db.execute(
+        "SELECT username, display_name FROM users")}
+    backend_owners = {}
+    for r in db.execute(
+            "SELECT type, base_url, panel_path, owner "
+            "FROM servers"):
+        backend_owners.setdefault(
+            _backend_key_str(backend_key(dict(r))),
+            set()).add(r["owner"])
+    rows = []
+    for r in db.execute(
+            "SELECT * FROM unassigned_sales "
+            "WHERE status='pending' ORDER BY created_at, id"):
+        owners = set(backend_owners.get(r["backend_key"], ()))
+        owners.add("admin")
+        ordered = sorted(owners,
+                         key=lambda o: (o != "admin", o))
+        rows.append({
+            "id": r["id"], "name": strip_key_date(r["name"]),
+            "key": r["name"], "server_id": r["server_id"],
+            "server": r["server_name"], "country": r["country"],
+            "months": r["months"], "protocol": r["protocol"],
+            "gb": r["gb"], "sale_date": r["sale_date"],
+            "created_at": r["created_at"], "reason": r["reason"],
+            "owners": [{"username": o,
+                        "display": displays.get(o, o)}
+                       for o in ordered]})
+    return rows
 
 def proven_owner_for_stage(db, server_id, name, sale_date):
     """v6.2.67 (item 5): the username behind the LATEST audit_log
@@ -2543,6 +2839,20 @@ def backend_entry_ids():
     for r in get_db().execute(
             "SELECT id, type, base_url, panel_path FROM servers"):
         groups.setdefault(backend_key(dict(r)), set()).add(r["id"])
+    return groups
+
+
+def backend_owners_map(db=None):
+    """v6.2.75: backend_key -> {owners with an entry on it},
+    across ALL servers (same all-entries scope as
+    backend_entry_ids — a reseller caller must still see that a
+    backend is shared, or the hard rule would read their entry
+    as single-owner)."""
+    db = db or get_db()
+    groups = {}
+    for r in db.execute(
+            "SELECT type, base_url, panel_path, owner FROM servers"):
+        groups.setdefault(backend_key(dict(r)), set()).add(r["owner"])
     return groups
 
 
@@ -3439,6 +3749,10 @@ def _pending_ledger_correction_targets(db):
             "SELECT value FROM meta WHERE key="
             "'ledger_nainglin_dec9_v6267'").fetchone():
         _targets.add(("2026-12-10", "NaingLin__9_3_2027"))
+    if not db.execute(
+            "SELECT value FROM meta WHERE key="
+            "'bhone_mintikyi_dec11_v6275'").fetchone():
+        _targets.add(("2026-12-11", "11-1-2027-BhoneMinTiKyi"))
     return _targets
 
 
@@ -3476,6 +3790,78 @@ def _fix_kyan_paid_date_v6270(db):
                "VALUES('paid_date_kyan_dec11_v6270', '1')")
     print("v6.2.70 KYan paid-date fix: marker set (paid 2026-12-10, "
           "issued 2026-12-11)", file=sys.stderr, flush=True)
+
+
+def _fix_bhone_mintikyi_dec11_v6275(db):
+    """v6.2.75: ONE-TIME correction for 11-1-2027-BhoneMinTiKyi
+    (user 2026-12-11 14:41-14:49, angry). A native VLESS 1M key
+    created directly on MK's backend (server 51 MK-TH157-186-V2,
+    owner mk10; no audit row, no panel_keys row, untagged) was
+    dumped into the ADMIN Dec 11 sales list by the old
+    untagged-shared fallback. Server 51 is MK's own server —
+    WWW only occasionally issues there and tags www/ww — so
+    untagged there is MK's. Move the Dec 11 row admin -> mk10,
+    in sold_stage, or in sold_ledger if Dec 11 already froze by
+    install time. Price stays as recorded (0 = the UI fills
+    MK's VLESS 1M 100GB preset, 4,000 Ks — never hardcoded
+    here). Flag bhone_mintikyi_dec11_v6275; runs BEFORE
+    clean_misattributed_stage_rows (and the row is a pending
+    correction target until the flag sets, so the repair can
+    never delete it first — the YawYing lesson). Absent row +
+    Dec 11 not frozen yet = retry next scan (flag unset);
+    absent + frozen = nothing to move, flag set. Never touches
+    any other row or day. Does NOT commit. Returns
+    (moved, where)."""
+    _name = "11-1-2027-BhoneMinTiKyi"
+    _date = "2026-12-11"
+    for _tbl in ("sold_stage", "sold_ledger"):
+        _mk = db.execute(
+            "SELECT 1 FROM %s WHERE sale_date=? AND name=? "
+            "AND owner='mk10' LIMIT 1" % _tbl,
+            (_date, _name)).fetchone()
+        _other = db.execute(
+            "SELECT owner FROM %s WHERE sale_date=? AND name=? "
+            "AND owner != 'mk10' LIMIT 1" % _tbl,
+            (_date, _name)).fetchone()
+        if _other and _mk:
+            db.execute(
+                "DELETE FROM %s WHERE sale_date=? AND name=? "
+                "AND owner != 'mk10'" % _tbl, (_date, _name))
+            db.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES"
+                "('bhone_mintikyi_dec11_v6275', '1')")
+            print("v6.2.75 BhoneMinTiKyi fix: duplicate %s row "
+                  "dropped (mk10 row already there)" % _tbl,
+                  file=sys.stderr, flush=True)
+            return (1, _tbl)
+        if _other:
+            db.execute(
+                "UPDATE %s SET owner='mk10' WHERE sale_date=? "
+                "AND name=? AND owner != 'mk10'" % _tbl,
+                (_date, _name))
+            db.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES"
+                "('bhone_mintikyi_dec11_v6275', '1')")
+            print("v6.2.75 BhoneMinTiKyi fix: Dec 11 %s row "
+                  "moved %s -> mk10" % (_tbl, _other[0]),
+                  file=sys.stderr, flush=True)
+            return (1, _tbl)
+        if _mk:
+            db.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES"
+                "('bhone_mintikyi_dec11_v6275', '1')")
+            return (0, "already")
+    if not db.execute(
+            "SELECT 1 FROM sold_ledger WHERE sale_date=? "
+            "LIMIT 1", (_date,)).fetchone():
+        return (0, "skip")
+    db.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES"
+        "('bhone_mintikyi_dec11_v6275', '1')")
+    print("v6.2.75 BhoneMinTiKyi fix: no Dec 11 row anywhere "
+          "and the day is frozen — nothing to move",
+          file=sys.stderr, flush=True)
+    return (0, "absent")
 
 
 def _fix_yawying_dec10_v6268(db):
@@ -3730,11 +4116,21 @@ def clean_misattributed_stage_rows(db=None):
         "AND base_url LIKE '%th-xi.giize.com%'").fetchall()}
     _servers = {}
     for _r in db.execute(
-            "SELECT id, type, base_url, panel_path FROM servers"):
+            "SELECT id, type, base_url, panel_path, owner "
+            "FROM servers"):
         _servers[_r[0]] = dict(_r)
     _shared = {}
+    _backend_owners = {}
     for _sid, _s in _servers.items():
         _shared.setdefault(backend_key(_s), set()).add(_sid)
+        _backend_owners.setdefault(
+            backend_key(_s), set()).add(_s["owner"])
+    # v6.2.75: non-stamp panel records per (server, name) and the
+    # unassigned state, for the hard-rule check at the end.
+    _nonstamp = {(r[0], r[1]) for r in db.execute(
+        "SELECT server_id, name FROM panel_keys "
+        "WHERE source != 'stamp'")}
+    _unassigned = unassigned_state_map(db)
     doomed = []
     # v6.2.51 (item 3): a PENDING panel credit is never a sale —
     # a staged row for one, under ANY owner, is a pre-fix leak
@@ -3884,16 +4280,43 @@ def clean_misattributed_stage_rows(db=None):
         if t and t != r["owner"]:
             doomed.append((r["sale_date"], r["owner"],
                            r["server_id"], _name))
-        elif t is None and r["owner"] != "admin":
-            # v6.2.50 (item 5): untagged on a shared backend is
-            # admin's — a row staged under a reseller is wrong.
-            # An unknown server id (deleted server) cannot be
-            # proven shared, so it is left alone.
+        elif t is None:
+            # v6.2.75 HARD RULE: an untagged staged row stands
+            # only under the owner sale_bucket_owner proves —
+            # a reseller's own server is that reseller's (never
+            # admin), admin only on admin's own single-owner
+            # servers, and a genuinely uncertain shared-backend
+            # row is doomed under EVERY owner (it belongs in
+            # the unassigned list, not in a guessed list; the
+            # scan records it there). An admin-assigned row
+            # stands under its chosen owner. The Khin trio is
+            # doomed under every owner, always. An unknown
+            # server id (deleted server) cannot be proven, so
+            # it is left alone.
             _srv = _servers.get(r["server_id"])
-            if _srv is not None and len(
-                    _shared.get(backend_key(_srv), ())) > 1:
+            if _name in KHIN_TRIO:
                 doomed.append((r["sale_date"], r["owner"],
                                r["server_id"], _name))
+            elif _srv is not None:
+                _bk = backend_key(_srv)
+                _st = _unassigned.get(
+                    (_backend_key_str(_bk), _name))
+                if _st and _st[0] in ("assigned", "resolved") \
+                        and _st[1]:
+                    if _st[1] != r["owner"]:
+                        doomed.append((r["sale_date"], r["owner"],
+                                       r["server_id"], _name))
+                else:
+                    _has_ns = any(
+                        (_sid, _name) in _nonstamp
+                        for _sid in _shared.get(_bk, ()))
+                    _want = sale_bucket_owner(
+                        None, None, _srv["owner"],
+                        _backend_owners.get(_bk, ()),
+                        has_nonstamp_record=_has_ns)
+                    if _want != r["owner"]:
+                        doomed.append((r["sale_date"], r["owner"],
+                                       r["server_id"], _name))
     for d, o, sid, n in doomed:
         db.execute(
             "DELETE FROM sold_stage WHERE sale_date=? AND owner=? "
@@ -5032,6 +5455,14 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.70 KYan paid-date fix failed: %r" % (exc,),
                       file=sys.stderr, flush=True)
+        if not db.execute(
+                "SELECT value FROM meta WHERE key="
+                "'bhone_mintikyi_dec11_v6275'").fetchone():
+            try:
+                _fix_bhone_mintikyi_dec11_v6275(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.75 BhoneMinTiKyi fix failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
         # v6.2.46: repair any misattributed staged rows BEFORE the
         # freeze below books them into the ledger.
         clean_misattributed_stage_rows(db)
@@ -7462,7 +7893,9 @@ def api_clients(server_id):
     # _list_key_owner): a panel-issued key belongs to its issuer
     # (panel_keys.issuer wins — 'add' rows, plus 'move' rows, whose
     # issuer rode along to the destination entry), a native key to
-    # its name tag, untagged on a shared backend to admin. Shared
+    # its name tag, untagged by the v6.2.75 hard rule (a
+    # reseller's own server is theirs, never admin; uncertain
+    # shared-backend keys belong to nobody's list). Shared
     # backends are resolved live via backend_key (never a hardcoded
     # server list), so any future shared server follows the same
     # rule. The TOTAL count (all owners' keys on this backend) is
@@ -7472,11 +7905,14 @@ def api_clients(server_id):
     for _k, _v in panel_issuers("move").items():
         _issuers.setdefault(_k, _v)
     _all_backend_ids = backend_entry_ids()
+    _backend_owners = backend_owners_map()
+    _unassigned_map = unassigned_state_map()
     _total_clients = len(_clients_out)
     _owned_out = []
     for _pc in _clients_out:
-        _pc["owner"] = _list_key_owner(_pc["name"], server, _issuers,
-                                       _all_backend_ids)
+        _pc["owner"] = _list_key_owner(
+            _pc["name"], server, _issuers, _all_backend_ids,
+            _backend_owners, _unassigned_map)
         if _pc["owner"] == _entry_owner:
             _owned_out.append(_pc)
     return jsonify({"ok": True, "server": server["name"],
@@ -8716,6 +9152,62 @@ def api_sales_paid_date():
                     "paid_date": paid_date.isoformat(),
                     "applied": _applied})
 
+
+
+@app.route("/api/sales/unassigned/assign", methods=["POST"])
+@login_required
+@require_admin
+def api_sales_unassigned_assign():
+    """v6.2.75: the admin assigns an uncertain sale to its owner
+    (one tap in the unassigned list — "if unsure whose list,
+    ask me"). Body {id, owner}. Books the sale under the chosen
+    owner on the key's first-seen date exactly once: today ->
+    sold_stage, a past (frozen) date -> sold_ledger like the
+    one-time corrections. A second assign of the same row is a
+    no-op answer, never a second sale. Session admin only —
+    tokens never reach here (login_required + require_admin)."""
+    data = request.get_json(silent=True) or {}
+    try:
+        uid = int(data.get("id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "id required"}), 400
+    owner = (data.get("owner") or "").strip()
+    if not owner:
+        return jsonify({"ok": False,
+                        "error": "owner required"}), 400
+    db = get_db()
+    _ensure_unassigned_sales(db)
+    if not db.execute(
+            "SELECT 1 FROM users WHERE username=?",
+            (owner,)).fetchone():
+        return jsonify({"ok": False,
+                        "error": "unknown owner"}), 400
+    urow = db.execute(
+        "SELECT * FROM unassigned_sales WHERE id=?",
+        (uid,)).fetchone()
+    if not urow:
+        return jsonify({"ok": False,
+                        "error": "not found"}), 404
+    if urow["status"] != "pending":
+        return jsonify({"ok": True, "already": True,
+                        "owner": urow["assigned_owner"],
+                        "name": urow["name"]})
+    where = _book_assigned_sale(db, urow, owner)
+    db.execute(
+        "UPDATE unassigned_sales SET status='assigned', "
+        "assigned_owner=?, assigned_at=? WHERE id=? "
+        "AND status='pending'",
+        (owner, int(time.time()), uid))
+    db.commit()
+    _audit("unassigned_assigned",
+           "Sale %s assigned to %s (%s, %s)"
+           % (urow["name"], owner, urow["sale_date"], where),
+           target=urow["name"], server_id=urow["server_id"])
+    refresh_overview_after_mutation()
+    return jsonify({"ok": True, "owner": owner,
+                    "name": urow["name"],
+                    "sale_date": urow["sale_date"],
+                    "applied": where})
 
 @app.route("/api/check-keys")
 @login_required
@@ -10068,6 +10560,11 @@ def _compute_overview_payload():
     # a row bucketed to the tag owner points at the tag owner's entry
     # (the buyer tap jumps to a server the owner can actually open).
     _sold_tagged_seen = set()
+    # v6.2.75: backend owners (ALL entries) + unassigned state,
+    # read once — the hard rule and the ask-the-admin list.
+    _backend_owners = backend_owners_map()
+    _unassigned_map = unassigned_state_map()
+    _unassigned_actions = []  # (kind, bk, row, reason, first_seen)
     _backend_owner_entry = {}
     for _s in servers:
         _backend_owner_entry.setdefault(
@@ -10210,7 +10707,9 @@ def _compute_overview_payload():
             # Computed here, once per key, so the online / total /
             # active counters below can bucket by owner too.
             _owner = _list_key_owner(c["name"], full, issuer_map,
-                                     all_backend_ids)
+                                     all_backend_ids,
+                                     _backend_owners,
+                                     _unassigned_map)
             _ost = _owner_stats.setdefault(
                 _owner, {"total": 0, "active": 0, "online": 0})
             if c.get("online") is True or (
@@ -10351,14 +10850,11 @@ def _compute_overview_payload():
                 _ca = _with_carried(
                     c, latest_move_maps[full["id"]].get(c["name"]))
                 _c_proto, _c_gb = _sold_proto_gb(full["type"], _ca)
-                _c_owner = tag_owner_for_name(
-                    c["name"], th_xi=_is_th_xi_entry(full))
-                _c_entry = full
-                if _c_owner is not None:
-                    _c_entry = _backend_owner_entry.get(
-                        (backend_key(full), _c_owner)) or full
-                else:
-                    _c_owner = full["owner"]
+                _c_owner = _list_key_owner(
+                    c["name"], full, issuer_map, all_backend_ids,
+                    _backend_owners, _unassigned_map)
+                _c_entry = _backend_owner_entry.get(
+                    (backend_key(full), _c_owner)) or full
                 _c_presets = _check_presets.get(_c_owner)
                 if _c_presets is None:
                     _c_presets = get_user_presets(_c_owner)
@@ -10476,72 +10972,83 @@ def _compute_overview_payload():
                 # admin's, any reseller issues = theirs.
                 # v6.2.46: TAG FIRST. A name carrying a seller's tag
                 # belongs to that seller ONLY — once per backend, in
-                # the tag owner's bucket, even when the panel created
-                # it on another entry (an 'add' row never overrides
-                # a tag). v6.2.50 (item 5): an UNTAGGED name on a
-                # SHARED backend is admin's (his 2026-12-04 rule:
-                # untagged = KHP's) — once per backend, in admin's
-                # bucket, pointing at admin's entry on the backend
-                # when one exists, else the scanned entry (admin
-                # can open every entry). On a single-owner backend
-                # untagged keeps the entry owner, as before.
+                # the tag owner's bucket. v6.2.75 HARD RULE: an
+                # untagged native key is the entry/backend owner's
+                # (a reseller's server -> that reseller, NEVER
+                # admin; admin only on admin's own servers), and a
+                # genuinely uncertain shared-backend key counts
+                # for nobody and goes to the admin's unassigned
+                # list to assign — never guessed, never dumped
+                # into admin (see sale_bucket_owner).
                 _proto, _gb = _sold_proto_gb(full["type"], c)
+                _bk = backend_key(full)
+                if (_bk, c["name"]) in _sold_tagged_seen:
+                    continue
+                _sold_tagged_seen.add((_bk, c["name"]))
+                if c["name"] in KHIN_TRIO:
+                    # Ordered out of every list — never staged,
+                    # never unassigned (see KHIN_TRIO).
+                    continue
                 _issuer = issuer_for_backend(
                     c["name"], same_backend_ids, issuer_map)
                 _tag_owner = tag_owner_for_name(
                     c["name"], th_xi=_is_th_xi_entry(full))
-                if _issuer is not None:
-                    _bk = backend_key(full)
-                    if (_bk, c["name"]) in _sold_tagged_seen:
-                        continue
-                    _sold_tagged_seen.add((_bk, c["name"]))
-                    _bucket_owner = _issuer
-                    _row_entry = _backend_owner_entry.get(
-                        (_bk, _issuer)) or full
-                elif _tag_owner is not None:
-                    _bk = backend_key(full)
-                    if (_bk, c["name"]) in _sold_tagged_seen:
-                        continue
-                    _sold_tagged_seen.add((_bk, c["name"]))
-                    _bucket_owner = _tag_owner
-                    _row_entry = _backend_owner_entry.get(
-                        (_bk, _tag_owner)) or full
-                elif len(all_backend_ids.get(backend_key(full), ())) > 1:
-                    # v6.2.67 (item 4, REFINED): no guessing on a
-                    # shared backend. Untagged + no recorded issuer
-                    # stages as admin ONLY when the panel holds NO
-                    # row for the key on ANY entry of the backend
-                    # (pure native — the Dec 4 rule, untagged =
-                    # KHP's). Any panel row at all (stamp /
-                    # issuer-less 'add' / move / credit / swap)
-                    # means the panel touched it but cannot prove
-                    # it is the admin's → stage NOTHING, and do
-                    # NOT mark it seen (another entry must still
-                    # get its own chance to prove an owner).
-                    _bk = backend_key(full)
-                    _bucket_owner = shared_backend_sale_owner(
-                        _issuer, _tag_owner,
-                        bool(row_sids_on_backend(
-                            c["name"], same_backend_ids, row_owners)))
-                    if _bucket_owner is None:
-                        continue
-                    if (_bk, c["name"]) in _sold_tagged_seen:
-                        continue
-                    _sold_tagged_seen.add((_bk, c["name"]))
-                    _row_entry = _backend_owner_entry.get(
-                        (_bk, _bucket_owner)) or full
-                else:
-                    _bucket_owner = full["owner"]
-                    _row_entry = full
-                # v6.2.49 (item 9): the actual price paid rides the
-                # row — the row's own entry first, then any entry on
-                # the same backend (see the _price_map note above).
+                _has_ns = bool(
+                    nonsale_sids_on_backend(
+                        c["name"], same_backend_ids,
+                        nonsale_owners)
+                    or [sid for sid in
+                        add_owners.get(c["name"]) or ()
+                        if sid in same_backend_ids])
+                _bucket_owner = sale_bucket_owner(
+                    _issuer, _tag_owner, full["owner"],
+                    _backend_owners.get(_bk, ()),
+                    has_nonstamp_record=_has_ns)
+                if _bucket_owner is None and _has_ns:
+                    # Audit proof (YawYing pattern): the latest
+                    # key_created / credit_paid event on the sale
+                    # day names the owner even when the issuer
+                    # was lost — that proof decides, no asking.
+                    for _sid in same_backend_ids:
+                        _proven = proven_owner_for_stage(
+                            get_db(), _sid, c["name"], cdate)
+                        if _proven:
+                            _bucket_owner = _proven
+                            break
+                _ustate = _unassigned_map.get(
+                    (_backend_key_str(_bk), c["name"]))
+                if _bucket_owner is None and _ustate and \
+                        _ustate[0] in ("assigned", "resolved") \
+                        and _ustate[1]:
+                    _bucket_owner = _ustate[1]
+                _row_entry = _backend_owner_entry.get(
+                    (_bk, _bucket_owner)) or full
                 _price = _price_map.get((_row_entry["id"], c["name"]))
                 if _price is None:
                     for _sid in same_backend_ids:
                         _price = _price_map.get((_sid, c["name"]))
                         if _price is not None:
                             break
+                if _bucket_owner is None:
+                    # Genuinely uncertain — counts for NOBODY,
+                    # surfaces in the admin's unassigned list.
+                    _unassigned_actions.append((
+                        "record", _bk, {
+                            "server_id": full["id"],
+                            "key": c["name"], "months": months,
+                            "country": full["country"],
+                            "server": full["name"],
+                            "created_at": created,
+                            "protocol": _proto, "gb": _gb,
+                            "price_ks": _price or 0},
+                        "shared backend, no issuer/tag",
+                        seen.get(c["name"]) or 0))
+                    continue
+                if _ustate and _ustate[0] == "pending":
+                    _unassigned_actions.append((
+                        "resolve", _bk,
+                        {"key": c["name"],
+                         "owner": _bucket_owner}, "", 0))
                 sold_by_owner_rows.setdefault(
                     _bucket_owner, []).append({
                     "name": strip_key_date(c["name"]),
@@ -10655,43 +11162,62 @@ def _compute_overview_payload():
                     (m.get("to_server_id"), m["key_name"]))
                 _m_tag = tag_owner_for_name(
                     m["key_name"], th_xi=_is_th_xi_entry(full))
-                if _m_issuer is not None:
-                    _m_bk = backend_key(full)
-                    if (_m_bk, m["key_name"]) in _sold_tagged_seen:
-                        continue
-                    _sold_tagged_seen.add((_m_bk, m["key_name"]))
-                    _m_bucket = _m_issuer
-                elif _m_tag is not None:
-                    _m_bk = backend_key(full)
-                    if (_m_bk, m["key_name"]) in _sold_tagged_seen:
-                        continue
-                    _sold_tagged_seen.add((_m_bk, m["key_name"]))
-                    _m_bucket = _m_tag
-                elif len(all_backend_ids.get(backend_key(full), ())) > 1:
-                    _m_bk = backend_key(full)
-                    if (_m_bk, m["key_name"]) in _sold_tagged_seen:
-                        continue
-                    _sold_tagged_seen.add((_m_bk, m["key_name"]))
-                    _m_bucket = "admin"
-                else:
-                    _m_bucket = full["owner"]
-                # v6.2.49 (item 9): the actual price paid rides the
-                # row too (source entry first, then the backend).
+                _m_bk = backend_key(full)
+                if (_m_bk, m["key_name"]) in _sold_tagged_seen:
+                    continue
+                _sold_tagged_seen.add((_m_bk, m["key_name"]))
+                if m["key_name"] in KHIN_TRIO:
+                    continue
+                # v6.2.75 HARD RULE here too: a moved sale with
+                # no issuer/tag follows sale_bucket_owner on the
+                # SOURCE backend — never dumped into admin;
+                # uncertain goes to the unassigned list. The
+                # move record alone is not a conflicting signal
+                # (an untagged MK/WWW-backend sale stays MK's
+                # after a move, exactly as it was live).
+                _m_bucket = sale_bucket_owner(
+                    _m_issuer, _m_tag, full["owner"],
+                    _backend_owners.get(_m_bk, ()),
+                    has_nonstamp_record=False)
+                if _m_bucket is None:
+                    for _sid in same_backend_ids:
+                        _proven = proven_owner_for_stage(
+                            get_db(), _sid, m["key_name"], mdate)
+                        if _proven:
+                            _m_bucket = _proven
+                            break
+                _m_ustate = _unassigned_map.get(
+                    (_backend_key_str(_m_bk), m["key_name"]))
+                if _m_bucket is None and _m_ustate and \
+                        _m_ustate[0] in ("assigned", "resolved") \
+                        and _m_ustate[1]:
+                    _m_bucket = _m_ustate[1]
                 _m_price = _price_map.get((full["id"], m["key_name"]))
                 if _m_price is None:
                     for _sid in same_backend_ids:
                         _m_price = _price_map.get((_sid, m["key_name"]))
                         if _m_price is not None:
                             break
-                # v6.2.58 (item 8): the tap target jumps to the
-                # key's CURRENT server — the latest move's
-                # destination — not the source server the sale
-                # re-adds from (the key no longer lives there).
-                # Only when the key is live on that destination
-                # backend; otherwise the first visible entry whose
-                # backend has it live; otherwise the source entry
-                # (a reseller must never be pointed at a server
-                # they cannot open).
+                if _m_bucket is None:
+                    _unassigned_actions.append((
+                        "record", _m_bk, {
+                            "server_id": full["id"],
+                            "key": m["key_name"],
+                            "months": m["months"],
+                            "country": full["country"],
+                            "server": full["name"],
+                            "created_at": m["orig_created_at"],
+                            "protocol": _rproto, "gb": _rgb,
+                            "price_ks": _m_price or 0},
+                        "moved sale, shared backend, "
+                        "no issuer/tag",
+                        m.get("moved_at") or 0))
+                    continue
+                if _m_ustate and _m_ustate[0] == "pending":
+                    _unassigned_actions.append((
+                        "resolve", _m_bk,
+                        {"key": m["key_name"],
+                         "owner": _m_bucket}, "", 0))
                 _cur_sid = _latest_move_dest.get(m["key_name"])
                 _cur_bk = _sid_to_backend.get(_cur_sid or 0)
                 if not _cur_bk or not any(
@@ -10771,6 +11297,19 @@ def _compute_overview_payload():
     # day (total30 inflates).
     _ok_server_ids = {s["id"] for s in servers
                       if scan_results[backend_key(s)][2]}
+    # v6.2.75: persist this scan's unassigned records / auto-
+    # resolves BEFORE staging, so clean_misattributed_stage_rows
+    # sees assigned rows as proven and pending rows as nobody's.
+    if _unassigned_actions:
+        _udb = get_db()
+        for _kind, _bk, _row, _reason, _fs in _unassigned_actions:
+            if _kind == "record":
+                record_unassigned_sale(_udb, _bk, _row, _reason,
+                                       first_seen_ts=_fs)
+            else:
+                resolve_unassigned_sale(_udb, _bk, _row["key"],
+                                        _row["owner"])
+        _udb.commit()
     stage_and_freeze_sold(
         [b for b in sold_all
          if datetime.fromtimestamp(b["created_at"], MM).date()
@@ -11061,6 +11600,14 @@ def _compute_overview_payload():
     # No new scan, no new query: the day payloads are already built
     # above. Admin sums every owner; a reseller reads only their own
     # day payload (their sold_by_owner is None).
+    # v6.2.75: uncertain sales awaiting the admin's one-tap
+    # assignment — admin only, in nobody's totals until assigned.
+    _unassigned_rows = (pending_unassigned_sales()
+                        if current_user()["role"] == "admin"
+                        else [])
+    payload["unassigned_sales"] = (
+        {"count": len(_unassigned_rows), "rows": _unassigned_rows}
+        if current_user()["role"] == "admin" else None)
     payload["today_vs_yesterday"] = {
         "today": _day_totals(payload, today, today),
         "yesterday": _day_totals(payload, _yesterday, today),
