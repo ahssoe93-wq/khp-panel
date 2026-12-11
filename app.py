@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.73"
+APP_VERSION = "6.2.74"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1180,6 +1180,58 @@ def ensure_schema():
         _SCHEMA_HEALED.add(DB_PATH)
 
 
+# ---------------------------------------------------------------- telegram bot seed (v6.2.74)
+# Idempotent seed for telegram_mapping: (telegram_username, panel
+# username). telegram_id stays NULL until the bot's first call
+# backfills it (see _resolve_bot_actor). Admin accounts: @KHP25,
+# @KHP_CUS_GIFT, @KHP77777 (all the user's own accounts, confirmed
+# 2026-12-11). MK / DOLLY is @Happdolly -> mk10. Defined here —
+# before init_db() runs at import — because init_db() (not
+# ensure_schema) is where the api_token / bot_token generation
+# lives, and the seed runs beside it.
+_TELEGRAM_MAPPING_SEED = (
+    ("sth381", "sth28"),
+    ("sbh4206", "sbh04"),
+    ("www461", "www93"),
+    ("x2974x", "xxx09"),
+    ("maythulay6789", "mt95"),
+    ("happdolly", "mk10"),
+    ("khp25", "admin"),
+    ("khp_cus_gift", "admin"),
+    ("khp77777", "admin"),
+)
+
+
+def _seed_telegram_mapping(db):
+    """v6.2.74: idempotent seed of telegram_mapping from
+    _TELEGRAM_MAPPING_SEED. Runs in init_db on the raw connection.
+    A seed row is inserted only when its panel user already exists
+    in users; the meta flag is set only once EVERY seed row is in,
+    so a fresh DB (admin not created yet) retries on the next
+    process start instead of silently skipping. Rows already
+    present (e.g. a pending proposal the bot created) are left
+    alone — INSERT OR IGNORE never overwrites."""
+    if db.execute("SELECT value FROM meta WHERE key="
+                  "'telegram_mapping_seeded_v6274'").fetchone():
+        return
+    users = {r[0] for r in
+             db.execute("SELECT username FROM users").fetchall()}
+    now = int(time.time())
+    done = True
+    for uname, panel_user in _TELEGRAM_MAPPING_SEED:
+        if panel_user not in users:
+            done = False
+            continue
+        db.execute(
+            "INSERT OR IGNORE INTO telegram_mapping(telegram_id, "
+            "telegram_username, panel_username, status, created_at, "
+            "updated_at) VALUES(NULL, ?, ?, 'active', ?, ?)",
+            (uname, panel_user, now, now))
+    if done:
+        db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES("
+                   "'telegram_mapping_seeded_v6274', '1')")
+
+
 def get_db():
     ensure_schema()
     if "db" not in g:
@@ -1490,6 +1542,33 @@ def init_db():
     if not row:
         db.execute("INSERT INTO meta(key, value) VALUES('api_token', ?)",
                    (secrets.token_urlsafe(32),))
+    # v6.2.74: the Telegram Admin Bot token — a DEDICATED token for
+    # the bot, separate from the panel API token. Same pattern as the
+    # API token above (generated once, stored in meta, shown in
+    # Settings to the admin only, rotatable from Settings). The bot
+    # token is accepted ONLY on the key APIs (via key_api_auth) and
+    # the /api/bot/* endpoints — NEVER on admin routes (servers,
+    # users, settings, backup); login_required answers a valid bot
+    # token on those with 403, exactly like a valid API token.
+    row = db.execute("SELECT value FROM meta WHERE key='bot_token'"
+                     ).fetchone()
+    if not row:
+        db.execute("INSERT INTO meta(key, value) VALUES('bot_token', ?)",
+                   (secrets.token_urlsafe(32),))
+    # v6.2.74: Telegram -> panel-user mapping. telegram_id is NULL
+    # until the bot's first call backfills it (see
+    # _resolve_bot_actor); telegram_username is stored lowercase;
+    # panel_username NULL = pending (not yet assigned by the admin);
+    # status 'active'/'pending'. Old-SQLite-3.31-safe SQL only.
+    db.execute("""CREATE TABLE IF NOT EXISTS telegram_mapping (
+                      id INTEGER PRIMARY KEY,
+                      telegram_id INTEGER NULL UNIQUE,
+                      telegram_username TEXT NULL UNIQUE,
+                      panel_username TEXT NULL,
+                      status TEXT NOT NULL DEFAULT 'pending',
+                      created_at INTEGER NOT NULL,
+                      updated_at INTEGER NOT NULL)""")
+    _seed_telegram_mapping(db)
     db.commit()
     migrate_legacy_admin(db)
     db.close()
@@ -1520,6 +1599,85 @@ def migrate_legacy_admin(db):
 
 
 init_db()
+
+
+def _parse_telegram_id(value):
+    """A Telegram numeric id from a request value, or None when
+    absent / unparseable / not positive."""
+    try:
+        tid = int(value)
+    except (TypeError, ValueError):
+        return None
+    return tid if tid > 0 else None
+
+
+def _telegram_mapping_out(row):
+    """One telegram_mapping row as the Settings API returns it."""
+    if not row:
+        return None
+    return {"id": row["id"], "telegram_id": row["telegram_id"],
+            "telegram_username": row["telegram_username"],
+            "panel_username": row["panel_username"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"]}
+
+
+def _resolve_bot_actor(telegram_id, telegram_username):
+    """v6.2.74: resolve a Telegram caller to a panel actor via the
+    mapping table. Lookup order: telegram_id first when present,
+    else telegram_username (case-insensitive — stored lowercase).
+    When a row matched by username still has a NULL telegram_id and
+    the request carried one, backfill it; when a row matched by
+    telegram_id carries a different stored username, update the
+    stored username to the current one. A uniqueness race on either
+    backfill is swallowed — the old value stays and the call still
+    resolves. Returns the actor dict {username, role,
+    display_name} or None when the caller is unmapped, pending, or
+    stale (panel_username unset, or the panel user no longer
+    exists) — a stale mapping must never act."""
+    db = get_db()
+    uname = (telegram_username or "").strip().lstrip("@").lower() or None
+    row = None
+    matched_by = None
+    if telegram_id:
+        row = db.execute("SELECT * FROM telegram_mapping WHERE "
+                         "telegram_id=?", (telegram_id,)).fetchone()
+        if row:
+            matched_by = "id"
+    if row is None and uname:
+        row = db.execute("SELECT * FROM telegram_mapping WHERE "
+                         "telegram_username=?", (uname,)).fetchone()
+        if row:
+            matched_by = "username"
+    if row is None:
+        return None
+    now = int(time.time())
+    if matched_by == "username" and telegram_id \
+            and not row["telegram_id"]:
+        try:
+            db.execute("UPDATE telegram_mapping SET telegram_id=?, "
+                       "updated_at=? WHERE id=?",
+                       (telegram_id, now, row["id"]))
+            db.commit()
+        except sqlite3.IntegrityError:
+            db.rollback()
+    elif matched_by == "id" and uname \
+            and row["telegram_username"] != uname:
+        try:
+            db.execute("UPDATE telegram_mapping SET "
+                       "telegram_username=?, updated_at=? WHERE id=?",
+                       (uname, now, row["id"]))
+            db.commit()
+        except sqlite3.IntegrityError:
+            db.rollback()
+    if row["status"] != "active" or not row["panel_username"]:
+        return None
+    user = get_user(row["panel_username"])
+    if not user:
+        return None
+    return {"username": user["username"], "role": user["role"],
+            "display_name": user["display_name"] or user["username"]}
 
 
 def meta_get(key):
@@ -5662,7 +5820,17 @@ if _env_pw:
 # ---------------------------------------------------------------- auth
 def current_user():
     """The logged-in user from the session (admin when nothing is set,
-    e.g. the legacy single-admin session)."""
+    e.g. the legacy single-admin session). v6.2.74: a bot-token call
+    sets g.bot_actor — the panel-resolved Telegram actor — which wins
+    over the (empty) session, so _owned_server, _audit, the issuer
+    in note_key_created and sale staging all see the TRUE actor."""
+    try:
+        bot = getattr(g, "bot_actor", None)
+    except RuntimeError:
+        bot = None
+    if bot:
+        return {"username": bot["username"], "role": bot["role"],
+                "display_name": bot["display_name"]}
     return {"username": session.get("username") or "admin",
             "role": session.get("role") or "admin",
             "display_name": session.get("display_name") or "KHP PANEL"}
@@ -5686,12 +5854,18 @@ def login_required(fn):
                 # non-key route is out of scope, not unauthenticated
                 # — 403, so a script can tell "wrong route" from
                 # "not logged in". Any other (or no) credential is
-                # still 401, exactly as before.
+                # still 401, exactly as before. v6.2.74: a valid
+                # BOT token is out of scope on admin routes too —
+                # same 403, never a session.
                 auth = (request.headers.get("Authorization") or "")
                 tok = auth[7:].strip() \
                     if auth.startswith("Bearer ") else ""
                 want = _api_token()
-                if tok and want and hmac.compare_digest(tok, want):
+                want_bot = _bot_token()
+                if tok and ((want
+                             and hmac.compare_digest(tok, want))
+                            or (want_bot
+                                and hmac.compare_digest(tok, want_bot))):
                     return jsonify({"ok": False,
                                     "error": "admin only"}), 403
                 return jsonify({"ok": False, "error": "login required"}), 401
@@ -5760,21 +5934,33 @@ def _api_token():
     return meta_get("api_token") or ""
 
 
-def api_token_auth(fn):
-    """v6.2.62 (item 4): key APIs accept a logged-in session (ANY
-    user — resellers keep working exactly as today, via the
-    login_required checks below) OR the panel API token
-    (Authorization: Bearer <token>). A token call acts as the
-    admin: current_user() defaults to admin with no session, so
-    _owned_server() sees every server and _audit() records the
-    calls as admin, exactly like a logged-in admin session. The
-    token is scoped to the key APIs ONLY — it is NEVER accepted on
-    admin routes (servers, users, settings, backup); those keep
-    login_required, which answers a valid API token with 403 (see
-    there). No credentials at all -> 401 (same as login_required);
-    a wrong or rotated-old token -> 403. The token value is never
-    logged, never printed, and never appears in any response other
-    than the Settings get/regenerate endpoints."""
+def _bot_token():
+    """v6.2.74: the dedicated Telegram Admin Bot token (meta)."""
+    return meta_get("bot_token") or ""
+
+
+def key_api_auth(fn):
+    """v6.2.74: key APIs accept three callers — a logged-in session
+    (ANY user — resellers keep working exactly as today, via the
+    login_required checks below), the panel API token
+    (Authorization: Bearer <token>, acts as the admin — see
+    v6.2.62), OR the dedicated bot token (Bearer <bot token>) plus
+    the Telegram caller in X-Telegram-User-Id /
+    X-Telegram-Username headers. The bot token resolves its actor
+    through the panel's OWN telegram_mapping table
+    (_resolve_bot_actor) and sets g.bot_actor, so current_user()
+    is the TRUE actor and _owned_server, _audit, the issuer and
+    sale staging all work unchanged. The actor is NEVER taken from
+    a caller-asserted issuer / as_user parameter — no such
+    parameter exists on any endpoint. The bot token is scoped to
+    the key APIs ONLY — it is NEVER accepted on admin routes
+    (servers, users, settings, backup); those keep login_required,
+    which answers a valid bot token with 403. No credentials at
+    all -> 401; a wrong or rotated-old token -> 403; a valid bot
+    token whose Telegram user is unmapped / pending / stale ->
+    403 telegram_not_linked. Neither token value is ever logged,
+    printed, or returned except by the Settings get/regenerate
+    endpoints."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         if session.get("logged_in"):
@@ -5786,6 +5972,48 @@ def api_token_auth(fn):
         want = _api_token()
         if want and hmac.compare_digest(token, want):
             g.api_token_auth = True
+            return fn(*args, **kwargs)
+        want_bot = _bot_token()
+        if want_bot and hmac.compare_digest(token, want_bot):
+            tid = _parse_telegram_id(
+                request.headers.get("X-Telegram-User-Id"))
+            actor = _resolve_bot_actor(
+                tid, request.headers.get("X-Telegram-Username") or "")
+            if actor is None:
+                return jsonify({
+                    "ok": False, "error": "telegram_not_linked",
+                    "message": "This Telegram account is not linked "
+                               "to a panel user yet — ask the admin to "
+                               "approve it in Settings."}), 403
+            g.bot_actor = actor
+            g.bot_auth = True
+            return fn(*args, **kwargs)
+        return jsonify({"ok": False, "error": "admin only"}), 403
+    return wrapper
+
+
+# Backwards-compat alias: the decorator was api_token_auth before
+# v6.2.74 (same behaviour for session + API-token callers).
+api_token_auth = key_api_auth
+
+
+def bot_token_auth(fn):
+    """v6.2.74: the /api/bot/mapping/* endpoints — bot token only,
+    with NO actor resolution (these exist precisely for callers
+    who are not mapped yet: propose + status). A logged-in session
+    is accepted too (the admin checking a mapping from the web).
+    The panel API token is NOT accepted here. No token -> 401;
+    a wrong token -> 403."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if session.get("logged_in"):
+            return login_required(fn)(*args, **kwargs)
+        auth = (request.headers.get("Authorization") or "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not token:
+            return jsonify({"ok": False, "error": "login required"}), 401
+        want = _bot_token()
+        if want and hmac.compare_digest(token, want):
             return fn(*args, **kwargs)
         return jsonify({"ok": False, "error": "admin only"}), 403
     return wrapper
@@ -7119,7 +7347,7 @@ def api_health():
 
 
 @app.route("/api/server/<int:server_id>/clients")
-@api_token_auth
+@key_api_auth
 def api_clients(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -7262,7 +7490,7 @@ def api_clients(server_id):
 
 
 @app.route("/api/server/<int:server_id>/link/<path:name>")
-@api_token_auth
+@key_api_auth
 def api_link(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -7294,7 +7522,7 @@ def _parse_expiry_time(data):
 
 
 @app.route("/api/server/<int:server_id>/add-key", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_add_key(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -7482,7 +7710,7 @@ def api_add_key(server_id):
 
 
 @app.route("/api/server/<int:server_id>/delete-key", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_delete_key(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -7840,7 +8068,7 @@ def _merged_links(client, rec):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/renew",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_renew_key(server_id, name):
     """Renew +1..+6 months: new expiry = old expiry + 30..180 days.
     The key is RENAMED to the new date (the name encodes the expiry) and
@@ -7893,7 +8121,7 @@ def api_renew_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/swap",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_swap_key(server_id, name):
     """Swap: DELETE the old client first, then create a fresh one with the
     SAME name / expiry / GB but a fresh password. Used when a key does not
@@ -7937,7 +8165,7 @@ def api_swap_key(server_id, name):
 # ---------------------------------------------------------------- v6.2.22 (W2, items 2+4): change server + moved keys
 @app.route("/api/server/<int:server_id>/clients/<path:name>/move",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_move_key(server_id, name):
     """Change Server: move a key to another server the caller owns.
     The old key is DELETED and a new one is created on the target
@@ -8401,7 +8629,7 @@ def api_credits_paid():
 
 
 @app.route("/api/sales/paid-date", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_sales_paid_date():
     """v6.2.70: record the PAYMENT date of a sale for the
     missed-payment note rule. Body {server_id, name, paid_date}:
@@ -8518,7 +8746,7 @@ def api_check_keys():
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/toggle",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_toggle_key(server_id, name):
     """Disable / enable a key. Body: {"enable": true/false}."""
     server, err = _key_action_server(server_id)
@@ -8543,7 +8771,7 @@ def api_toggle_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/gb",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_gb_key(server_id, name):
     """Change a key's GB limit. Body: {"gb": 400|500|1000|1500}."""
     server, err = _key_action_server(server_id)
@@ -8574,7 +8802,7 @@ def api_gb_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/edit",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_edit_key(server_id, name):
     """Edit a key (v3): custom GB limit and/or expiry date. Body:
     {"gb": <GB number, optional>, "expiry_date": "YYYY-MM-DD", optional,
@@ -8847,7 +9075,7 @@ def _parse_vless_link(q):
 
 
 @app.route("/api/search")
-@api_token_auth
+@key_api_auth
 def api_search():
     q_raw = (request.args.get("q") or "").strip()
     if len(q_raw) < 2:
@@ -8956,7 +9184,7 @@ def api_search():
 
 
 @app.route("/api/server/<int:server_id>/match-link", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_match_link(server_id):
     # v6.2.25 (item i): the server page's pasted-WHOLE-link search.
     # The browser payload (public_client) deliberately omits
@@ -10846,7 +11074,7 @@ def _compute_overview_payload():
 
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/last-online")
-@api_token_auth
+@key_api_auth
 def api_client_last_online(server_id, name):
     """v6.2.29 (W1, item 6): last time this key was online, on TAP
     only (never with the key list or the dashboard). 3X-UI: POST
@@ -10869,7 +11097,7 @@ def api_client_last_online(server_id, name):
 
 
 @app.route("/api/server/<int:server_id>/test", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_test(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -10886,7 +11114,7 @@ def api_test(server_id):
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/diagnose",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_diagnose_key(server_id, name):
     """v6.2.25 (item bb1) Key Doctor: one tap diagnoses a key, in
     order — (1) panel reachability for this server, (2) the client
@@ -11202,7 +11430,7 @@ def api_delete_server(server_id):
 
 # ---------------------------------------------------------------- VLESS (v6, 3X-UI only)
 @app.route("/api/server/<int:server_id>/vless-clients")
-@api_token_auth
+@key_api_auth
 def api_vless_clients(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -11230,7 +11458,7 @@ def api_vless_clients(server_id):
 
 
 @app.route("/api/server/<int:server_id>/vless-link/<path:name>")
-@api_token_auth
+@key_api_auth
 def api_vless_link(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -11250,7 +11478,7 @@ def api_vless_link(server_id, name):
 
 
 @app.route("/api/server/<int:server_id>/subscription-link/<path:name>")
-@api_token_auth
+@key_api_auth
 def api_subscription_link(server_id, name):
     """v6.2.6: the client's SUBSCRIPTION link — what 3xui shows in its
     Sub-info dialog — not the ss:///vless:// key links, which already
@@ -11273,7 +11501,7 @@ def api_subscription_link(server_id, name):
 
 
 @app.route("/api/server/<int:server_id>/add-vless-key", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_add_vless_key(server_id):
     """Create a VLESS key: the SAME UUID on every vless inbound.
     Same name/GB/date rules as the Outline add-key route."""
@@ -11450,7 +11678,7 @@ def api_add_vless_key(server_id):
 
 # ---------------------------------------------------------------- v6.1 bulk keys
 @app.route("/api/server/<int:server_id>/bulk-add-key", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_bulk_add_key(server_id):
     """Create N keys at once: {base}-{i}___DD_MM_YYYY, i = 1..N.
     The GB comes from the SERVER OWNER's preset tier for the chosen
@@ -11610,7 +11838,7 @@ def _bulk_delete_exact_name(client, server_type, name):
 
 
 @app.route("/api/server/<int:server_id>/bulk-delete-key", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_bulk_delete_key(server_id):
     """Delete several keys at once. Body: {"items": [{"name": ...,
     "protocol": "outline"|"vless"|"both"}]} (protocol defaults to
@@ -11696,7 +11924,7 @@ def api_bulk_delete_key(server_id):
 
 
 @app.route("/api/server/<int:server_id>/bulk-renew-key", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_bulk_renew_key(server_id):
     """v6.1.3: renew several EXPIRING keys at once. Body:
     {"items": [{"name": ..., "protocol": "outline"|"vless"|"both"}],
@@ -11766,7 +11994,7 @@ def api_bulk_renew_key(server_id):
 
 
 @app.route("/api/server/<int:server_id>/export")
-@api_token_auth
+@key_api_auth
 def api_export_server(server_id):
     """v6.1.3: download ALL keys on one server as CSV (backup).
     Columns: name, link, vless_link, expiry, gb_limit, used_gb,
@@ -11825,7 +12053,7 @@ def api_export_server(server_id):
 
 
 @app.route("/api/server/<int:server_id>/delete-vless-key", methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_delete_vless_key(server_id):
     server, err = _owned_server(server_id)
     if err:
@@ -11861,7 +12089,7 @@ def _vless_action_response(name, rec, links):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/renew",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_renew_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -11891,7 +12119,7 @@ def api_renew_vless_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/swap",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_swap_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -11915,7 +12143,7 @@ def api_swap_vless_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/toggle",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_toggle_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -11935,7 +12163,7 @@ def api_toggle_vless_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/gb",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_gb_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -11963,7 +12191,7 @@ def api_gb_vless_key(server_id, name):
 
 @app.route("/api/server/<int:server_id>/vless-clients/<path:name>/edit",
            methods=["POST"])
-@api_token_auth
+@key_api_auth
 def api_edit_vless_key(server_id, name):
     server, err = _owned_server(server_id)
     if err:
@@ -14805,6 +15033,294 @@ def api_api_token_regenerate():
     token = secrets.token_urlsafe(32)
     meta_set("api_token", token)
     return jsonify({"ok": True, "token": token})
+
+
+# ---------------------------------------------------------------- telegram bot (v6.2.74)
+@app.route("/api/bot/servers")
+@key_api_auth
+def api_bot_servers():
+    """v6.2.74: the server list for the Telegram Admin Bot, scoped
+    to the acting user by list_servers() (all for admin, owner-only
+    for a reseller). online comes from HEALTH_CACHE when present,
+    else null — never invented. key_count is the panel-recorded
+    panel_keys count for that server entry, NOT a live count."""
+    counts = {}
+    for r in get_db().execute(
+            "SELECT server_id, COUNT(*) AS c FROM panel_keys "
+            "GROUP BY server_id").fetchall():
+        counts[r["server_id"]] = r["c"]
+    out = []
+    for s in list_servers():
+        cached = HEALTH_CACHE.get(s["id"])
+        out.append({"id": s["id"], "name": s["name"],
+                    "country": s.get("country") or "",
+                    "owner": s.get("owner") or "admin",
+                    "owner_display": s.get("owner_display") or "",
+                    "is_sales": bool(s.get("is_sales")),
+                    "online": (cached[1].get("online")
+                               if cached else None),
+                    "key_count": counts.get(s["id"], 0)})
+    return jsonify({"ok": True, "servers": out})
+
+
+@app.route("/api/bot/mapping/propose", methods=["POST"])
+@bot_token_auth
+def api_bot_mapping_propose():
+    """v6.2.74: a Telegram user asks to be linked — the /start flow.
+    Body {telegram_id, telegram_username}. Creates a pending row
+    when none exists for that id/username; never overwrites an
+    active row; never creates duplicates (a lost race re-reads the
+    row that won). A pending row that still lacks a telegram_id
+    gets it backfilled from the request."""
+    data = request.get_json(silent=True) or {}
+    tid = _parse_telegram_id(data.get("telegram_id"))
+    uname = (str(data.get("telegram_username") or "").strip()
+             .lstrip("@").lower() or None)
+    if not tid and not uname:
+        return jsonify({"ok": False, "error":
+                        "telegram_id or telegram_username "
+                        "required"}), 400
+    db = get_db()
+    row = None
+    if tid:
+        row = db.execute("SELECT * FROM telegram_mapping WHERE "
+                         "telegram_id=?", (tid,)).fetchone()
+    if row is None and uname:
+        row = db.execute("SELECT * FROM telegram_mapping WHERE "
+                         "telegram_username=?", (uname,)).fetchone()
+    if row is not None:
+        if row["status"] == "active":
+            return jsonify({"ok": True, "status": "active",
+                            "panel_username": row["panel_username"]})
+        if tid and not row["telegram_id"]:
+            try:
+                db.execute("UPDATE telegram_mapping SET telegram_id=?, "
+                           "updated_at=? WHERE id=?",
+                           (tid, int(time.time()), row["id"]))
+                db.commit()
+            except sqlite3.IntegrityError:
+                db.rollback()
+        return jsonify({"ok": True, "status": "pending",
+                        "panel_username": row["panel_username"]})
+    now = int(time.time())
+    try:
+        db.execute(
+            "INSERT INTO telegram_mapping(telegram_id, "
+            "telegram_username, panel_username, status, created_at, "
+            "updated_at) VALUES(?, ?, NULL, 'pending', ?, ?)",
+            (tid, uname, now, now))
+        db.commit()
+    except sqlite3.IntegrityError:
+        # Lost a race with another propose — re-read the row that won.
+        db.rollback()
+        row = None
+        if tid:
+            row = db.execute("SELECT * FROM telegram_mapping WHERE "
+                             "telegram_id=?", (tid,)).fetchone()
+        if row is None and uname:
+            row = db.execute("SELECT * FROM telegram_mapping WHERE "
+                             "telegram_username=?", (uname,)).fetchone()
+        if row is not None:
+            return jsonify({"ok": True, "status": row["status"],
+                            "panel_username": row["panel_username"]})
+        return jsonify({"ok": False,
+                        "error": "could not create proposal"}), 500
+    return jsonify({"ok": True, "status": "pending",
+                    "panel_username": None})
+
+
+@app.route("/api/bot/mapping/status")
+@bot_token_auth
+def api_bot_mapping_status():
+    """v6.2.74: is this Telegram user linked yet?
+    ?telegram_id=<id> (or ?telegram_username=<name>). mapped is
+    true only for an ACTIVE row with a panel user — a pending row
+    is not mapped yet."""
+    tid = _parse_telegram_id(request.args.get("telegram_id"))
+    uname = (request.args.get("telegram_username") or "").strip() \
+        .lstrip("@").lower() or None
+    if not tid and not uname:
+        return jsonify({"ok": False, "error":
+                        "telegram_id or telegram_username "
+                        "required"}), 400
+    db = get_db()
+    row = None
+    if tid:
+        row = db.execute("SELECT * FROM telegram_mapping WHERE "
+                         "telegram_id=?", (tid,)).fetchone()
+    if row is None and uname:
+        row = db.execute("SELECT * FROM telegram_mapping WHERE "
+                         "telegram_username=?", (uname,)).fetchone()
+    if row is None:
+        return jsonify({"ok": True, "mapped": False, "status": "none",
+                        "panel_username": None})
+    return jsonify({"ok": True,
+                    "mapped": row["status"] == "active"
+                    and bool(row["panel_username"]),
+                    "status": row["status"],
+                    "panel_username": row["panel_username"]})
+
+
+@app.route("/api/settings/bot-token")
+@login_required
+@require_admin
+def api_settings_bot_token():
+    """v6.2.74: the current Telegram bot token, for the Settings
+    page. Session admin ONLY — never token auth, so neither the
+    panel API token nor the bot token itself can read it back."""
+    return jsonify({"ok": True, "bot_token": _bot_token()})
+
+
+@app.route("/api/settings/bot-token/regenerate", methods=["POST"])
+@login_required
+@require_admin
+def api_settings_bot_token_regenerate():
+    """v6.2.74: rotate the Telegram bot token. Session admin only
+    (never token auth — a token must not rotate itself out from
+    under the bot). The old token stops working at once; the new
+    one is returned here and shown in Settings — copy it to the
+    bot's .env."""
+    token = secrets.token_urlsafe(32)
+    meta_set("bot_token", token)
+    return jsonify({"ok": True, "bot_token": token})
+
+
+@app.route("/api/settings/telegram-mapping")
+@login_required
+@require_admin
+def api_settings_telegram_mapping_list():
+    """v6.2.74: every Telegram -> panel mapping row, for Settings.
+    Session admin only."""
+    rows = get_db().execute(
+        "SELECT * FROM telegram_mapping ORDER BY id").fetchall()
+    return jsonify({"ok": True,
+                    "mapping": [_telegram_mapping_out(r) for r in rows]})
+
+
+@app.route("/api/settings/telegram-mapping", methods=["POST"])
+@login_required
+@require_admin
+def api_settings_telegram_mapping_create():
+    """v6.2.74: create a mapping row. panel_username must be an
+    existing panel user; telegram_username is stored lowercase;
+    duplicates (same telegram_id or telegram_username) are a clear
+    400. Session admin only."""
+    data = request.get_json(silent=True) or {}
+    panel_user = (data.get("panel_username") or "").strip()
+    if not panel_user or not get_user(panel_user):
+        return jsonify({"ok": False, "error":
+                        "panel_username must be an existing panel "
+                        "user"}), 400
+    tid = _parse_telegram_id(data.get("telegram_id"))
+    uname = (str(data.get("telegram_username") or "").strip()
+             .lstrip("@").lower() or None)
+    status = (data.get("status") or "active").strip().lower()
+    if status not in ("active", "pending"):
+        return jsonify({"ok": False, "error":
+                        "status must be 'active' or 'pending'"}), 400
+    if not tid and not uname:
+        return jsonify({"ok": False, "error":
+                        "telegram_id or telegram_username "
+                        "required"}), 400
+    db = get_db()
+    if tid and db.execute("SELECT id FROM telegram_mapping WHERE "
+                          "telegram_id=?", (tid,)).fetchone():
+        return jsonify({"ok": False,
+                        "error": "telegram_id is already mapped"}), 400
+    if uname and db.execute("SELECT id FROM telegram_mapping WHERE "
+                            "telegram_username=?",
+                            (uname,)).fetchone():
+        return jsonify({"ok": False, "error":
+                        "telegram_username is already mapped"}), 400
+    now = int(time.time())
+    cur = db.execute(
+        "INSERT INTO telegram_mapping(telegram_id, "
+        "telegram_username, panel_username, status, created_at, "
+        "updated_at) VALUES(?, ?, ?, ?, ?, ?)",
+        (tid, uname, panel_user, status, now, now))
+    db.commit()
+    row = db.execute("SELECT * FROM telegram_mapping WHERE id=?",
+                     (cur.lastrowid,)).fetchone()
+    return jsonify({"ok": True, "row": _telegram_mapping_out(row)})
+
+
+@app.route("/api/settings/telegram-mapping/<int:row_id>",
+           methods=["PUT"])
+@login_required
+@require_admin
+def api_settings_telegram_mapping_update(row_id):
+    """v6.2.74: edit a mapping row (assign a panel user, set
+    active/pending, fix an id/username). Only the fields sent are
+    changed. An active row always needs a panel user. Session
+    admin only."""
+    data = request.get_json(silent=True) or {}
+    db = get_db()
+    row = db.execute("SELECT * FROM telegram_mapping WHERE id=?",
+                     (row_id,)).fetchone()
+    if not row:
+        return jsonify({"ok": False,
+                        "error": "mapping not found"}), 404
+    tid = row["telegram_id"]
+    uname = row["telegram_username"]
+    panel_user = row["panel_username"]
+    status = row["status"]
+    if "telegram_id" in data:
+        tid = _parse_telegram_id(data.get("telegram_id"))
+    if "telegram_username" in data:
+        uname = (str(data.get("telegram_username") or "").strip()
+                 .lstrip("@").lower() or None)
+    if "panel_username" in data:
+        panel_user = (data.get("panel_username") or "").strip() or None
+        if panel_user and not get_user(panel_user):
+            return jsonify({"ok": False, "error":
+                            "panel_username must be an existing "
+                            "panel user"}), 400
+    if "status" in data:
+        status = (data.get("status") or "").strip().lower()
+        if status not in ("active", "pending"):
+            return jsonify({"ok": False, "error":
+                            "status must be 'active' or "
+                            "'pending'"}), 400
+    if status == "active" and not panel_user:
+        return jsonify({"ok": False, "error":
+                        "an active mapping needs a panel user"}), 400
+    if tid and db.execute("SELECT id FROM telegram_mapping WHERE "
+                          "telegram_id=? AND id!=?",
+                          (tid, row_id)).fetchone():
+        return jsonify({"ok": False,
+                        "error": "telegram_id is already mapped"}), 400
+    if uname and db.execute("SELECT id FROM telegram_mapping WHERE "
+                            "telegram_username=? AND id!=?",
+                            (uname, row_id)).fetchone():
+        return jsonify({"ok": False, "error":
+                        "telegram_username is already mapped"}), 400
+    db.execute("UPDATE telegram_mapping SET telegram_id=?, "
+               "telegram_username=?, panel_username=?, status=?, "
+               "updated_at=? WHERE id=?",
+               (tid, uname, panel_user, status, int(time.time()),
+                row_id))
+    db.commit()
+    row = db.execute("SELECT * FROM telegram_mapping WHERE id=?",
+                     (row_id,)).fetchone()
+    return jsonify({"ok": True, "row": _telegram_mapping_out(row)})
+
+
+@app.route("/api/settings/telegram-mapping/<int:row_id>",
+           methods=["DELETE"])
+@login_required
+@require_admin
+def api_settings_telegram_mapping_delete(row_id):
+    """v6.2.74: delete a mapping row (reject a pending proposal).
+    Session admin only."""
+    db = get_db()
+    row = db.execute("SELECT id FROM telegram_mapping WHERE id=?",
+                     (row_id,)).fetchone()
+    if not row:
+        return jsonify({"ok": False,
+                        "error": "mapping not found"}), 404
+    db.execute("DELETE FROM telegram_mapping WHERE id=?", (row_id,))
+    db.commit()
+    return jsonify({"ok": True})
 
 
 @app.route("/api/version")
