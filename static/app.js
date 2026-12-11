@@ -9889,7 +9889,7 @@ armBackGuard(); // first guard entry, on top of the loaded page
 /* v6.2.10 (item 6): Settings opens on BUTTONS first — six menu
    buttons, one section at a time; the Back arrow on every section
    returns to the menu. */
-const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'update', 'stats']; // v6.2.25 (W3 security; W4 r: notice; W5 p: update); v6.2.27 (item 9b): stats; v6.2.48: 'auto-lock' removed with auto-lock
+const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'update', 'stats', 'bot']; // v6.2.25 (W3 security; W4 r: notice; W5 p: update); v6.2.27 (item 9b): stats; v6.2.48: 'auto-lock' removed with auto-lock; v6.2.74: 'bot' (Telegram Admin Bot)
 function showSettingsMenu() {
   SET_SECTIONS.forEach(n => {
     const s = document.getElementById('set-sec-' + n);
@@ -9910,6 +9910,8 @@ function openSettingsSection(name) {
   if (name === 'security' && typeof loadSecurity === 'function') loadSecurity();
   // v6.2.27 (item 9b): the STATS section loads its rows when opened.
   if (name === 'stats' && typeof renderStatsSection === 'function') renderStatsSection();
+  // v6.2.74: the Telegram Bot section loads its token + links when opened.
+  if (name === 'bot' && typeof loadBotSection === 'function') loadBotSection();
   window.scrollTo({top: 0});
 }
 /* v6.2.27 (item 9b): Settings > STATS — the Resellers online row
@@ -10618,6 +10620,119 @@ async function regenApiToken(btn) {
     toast('Could not make a new token: ' + e.message);
   }
   btn.disabled = false;
+}
+/* v6.2.74: Telegram Admin Bot — Settings section. The bot token
+   (own token, never the panel API token) + the Telegram ->
+   panel-user links. Pending rows are highlighted with an amber
+   border and Approve / Reject; active rows get Edit / Delete.
+   Rows are cached in TG_MAPPING_ROWS so the buttons only need
+   the numeric id (no username quoting in onclick). */
+let TG_MAPPING_ROWS = [];
+async function loadBotSection() {
+  try {
+    const tj = await api('/api/settings/bot-token');
+    const btok = document.getElementById('bot-token');
+    if (btok) btok.value = tj.bot_token || '';
+  } catch (e) { /* token field stays blank */ }
+  loadTgMapping();
+}
+async function regenBotToken(btn) {
+  if (!confirm('Make a new bot token? The Telegram bot using the old token stops at once — copy the new one into the bot settings.')) return;
+  btn.disabled = true;
+  try {
+    const j = await api('/api/settings/bot-token/regenerate', {method: 'POST'});
+    document.getElementById('bot-token').value = j.bot_token;
+    toast('New bot token — copy it to the bot');
+  } catch (e) {
+    toast('Could not make a new token: ' + e.message);
+  }
+  btn.disabled = false;
+}
+async function loadTgMapping() {
+  const el = document.getElementById('tg-mapping-list');
+  if (!el) return;
+  try {
+    const j = await api('/api/settings/telegram-mapping');
+    TG_MAPPING_ROWS = j.mapping || [];
+    if (!TG_MAPPING_ROWS.length) {
+      el.innerHTML = '<div class="muted small">No Telegram users linked yet.</div>';
+      return;
+    }
+    el.innerHTML = TG_MAPPING_ROWS.map(r => {
+      const pend = r.status !== 'active';
+      const uname = r.telegram_username ? '@' + esc(r.telegram_username) : '(no username)';
+      const tid = r.telegram_id ? ' • ' + esc(String(r.telegram_id)) : '';
+      const panel = r.panel_username ? esc(r.panel_username) : '— not assigned —';
+      const badge = pend
+        ? '<span style="color:var(--amber)"><b>PENDING</b></span>'
+        : '<span style="color:var(--emerald)"><b>ACTIVE</b></span>';
+      return '<div class="card" style="margin-top:0' + (pend ? ';border-color:var(--amber)' : '') + '">' +
+        '<div>' + badge + ' <b>' + uname + '</b><span class="muted small">' + tid + '</span> → <b>' + panel + '</b></div>' +
+        '<div class="row" style="margin-top:8px">' +
+        (pend
+          ? '<button class="btn ghost" onclick="approveTgMapping(' + r.id + ')">Approve</button>' +
+            '<button class="btn ghost" style="color:var(--red);border-color:rgba(239,68,68,.5)" onclick="deleteTgMapping(' + r.id + ')">Reject</button>'
+          : '<button class="btn ghost" onclick="editTgMapping(' + r.id + ')">Edit</button>' +
+            '<button class="btn ghost" style="color:var(--red);border-color:rgba(239,68,68,.5)" onclick="deleteTgMapping(' + r.id + ')">Delete</button>') +
+        '</div></div>';
+    }).join('');
+  } catch (e) {
+    el.innerHTML = '<div class="error">Could not load Telegram users: ' + esc(e.message) + '</div>';
+  }
+}
+async function addTgMapping() {
+  const msg = document.getElementById('tg-map-msg');
+  const username = (document.getElementById('tg-map-username').value || '').trim();
+  const idRaw = (document.getElementById('tg-map-id').value || '').trim();
+  const panelUser = (document.getElementById('tg-map-panel').value || '').trim();
+  const body = {telegram_username: username, panel_username: panelUser};
+  if (idRaw) body.telegram_id = parseInt(idRaw, 10);
+  try {
+    const j = await api('/api/settings/telegram-mapping', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    document.getElementById('tg-map-username').value = '';
+    document.getElementById('tg-map-id').value = '';
+    document.getElementById('tg-map-panel').value = '';
+    if (msg) msg.textContent = '';
+    toast('Telegram user linked to ' + j.row.panel_username);
+    loadTgMapping();
+  } catch (e) {
+    if (msg) msg.textContent = e.message;
+  }
+}
+async function approveTgMapping(id) {
+  const row = TG_MAPPING_ROWS.find(r => r.id === id);
+  const who = row && row.telegram_username ? '@' + row.telegram_username : ('Telegram user ' + id);
+  const panelUser = prompt('Panel user for ' + who + ' (e.g. www93):', '');
+  if (panelUser === null) return;
+  try {
+    await api('/api/settings/telegram-mapping/' + id, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({panel_username: panelUser.trim(), status: 'active'})});
+    toast(who + ' approved');
+    loadTgMapping();
+  } catch (e) {
+    toast('Could not approve: ' + e.message);
+  }
+}
+async function editTgMapping(id) {
+  const row = TG_MAPPING_ROWS.find(r => r.id === id);
+  const panelUser = prompt('Panel user for this Telegram link:', row && row.panel_username ? row.panel_username : '');
+  if (panelUser === null) return;
+  try {
+    await api('/api/settings/telegram-mapping/' + id, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({panel_username: panelUser.trim()})});
+    toast('Link updated');
+    loadTgMapping();
+  } catch (e) {
+    toast('Could not update: ' + e.message);
+  }
+}
+async function deleteTgMapping(id) {
+  if (!confirm('Remove this Telegram link? The user loses bot access at once.')) return;
+  try {
+    await api('/api/settings/telegram-mapping/' + id, {method: 'DELETE'});
+    toast('Link removed');
+    loadTgMapping();
+  } catch (e) {
+    toast('Could not remove: ' + e.message);
+  }
 }
 
 /* v6.1.11: PWA — register the service worker (static assets only;
