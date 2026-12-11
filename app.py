@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.77"
+APP_VERSION = "6.2.78"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1232,6 +1232,17 @@ def ensure_schema():
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.77 legacy unassigned clear failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
+            # v6.2.78: @KHP77777 becomes a full reseller (user
+            # 2026-12-11 18:12) — seed the khp77777 panel user,
+            # repoint its telegram mapping away from admin, copy
+            # admin presets, clone a TH157-OUTLINE entry. Runs
+            # before the first request is served so the bot actor
+            # resolves as the reseller from the first call.
+            try:
+                _seed_khp77777_v6278(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.78 khp77777 seed failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
             db.commit()
         finally:
             db.close()
@@ -1242,8 +1253,11 @@ def ensure_schema():
 # Idempotent seed for telegram_mapping: (telegram_username, panel
 # username). telegram_id stays NULL until the bot's first call
 # backfills it (see _resolve_bot_actor). Admin accounts: @KHP25,
-# @KHP_CUS_GIFT, @KHP77777 (all the user's own accounts, confirmed
-# 2026-12-11). MK / DOLLY is @Happdolly -> mk10. Defined here —
+# @KHP_CUS_GIFT (the user's own accounts, confirmed 2026-12-11).
+# @KHP77777 was admin until v6.2.77; user order 2026-12-11 18:12
+# makes it a full RESELLER (own panel user khp77777, seeded by
+# _seed_khp77777_v6278, which also repoints the live mapping row).
+# MK / DOLLY is @Happdolly -> mk10. Defined here —
 # before init_db() runs at import — because init_db() (not
 # ensure_schema) is where the api_token / bot_token generation
 # lives, and the seed runs beside it.
@@ -1256,7 +1270,7 @@ _TELEGRAM_MAPPING_SEED = (
     ("happdolly", "mk10"),
     ("khp25", "admin"),
     ("khp_cus_gift", "admin"),
-    ("khp77777", "admin"),
+    ("khp77777", "khp77777"),
 )
 
 
@@ -4471,6 +4485,142 @@ def _fix_unassigned_legacy_clear_v6277(db):
     return cleared
 
 
+def _seed_khp77777_v6278(db):
+    """v6.2.78 (user 2026-12-11 18:12): @KHP77777 is a full
+    RESELLER now, equal to SBH/WWW — no longer an admin account.
+    Idempotent seed on ensure_schema's raw connection (tuples,
+    index access; old-SQLite-3.31-safe SQL only; does NOT commit):
+
+    1. Panel user khp77777 (role reseller, display KHP77777) when
+       absent, with a random unusable password hash — nobody can
+       web-login as khp77777 until the admin sets a password in
+       Settings -> Users. An existing khp77777 user is left
+       exactly as-is (role/password/display never overwritten).
+    2. telegram_mapping khp77777 -> khp77777, status active. The
+       live row (seeded khp77777 -> admin in v6.2.74) is repointed
+       in place, telegram_id preserved; no row -> inserted active
+       with telegram_id NULL (backfilled on first bot call).
+    3. Presets: when khp77777 has none, copy the admin's current
+       user_presets rows (both protocols); admin has none yet ->
+       the generic admin tiers via _seed_user_presets.
+    4. Server: clone a TH157-OUTLINE entry for khp77777 (same
+       backend/name/country/credentials/share/sort/identity,
+       is_sales=1, owner khp77777) — the shared-backend entry
+       pattern the other resellers have. No admin server is
+       stolen or re-owned. Skipped when khp77777 already owns any
+       server, or when no TH157-OUTLINE entry exists yet.
+
+    Flag meta khp77777_seeded_v6278 is set only when 1-3 are done
+    AND (4 created an entry OR khp77777 already owns a server).
+    With no TH157 backend yet the flag stays unset and the seed
+    retries on the next process start (steps 1-3 are no-ops by
+    then); deleting the cloned entry later never recreates it
+    (flag set). No admin user yet (fresh install, setup not done)
+    -> nothing is seeded and no flag is set. Returns True when
+    the seed is complete."""
+    if db.execute(
+            "SELECT value FROM meta WHERE "
+            "key='khp77777_seeded_v6278'").fetchone():
+        return True
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"users", "servers", "meta"} <= tables:
+        return False
+    if not db.execute(
+            "SELECT 1 FROM users WHERE role='admin'").fetchone():
+        return False
+    now = int(time.time())
+    # 1. the reseller user (random unusable password).
+    if not db.execute(
+            "SELECT 1 FROM users WHERE username='khp77777'"
+            ).fetchone():
+        salt = secrets.token_hex(16)
+        pw_hash = hashlib.sha256(
+            (salt + ":" + secrets.token_urlsafe(32)).encode()
+        ).hexdigest()
+        db.execute(
+            "INSERT INTO users (username, pw_hash, pw_salt, role, "
+            "display_name, created_at) VALUES "
+            "('khp77777', ?, ?, 'reseller', 'KHP77777', ?)",
+            (pw_hash, salt, now))
+    # 2. telegram mapping -> the reseller, active.
+    db.execute("""CREATE TABLE IF NOT EXISTS telegram_mapping (
+                      id INTEGER PRIMARY KEY,
+                      telegram_id INTEGER NULL UNIQUE,
+                      telegram_username TEXT NULL UNIQUE,
+                      panel_username TEXT NULL,
+                      status TEXT NOT NULL DEFAULT 'pending',
+                      created_at INTEGER NOT NULL,
+                      updated_at INTEGER NOT NULL)""")
+    row = db.execute(
+        "SELECT id FROM telegram_mapping WHERE "
+        "telegram_username='khp77777'").fetchone()
+    if row:
+        db.execute(
+            "UPDATE telegram_mapping SET "
+            "panel_username='khp77777', status='active', "
+            "updated_at=? WHERE id=?", (now, row[0]))
+    else:
+        db.execute(
+            "INSERT INTO telegram_mapping(telegram_id, "
+            "telegram_username, panel_username, status, "
+            "created_at, updated_at) VALUES"
+            "(NULL, 'khp77777', 'khp77777', 'active', ?, ?)",
+            (now, now))
+    # 3. presets copied from admin (generic admin tiers as the
+    # fallback when admin has no rows yet).
+    db.execute("""CREATE TABLE IF NOT EXISTS user_presets (
+                      username TEXT NOT NULL,
+                      protocol TEXT NOT NULL,
+                      months INTEGER NOT NULL,
+                      gb INTEGER NOT NULL,
+                      price_ks INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (username, protocol, months, gb))""")
+    if not db.execute(
+            "SELECT 1 FROM user_presets WHERE "
+            "username='khp77777'").fetchone():
+        copied = 0
+        for r in db.execute(
+                "SELECT protocol, months, gb, price_ks FROM "
+                "user_presets WHERE username='admin'").fetchall():
+            cur = db.execute(
+                "INSERT OR IGNORE INTO user_presets (username, "
+                "protocol, months, gb, price_ks) VALUES "
+                "('khp77777', ?, ?, ?, ?)",
+                (r[0], r[1], r[2], r[3]))
+            copied += cur.rowcount or 0
+        if not copied:
+            _seed_user_presets(db, "khp77777")
+    # 4. a TH157-OUTLINE entry of their own (clone, never steal).
+    owns = db.execute(
+        "SELECT 1 FROM servers WHERE owner='khp77777'").fetchone()
+    if not owns:
+        cols = [r[1] for r in db.execute(
+            "PRAGMA table_info(servers)")]
+        src = db.execute(
+            "SELECT * FROM servers WHERE name='TH157-OUTLINE' "
+            "ORDER BY CASE WHEN owner='admin' THEN 0 ELSE 1 END, id "
+            "LIMIT 1").fetchone()
+        if not src:
+            return False
+        d = dict(zip(cols, src))
+        db.execute(
+            "INSERT INTO servers (name, country, type, base_url, "
+            "panel_path, admin_user, admin_pw_enc, share_host, "
+            "share_port, is_free, is_sales, sort_order, "
+            "created_at, owner, identity) VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'khp77777', ?)",
+            (d["name"], d["country"], d["type"], d["base_url"],
+             d.get("panel_path") or "", d["admin_user"],
+             d["admin_pw_enc"], d["share_host"], d["share_port"],
+             d.get("is_free") or 0, d.get("sort_order") or 0, now,
+             d.get("identity") or ""))
+    db.execute(
+        "INSERT OR IGNORE INTO meta(key, value) "
+        "VALUES('khp77777_seeded_v6278', '1')")
+    return True
+
+
 def clean_misattributed_stage_rows(db=None):
     """v6.2.46: delete sold_stage rows whose key-name tag proves a
     different owner than the row's owner (e.g. a WWW-tagged key staged
@@ -6810,9 +6960,15 @@ def key_api_auth(fn):
     sale staging all work unchanged. The actor is NEVER taken from
     a caller-asserted issuer / as_user parameter — no such
     parameter exists on any endpoint. The bot token is scoped to
-    the key APIs ONLY — it is NEVER accepted on admin routes
-    (servers, users, settings, backup); those keep login_required,
-    which answers a valid bot token with 403. No credentials at
+    the key APIs plus the v6.2.78 actor-scoped read/write routes
+    (today-sales, server-pins, moves, credits, check-keys,
+    expiring, key-overview(+lists), presets, notice GET, notices,
+    health, and audit-log behind require_admin) — every one of
+    those handlers scopes by current_user()/owner_key(), verified
+    before the decorator swap. It is NEVER accepted on admin
+    routes (servers CRUD, users, settings, backup, messages,
+    calls, 2FA, panel update, unassigned assign); those keep
+    login_required, which answers a valid bot token with 403. No credentials at
     all -> 401; a wrong or rotated-old token -> 403; a valid bot
     token whose Telegram user is unmapped / pending / stale ->
     403 telegram_not_linked. Neither token value is ever logged,
@@ -8004,7 +8160,7 @@ def api_servers():
 
 
 @app.route("/api/today-sales")
-@login_required
+@key_api_auth
 def api_today_sales():
     # v6.2.2: today's picks — a reseller sees only their own; the
     # admin sees every owner's (the frontend needs the full set so
@@ -8016,7 +8172,7 @@ def api_today_sales():
 
 
 @app.route("/api/server-pins")
-@login_required
+@key_api_auth
 def api_server_pins():
     """v6.2.51 (item 7): the caller's MANUAL server pins, in the
     order they were pinned (pinned_at). Only pins for servers the
@@ -8033,7 +8189,7 @@ def api_server_pins():
 
 
 @app.route("/api/server-pins/toggle", methods=["POST"])
-@login_required
+@key_api_auth
 def api_server_pins_toggle():
     """v6.2.51 (item 7): pin / unpin one server. A reseller can
     only pin their own servers (visible_server enforces it); the
@@ -8099,7 +8255,7 @@ def _today_sales_ids_from(data):
 
 
 @app.route("/api/today-sales/add", methods=["POST"])
-@login_required
+@key_api_auth
 def api_today_sales_add():
     # v6.2.4: the admin manages his OWN servers' sale picks too (the
     # owner-page box on MY SERVERS) — the blanket admin 403 is gone;
@@ -8137,7 +8293,7 @@ def api_today_sales_add():
 
 
 @app.route("/api/today-sales/remove", methods=["POST"])
-@login_required
+@key_api_auth
 def api_today_sales_remove():
     # v6.2.4: same as add — no blanket admin 403; the ownership
     # filter below refuses any server the caller does not own.
@@ -8168,7 +8324,7 @@ def api_today_sales_remove():
 
 
 @app.route("/api/health")
-@login_required
+@key_api_auth
 def api_health():
     # v4: check the 12 servers in PARALLEL, not one by one — a cold
     # check used to take the sum of 12 panel round-trips. The full
@@ -9304,7 +9460,7 @@ def api_move_key(server_id, name):
 
 
 @app.route("/api/moves")
-@login_required
+@key_api_auth
 def api_moves():
     """Moved-keys list for the cyan MOVED KEYS bars (item 4).
     ?date=YYYY-MM-DD (default today, Yangon). The caller's own
@@ -9384,7 +9540,7 @@ def api_moves():
 
 # ---------------------------------------------------------------- v6.2.49 (item 4): credit keys
 @app.route("/api/credits")
-@login_required
+@key_api_auth
 def api_credits():
     """Pending credit keys: keys this panel created on credit that
     the customer has not paid for yet. A reseller sees ONLY their
@@ -9432,7 +9588,7 @@ def api_credits():
 
 
 @app.route("/api/credits/paid", methods=["POST"])
-@login_required
+@key_api_auth
 def api_credits_paid():
     """Mark a credit key PAID: the sale lands in TODAY's (the
     payment day's) sales, not the issue day's. The panel_keys row
@@ -9656,7 +9812,7 @@ def api_sales_unassigned_assign():
                     "applied": where})
 
 @app.route("/api/check-keys")
-@login_required
+@key_api_auth
 def api_check_keys():
     """v6.2.62 (W4, item 5): CHECK KEYS from its own FAST feed —
     the same check_keys / check_keys_by_owner the overview scan
@@ -10159,7 +10315,7 @@ def api_match_link(server_id):
 
 
 @app.route("/api/expiring")
-@login_required
+@key_api_auth
 def api_expiring():
     days = int(request.args.get("days") or 7)
     now = time.time()
@@ -10610,7 +10766,7 @@ def api_spouse_day():
 
 
 @app.route("/api/key-overview")
-@login_required
+@key_api_auth
 def api_key_overview():
     """Dashboard overview: TODAY-only main payload (see the v6.2.29
     contract above), one day on ?day=, or a no-scan staleness probe
@@ -10773,7 +10929,7 @@ def api_key_overview():
 
 
 @app.route("/api/key-overview/lists")
-@login_required
+@key_api_auth
 def api_key_overview_lists():
     """v6.2.34 (W1, item 3): the FULL capped-100 key lists, on
     demand — the frontend calls this when a section expands to
@@ -11130,6 +11286,36 @@ def _compute_overview_payload():
         for full, res in zip(backend_firsts,
                              pool.map(scan, backend_firsts)):
             scan_results[backend_key(full)] = res
+    # v6.2.78: per-server ACTIVE key counts for the bot's server
+    # buttons (user 2026-12-11 17:32 — active only, never the
+    # panel_keys total that includes expired/disabled). Active is
+    # the web definition, counted in the classification loop
+    # below: enabled AND not expired (expiry in the future or
+    # none) AND used < limit. The count lands on the entry whose
+    # key LIST shows the key: every entry on a legacy backend
+    # (all-visible), the bucket owner's entry on TH157/future
+    # (issuer-own), nowhere for an unassigned key. Entry lookup
+    # is across ALL servers (a reseller scan still counts the
+    # admin entry on their shared backend correctly); only
+    # backends that ANSWERED get a count — a down backend keeps
+    # its last stored count instead of a fake 0. The merged map
+    # persists in meta (bot_active_counts_v6278) so
+    # /api/bot/servers answers without a scan; the payload copy
+    # below is restricted to the caller's visible servers.
+    _entries_by_backend = {}
+    _entry_by_backend_owner = {}
+    for _r in get_db().execute(
+            "SELECT id, type, base_url, panel_path, owner "
+            "FROM servers").fetchall():
+        _bk0 = backend_key(dict(_r))
+        _entries_by_backend.setdefault(_bk0, []).append(_r["id"])
+        _entry_by_backend_owner.setdefault(
+            (_bk0, _r["owner"]), _r["id"])
+    per_server_active = {}
+    for _bk0, (_cl0, _on0, _ok0) in scan_results.items():
+        if _ok0:
+            for _sid0 in _entries_by_backend.get(_bk0, []):
+                per_server_active[_sid0] = 0
     # v6.2.40 (item 4): (protocol, gb) for every live client, from the
     # already-fetched scan lists — NO extra server fetch. By server
     # (for the ledger backfill) and by name, first-wins (for move-out
@@ -11339,6 +11525,18 @@ def _compute_overview_payload():
                     (not limit or used < limit):
                 active += 1
                 _ost["active"] += 1
+                # v6.2.78: the same active key on the entry (or
+                # legacy entries) whose list shows it — see the
+                # per_server_active note above.
+                if _is_legacy:
+                    for _sid1 in _entries_by_backend.get(_bk, []):
+                        if _sid1 in per_server_active:
+                            per_server_active[_sid1] += 1
+                else:
+                    _sid1 = _entry_by_backend_owner.get(
+                        (_bk, _owner))
+                    if _sid1 in per_server_active:
+                        per_server_active[_sid1] += 1
             # v6.2.25 (W4, q): 90%+ GB used, not expired — the amber
             # warning strip on the admin dashboard. pct comes from
             # public_client, so the strip and the list agree exactly.
@@ -12207,6 +12405,14 @@ def _compute_overview_payload():
                          "online": _my_stats["online"]},
                "per_server_online": {str(k): v
                                      for k, v in per_server_online.items()},
+               # v6.2.78: active keys per VISIBLE server entry
+               # (web definition; a down backend's entry is
+               # absent, never 0). /api/bot/servers serves the
+               # persisted merge of this map as active_key_count.
+               "per_server_active": {
+                   str(s["id"]): per_server_active[s["id"]]
+                   for s in servers
+                   if s["id"] in per_server_active},
                "by_owner": by_owner,
                "total": total_bucket,
                # v6.2.9: TODAY'S SOLD KEY — the caller's own servers
@@ -12263,6 +12469,13 @@ def _compute_overview_payload():
         "yesterday": _day_totals(payload, _yesterday, today),
         "today_months": _day_months(payload, today, today),
         "yesterday_months": _day_months(payload, _yesterday, today)}
+    # v6.2.78: persist the per-server active counts this scan
+    # proved (answered backends only) for /api/bot/servers.
+    # Best-effort: a meta failure never breaks the overview.
+    try:
+        _store_bot_active_counts(per_server_active)
+    except Exception:  # noqa: BLE001
+        pass
     # v6.2.12: stale-on-failure (see STALE_MAX_OVERVIEW above) is
     # applied by the ROUTE (api_key_overview), not here — the helper
     # only reports whether any backend failed, so the day fetch can
@@ -13582,7 +13795,7 @@ def api_users():
 
 # ---------------------------------------------------------------- v6.1.6: presets API
 @app.route("/api/presets")
-@login_required
+@key_api_auth
 def api_my_presets():
     """The logged-in user's own presets (both protocols) — what the
     Add Key / Bulk Create forms render. A user only ever sees their
@@ -13956,7 +14169,7 @@ def api_login_history():
 
 
 @app.route("/api/audit-log")
-@login_required
+@key_api_auth
 @require_admin
 def api_audit_log():
     """Admin-only audit log (item aa): every recorded action, newest
@@ -14571,7 +14784,7 @@ def api_my_server_notes_put():
 # longer exists.
 
 @app.route("/api/notice")
-@login_required
+@key_api_auth
 def api_notice():
     """KHP notice (r): the admin notice AS POSTED — but only to a
     caller entitled to see it (the writer, a listed recipient, or
@@ -14611,7 +14824,7 @@ def api_notice_put():
 
 
 @app.route("/api/notices")
-@login_required
+@key_api_auth
 def api_notices():
     """v6.2.26 (W5, item 18): every notice the CALLER may see — the
     admin notice (when addressed to them) plus reseller notices
@@ -16236,6 +16449,53 @@ def api_api_token_regenerate():
 
 
 # ---------------------------------------------------------------- telegram bot (v6.2.74)
+def _store_bot_active_counts(per_server_active):
+    """v6.2.78: merge one overview scan's per-server active counts
+    into meta bot_active_counts_v6278 ({counts: {server_id: n},
+    checked_at: ts}). Only entries the scan proved (answered
+    backends) are overwritten — a down backend keeps its last
+    count. An empty map writes nothing."""
+    if not per_server_active:
+        return
+    db = get_db()
+    row = db.execute(
+        "SELECT value FROM meta WHERE "
+        "key='bot_active_counts_v6278'").fetchone()
+    counts = {}
+    if row:
+        try:
+            counts = dict(
+                (json.loads(row[0] or "{}") or {}).get("counts")
+                or {})
+        except (TypeError, ValueError):
+            counts = {}
+    for sid, n in per_server_active.items():
+        counts[str(sid)] = int(n)
+    db.execute(
+        "INSERT INTO meta(key, value) VALUES"
+        "('bot_active_counts_v6278', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (json.dumps({"counts": counts,
+                     "checked_at": int(time.time())}),))
+    db.commit()
+
+
+def _bot_active_counts():
+    """(counts {server_id str: int}, checked_at or None) from the
+    persisted overview merge — ({}, None) before any scan."""
+    row = get_db().execute(
+        "SELECT value FROM meta WHERE "
+        "key='bot_active_counts_v6278'").fetchone()
+    if not row:
+        return {}, None
+    try:
+        data = json.loads(row[0] or "{}") or {}
+        return (dict(data.get("counts") or {}),
+                data.get("checked_at"))
+    except (TypeError, ValueError):
+        return {}, None
+
+
 @app.route("/api/bot/servers")
 @key_api_auth
 def api_bot_servers():
@@ -16243,12 +16503,21 @@ def api_bot_servers():
     to the acting user by list_servers() (all for admin, owner-only
     for a reseller). online comes from HEALTH_CACHE when present,
     else null — never invented. key_count is the panel-recorded
-    panel_keys count for that server entry, NOT a live count."""
+    panel_keys count for that server entry, NOT a live count and
+    NOT active (it includes expired/disabled rows) — kept for
+    compatibility only; the bot must not label it active.
+    v6.2.78: active_key_count is the ACTIVE count (enabled + not
+    expired + used < limit, the web definition) from the last
+    overview scan that reached that backend, persisted in meta;
+    null when no scan has proved it yet (never a fake 0).
+    active_checked_at is that merge's timestamp (null likewise).
+    A key mutation shows here after the next overview scan."""
     counts = {}
     for r in get_db().execute(
             "SELECT server_id, COUNT(*) AS c FROM panel_keys "
             "GROUP BY server_id").fetchall():
         counts[r["server_id"]] = r["c"]
+    active_counts, active_checked_at = _bot_active_counts()
     out = []
     for s in list_servers():
         cached = HEALTH_CACHE.get(s["id"])
@@ -16259,8 +16528,121 @@ def api_bot_servers():
                     "is_sales": bool(s.get("is_sales")),
                     "online": (cached[1].get("online")
                                if cached else None),
-                    "key_count": counts.get(s["id"], 0)})
-    return jsonify({"ok": True, "servers": out})
+                    "key_count": counts.get(s["id"], 0),
+                    "active_key_count": active_counts.get(
+                        str(s["id"])),
+                    "active_checked_at": active_checked_at})
+    return jsonify({"ok": True, "servers": out,
+                    "active_checked_at": active_checked_at})
+
+
+@app.route("/api/bot/sales")
+@key_api_auth
+def api_bot_sales():
+    """v6.2.78: one day's sales for the bot's sales screens,
+    actor-scoped. GET /api/bot/sales?day=YYYY-MM-DD (default
+    today, Yangon) ->
+      {ok, day, mine: [item], mine_keys, mine_months,
+       mine_amount_ks,
+       resellers: [{owner, display, keys, months, amount_ks,
+                    items: [item]}]}
+      item = {name, key, months, server_id, server_name, country,
+              price_ks, created_at, paid_date}
+    name is the display name (date suffix stripped, as the web
+    sold box shows); key is the full key name. price_ks is the
+    web money rule per row (_price_for_row: actual price wins,
+    else the owner's own per-protocol preset). Admin: mine is the
+    admin's own list and resellers carries EVERY reseller user
+    (zero-sale resellers included, khp77777 among them), ordered
+    by display name. Reseller: mine is only their own list and
+    resellers is [] — another owner's sales never leave here.
+    DB-only, no backend scan (the _spouse_day_summary pattern):
+    today reads sold_stage, a past day reads the frozen
+    sold_ledger plus any not-yet-frozen sold_stage rows for that
+    date (the midnight gap; ledger wins a duplicate). A native
+    key sold today therefore appears after the next overview
+    scan stages it — panel/bot-issued keys stage at once. Days
+    before SOLD_HISTORY_START answer empty lists (the v6.2.32
+    floor); a future day is 400."""
+    u = current_user()
+    today = today_mm_date()
+    raw_day = (request.args.get("day") or "").strip()
+    try:
+        day = (datetime.strptime(raw_day, "%Y-%m-%d").date()
+               if raw_day else today)
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "day must be YYYY-MM-DD"}), 400
+    if day > today:
+        return jsonify({"ok": False,
+                        "error": "day is in the future"}), 400
+    me = u["username"]
+    display = {r["username"]: (r["display_name"] or r["username"])
+               for r in get_db().execute(
+                   "SELECT username, display_name FROM users"
+                   ).fetchall()}
+    reseller_users = []
+    if u["role"] == "admin":
+        reseller_users = [r["username"] for r in get_db().execute(
+            "SELECT username FROM users WHERE role='reseller'"
+            ).fetchall()]
+    owners = [me] + [o for o in reseller_users if o != me]
+    rows_by_owner = {o: [] for o in owners}
+    if day >= SOLD_HISTORY_START:
+        db = get_db()
+        seen = set()
+        tables = (("sold_stage",) if day == today
+                  else ("sold_ledger", "sold_stage"))
+        for table in tables:
+            for r in db.execute(
+                    "SELECT owner, server_id, name, months, "
+                    "country, server_name, created_at, protocol, "
+                    "gb, price_ks, paid_date FROM %s "
+                    "WHERE sale_date=?" % table,
+                    (day.isoformat(),)).fetchall():
+                if r["owner"] not in rows_by_owner:
+                    continue
+                dedupe = (r["owner"], r["server_id"], r["name"])
+                if dedupe in seen:
+                    continue
+                seen.add(dedupe)
+                rows_by_owner[r["owner"]].append(dict(r))
+
+    def _items(owner):
+        presets = get_user_presets(owner)
+        rows = sorted(rows_by_owner.get(owner, []),
+                      key=lambda r: (-(r["created_at"] or 0),
+                                     r["name"]))
+        return [{"name": strip_key_date(r["name"]),
+                 "key": r["name"],
+                 "months": r["months"],
+                 "server_id": r["server_id"],
+                 "server_name": r["server_name"] or "",
+                 "country": r["country"] or "",
+                 "price_ks": _price_for_row(owner, r, presets),
+                 "created_at": r["created_at"],
+                 "paid_date": r["paid_date"] or None}
+                for r in rows]
+
+    mine = _items(me)
+    resellers = []
+    if u["role"] == "admin":
+        for owner in sorted(reseller_users,
+                            key=lambda o: display.get(o, o).lower()):
+            items = _items(owner)
+            resellers.append({
+                "owner": owner,
+                "display": display.get(owner, owner),
+                "keys": len(items),
+                "months": sum(i["months"] for i in items),
+                "amount_ks": sum(i["price_ks"] for i in items),
+                "items": items})
+    return jsonify({
+        "ok": True, "day": day.isoformat(), "mine": mine,
+        "mine_keys": len(mine),
+        "mine_months": sum(i["months"] for i in mine),
+        "mine_amount_ks": sum(i["price_ks"] for i in mine),
+        "resellers": resellers})
 
 
 @app.route("/api/bot/mapping/propose", methods=["POST"])
