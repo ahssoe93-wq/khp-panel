@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.79"
+APP_VERSION = "6.2.80"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -9575,7 +9575,8 @@ def api_credits():
             "SELECT * FROM panel_credits WHERE owner=? "
             "ORDER BY created_at DESC", (u["username"],)).fetchall()
     servers = {r["id"]: r for r in db.execute(
-        "SELECT id, name, country FROM servers").fetchall()}
+        "SELECT id, name, country, type, base_url, panel_path, "
+        "owner FROM servers").fetchall()}
     out = []
     total_owed = 0
     for r in rows:
@@ -9596,7 +9597,26 @@ def api_credits():
             "created_date": created_date.isoformat(),
             "days_waiting": max(0, (today - created_date).days),
             "created_by": r["created_by"] or ""})
-        total_owed += r["price_ks"] or 0
+    # v6.2.80: a moved credit can leave a stale duplicate row on
+    # the moved-from entry — one debt per (name, owner), keeping
+    # the latest move destination's row, and count/money follow
+    # the deduped list.
+    _pairs = []
+    for _row in out:
+        _srv = servers.get(_row["server_id"])
+        if _srv is not None:
+            _pairs.append((dict(_srv), _row))
+    _deduped = _dedupe_backend_rows(_pairs, u["username"]) \
+        if len(_pairs) == len(out) else out
+    _seen_credit = set()
+    out = []
+    for _row in _deduped:
+        _ck = (_row["name"], _row["owner"])
+        if _ck in _seen_credit:
+            continue
+        _seen_credit.add(_ck)
+        out.append(_row)
+    total_owed = sum(r["price_ks"] or 0 for r in out)
     return jsonify({"ok": True, "credits": out,
                     "count": len(out), "total_owed": total_owed})
 
@@ -10182,6 +10202,146 @@ def _parse_vless_link(q):
     return name, uid or None
 
 
+# v6.2.80: one row per REAL key in search / expiring / credits.
+# Several server entries can share one backend (TH157 entries
+# 67/68/69/70), and the per-entry scan used to emit the same live
+# key once per entry — the bot search showed one key 4 times, plus
+# a stale moved-from copy on the old backend (5 rows for 1 key,
+# user screenshot 2026-12-11 19:30). Dedupe by (backend, name),
+# drop a moved-from backend's copy when the destination backend
+# also has the key, and keep the row on the correct entry: latest
+# move destination, then the issuer's entry, then the key owner's
+# entry, then the actor's own entry. The overview lists already
+# dedupe this way (_class_seen / _total_rows); this brings search,
+# expiring and credits to the same rule so list counts agree.
+def _backend_fingerprint(entry):
+    """Opaque backend id for API rows (hash — never the raw
+    base_url/panel_path, which can carry the secret panel path)."""
+    return hashlib.sha256(
+        repr(backend_key(entry)).encode("utf-8")).hexdigest()[:16]
+
+
+def _dedupe_backend_rows(pairs, actor):
+    """pairs: [(entry, row)] with row["name"] set. Returns deduped
+    rows (one per backend+name, moved-from copies dropped), each
+    stamped with the key's owner and backend fingerprint."""
+    if not pairs:
+        return []
+    db = get_db()
+    all_entries = {}
+    for r in db.execute(
+            "SELECT id, type, base_url, panel_path, owner, name, "
+            "country FROM servers").fetchall():
+        all_entries[r["id"]] = dict(r)
+    for entry, _row in pairs:
+        all_entries.setdefault(entry["id"], entry)
+    # Latest move destination + every moved-from backend, per name.
+    move_dest = {}
+    move_from_bks = {}
+    try:
+        for r in db.execute(
+                "SELECT key_name, from_server_id, to_server_id "
+                "FROM panel_moves ORDER BY moved_at ASC, id ASC"
+                ).fetchall():
+            move_dest[r["key_name"]] = r["to_server_id"]
+            src = all_entries.get(r["from_server_id"])
+            if src is not None:
+                move_from_bks.setdefault(
+                    r["key_name"], set()).add(backend_key(src))
+    except sqlite3.Error:
+        pass
+    # Entries carrying a recorded issuer row for the key.
+    issuer_entries = {}
+    try:
+        for r in db.execute(
+                "SELECT server_id, name FROM panel_keys "
+                "WHERE source IN ('add', 'move') "
+                "AND COALESCE(issuer, '') != ''").fetchall():
+            issuer_entries.setdefault(r["name"], set()).add(
+                r["server_id"])
+    except sqlite3.Error:
+        pass
+    # Key owner per (backend, name) — the overview list rule.
+    try:
+        _issuer_map = dict(panel_issuers("add"))
+        for _k, _v in panel_issuers("move").items():
+            _issuer_map.setdefault(_k, _v)
+        _all_ids = backend_entry_ids()
+        _owners_map = backend_owners_map()
+        _unassigned = unassigned_state_map()
+        _proof = sales_record_proof_map()
+        _credit = credit_owner_map()
+    except Exception:  # noqa: BLE001 - owner is attribution polish
+        _issuer_map = _all_ids = _owners_map = None
+        _unassigned = _proof = _credit = None
+    owner_cache = {}
+
+    def key_owner(entry, name):
+        ck = (backend_key(entry), name)
+        if ck not in owner_cache:
+            owner = None
+            if _all_ids is not None:
+                try:
+                    owner = _list_key_owner(
+                        name, entry, _issuer_map, _all_ids,
+                        _owners_map, _unassigned, _proof, _credit)
+                except Exception:  # noqa: BLE001
+                    owner = None
+            if not owner or owner == "unassigned":
+                owner = entry.get("owner") or "admin"
+            owner_cache[ck] = owner
+        return owner_cache[ck]
+
+    # Drop stale moved-from copies: the key's latest move
+    # destination backend has it live, so a copy still readable on
+    # a moved-from backend is the pre-move record, not a second key.
+    hit_bks = {}
+    for entry, row in pairs:
+        hit_bks.setdefault(row["name"], set()).add(backend_key(entry))
+    kept = []
+    for entry, row in pairs:
+        name = row["name"]
+        dest = all_entries.get(move_dest.get(name))
+        if dest is not None:
+            dest_bk = backend_key(dest)
+            if (dest_bk in hit_bks.get(name, ())
+                    and backend_key(entry) != dest_bk
+                    and backend_key(entry)
+                    in move_from_bks.get(name, ())):
+                continue
+        kept.append((entry, row))
+
+    best = {}
+    order = []
+    for idx, (entry, row) in enumerate(kept):
+        name = row["name"]
+        owner = key_owner(entry, name)
+        if entry["id"] == move_dest.get(name):
+            rank = 0
+        elif entry["id"] in issuer_entries.get(name, ()):
+            rank = 1
+        elif entry.get("owner") == owner:
+            rank = 2
+        elif entry.get("owner") == actor:
+            rank = 3
+        else:
+            rank = 4
+        ck = (backend_key(entry), name)
+        if ck not in best:
+            order.append(ck)
+            best[ck] = (rank, idx, entry, row, owner)
+        elif (rank, idx) < (best[ck][0], best[ck][1]):
+            best[ck] = (rank, idx, entry, row, owner)
+    out = []
+    for ck in order:
+        _rank, _idx, entry, row, owner = best[ck]
+        row = dict(row)
+        row["owner"] = owner
+        row["backend"] = _backend_fingerprint(entry)
+        out.append(row)
+    return out
+
+
 @app.route("/api/search")
 @key_api_auth
 def api_search():
@@ -10281,12 +10441,17 @@ def api_search():
                                    channel=channels.get(c["name"]))
                 pc["server_name"] = full["name"]
                 pc["server_type"] = full["type"]
-                out.append(pc)
+                out.append((full, pc))
         return out
 
-    results = []
+    pairs = []
     for full in servers:
-        results.extend(scan(full))
+        pairs.extend(scan(full))
+    # v6.2.80: one row per real key (shared-backend entries and
+    # stale moved-from copies deduped) BEFORE the 100-row cap, so
+    # the count the caller shows is the real key count.
+    results = _dedupe_backend_rows(
+        pairs, current_user()["username"])
     results.sort(key=lambda r: r["name"].lower())
     return jsonify({"ok": True, "results": results[:100]})
 
@@ -10362,13 +10527,16 @@ def api_expiring():
                                    _is_new_for(meta, c, now))
                 pc["server_name"] = full["name"]
                 pc["days_left"] = max(0, int((exp - now) // 86400))
-                out.append(pc)
+                out.append((full, pc))
         return out
 
-    results = []
+    pairs = []
     with ThreadPoolExecutor(max_workers=10) as pool:
         for part in pool.map(scan, servers):
-            results.extend(part)
+            pairs.extend(part)
+    # v6.2.80: one row per real key, like search/overview.
+    results = _dedupe_backend_rows(
+        pairs, current_user()["username"])
     results.sort(key=lambda r: r["expiry"])
     EXPIRING_CACHE[owner_key()] = [now, results]
     return jsonify({"ok": True, "results": results[:100]})
