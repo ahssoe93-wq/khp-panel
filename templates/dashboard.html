@@ -37,6 +37,10 @@
    in one bar (renderAdminDashRows), for the admin AND every
    reseller (their own sales only). The lime SOLD box is gone. #}
 <div id="dash-admin-rows"></div>
+{# v6.2.75: unassigned sales — uncertain keys awaiting the
+   admin's one-tap assignment (renderUnassigned). Empty (and
+   invisible) when nothing is waiting; admin only. #}
+<div id="unassigned-box"></div>
 
 <div class="findbox find-key" id="find-key-box">
   <button type="button" class="findbox-head" id="find-key-head" onclick="openFindBox('key')" aria-label="Find a key">
