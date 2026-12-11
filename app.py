@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.78"
+APP_VERSION = "6.2.79"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -8323,6 +8323,34 @@ def api_today_sales_remove():
                     "removed": removed})
 
 
+def _health_for_servers(servers):
+    """v6.2.79: {server_id: health dict} for full server rows,
+    one check per BACKEND in parallel (the api_health grouping,
+    shared with /api/bot/servers so the bot's online dots are
+    real even when HEALTH_CACHE is cold after a panel restart).
+    server_health() itself caches per entry for HEALTH_TTL, so
+    repeat calls inside the TTL cost no backend round-trips."""
+    groups = {}
+    for s in servers:
+        groups.setdefault(backend_key(s), []).append(s)
+    firsts = [g[0] for g in groups.values()]
+    results = {}
+    if firsts:
+        with ThreadPoolExecutor(max_workers=25) as pool:
+            for full, h in zip(firsts, pool.map(
+                    lambda s: server_health(s), firsts)):
+                results[backend_key(full)] = h
+    now = time.time()
+    out = {}
+    for full in servers:
+        h = results[backend_key(full)]
+        HEALTH_CACHE[full["id"]] = (now, h)
+        if h.get("online"):
+            LAST_SEEN[full["id"]] = now
+        out[full["id"]] = h
+    return out
+
+
 @app.route("/api/health")
 @key_api_auth
 def api_health():
@@ -8332,29 +8360,15 @@ def api_health():
     # request context); only the network checks run in the pool.
     force = request.args.get("force") == "1"
     servers = [get_server(s["id"]) for s in list_servers()]
-    # v6.2.12: check each BACKEND once, not each entry — TH-XI /
-    # SBH-TH / WWW-TH / X-TH are one Marzban instance, so one slow
-    # answer used to paint all four DOWN at once (and hammer the
-    # backend 4x per refresh). The result is shared by the entries
-    # on that backend, and each entry keeps its own cache row +
-    # last-seen so a per-server force refresh still behaves.
-    groups = {}
-    for s in servers:
-        groups.setdefault(backend_key(s), []).append(s)
-    firsts = [g[0] for g in groups.values()]
-    results = {}
-    with ThreadPoolExecutor(max_workers=25) as pool:
-        for full, h in zip(firsts, pool.map(
-                lambda s: server_health(s, force=force), firsts)):
-            results[backend_key(full)] = h
-    now = time.time()
-    out = []
-    for full in servers:
-        h = results[backend_key(full)]
-        HEALTH_CACHE[full["id"]] = (now, h)
-        if h.get("online"):
-            LAST_SEEN[full["id"]] = now
-        out.append({"id": full["id"], "name": full["name"], **h})
+    if force:
+        for s in servers:
+            HEALTH_CACHE.pop(s["id"], None)
+    # v6.2.12: check each BACKEND once, not each entry (see
+    # _health_for_servers); force clears the cache first so the
+    # shared check really re-runs.
+    health = _health_for_servers(servers)
+    out = [{"id": full["id"], "name": full["name"],
+            **health[full["id"]]} for full in servers]
     return jsonify({"ok": True, "health": out,
                     "checked_at": int(time.time())})
 
@@ -11525,18 +11539,13 @@ def _compute_overview_payload():
                     (not limit or used < limit):
                 active += 1
                 _ost["active"] += 1
-                # v6.2.78: the same active key on the entry (or
-                # legacy entries) whose list shows it — see the
-                # per_server_active note above.
-                if _is_legacy:
-                    for _sid1 in _entries_by_backend.get(_bk, []):
-                        if _sid1 in per_server_active:
-                            per_server_active[_sid1] += 1
-                else:
-                    _sid1 = _entry_by_backend_owner.get(
-                        (_bk, _owner))
-                    if _sid1 in per_server_active:
-                        per_server_active[_sid1] += 1
+                # v6.2.79: the active key counts on its OWNER's
+                # entry only — even on a legacy all-visible
+                # backend, a server button shows that entry
+                # owner's active keys, never every owner's.
+                _sid1 = _entry_by_backend_owner.get((_bk, _owner))
+                if _sid1 in per_server_active:
+                    per_server_active[_sid1] += 1
             # v6.2.25 (W4, q): 90%+ GB used, not expired — the amber
             # warning strip on the admin dashboard. pct comes from
             # public_client, so the strip and the list agree exactly.
@@ -16501,8 +16510,12 @@ def _bot_active_counts():
 def api_bot_servers():
     """v6.2.74: the server list for the Telegram Admin Bot, scoped
     to the acting user by list_servers() (all for admin, owner-only
-    for a reseller). online comes from HEALTH_CACHE when present,
-    else null — never invented. key_count is the panel-recorded
+    for a reseller). v6.2.79: online is a REAL bool from
+    _health_for_servers() (one parallel check per backend,
+    HEALTH_TTL-cached) — before this it read HEALTH_CACHE only,
+    which is empty after a panel restart until the web dashboard
+    calls /api/health, so the bot showed every server unknown.
+    key_count is the panel-recorded
     panel_keys count for that server entry, NOT a live count and
     NOT active (it includes expired/disabled rows) — kept for
     compatibility only; the bot must not label it active.
@@ -16518,21 +16531,24 @@ def api_bot_servers():
             "GROUP BY server_id").fetchall():
         counts[r["server_id"]] = r["c"]
     active_counts, active_checked_at = _bot_active_counts()
+    visible = list_servers()
+    health = _health_for_servers(
+        [get_server(s["id"]) for s in visible])
     out = []
-    for s in list_servers():
-        cached = HEALTH_CACHE.get(s["id"])
+    for s in visible:
         out.append({"id": s["id"], "name": s["name"],
                     "country": s.get("country") or "",
                     "owner": s.get("owner") or "admin",
                     "owner_display": s.get("owner_display") or "",
                     "is_sales": bool(s.get("is_sales")),
-                    "online": (cached[1].get("online")
-                               if cached else None),
+                    "online": bool(
+                        (health.get(s["id"]) or {}).get("online")),
                     "key_count": counts.get(s["id"], 0),
                     "active_key_count": active_counts.get(
                         str(s["id"])),
                     "active_checked_at": active_checked_at})
     return jsonify({"ok": True, "servers": out,
+                    "panel_version": APP_VERSION,
                     "active_checked_at": active_checked_at})
 
 
@@ -16906,7 +16922,7 @@ def api_settings_telegram_mapping_delete(row_id):
 
 
 @app.route("/api/version")
-@login_required
+@key_api_auth
 def api_version():
     """v6.2.25 (item p): the running version, for the Update button
     to poll — it reloads once this changes after an update."""
