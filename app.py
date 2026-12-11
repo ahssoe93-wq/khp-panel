@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.80"
+APP_VERSION = "6.2.81"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1242,6 +1242,15 @@ def ensure_schema():
                 _seed_khp77777_v6278(db)
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.78 khp77777 seed failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
+            # v6.2.81: @KHP77777 gets ALL of admin's servers (user
+            # 2026-12-11 20:42, temporary for his testing) — clone
+            # a khp77777-owned entry for every admin entry he does
+            # not already have. Admin keeps his own entries.
+            try:
+                _seed_khp77777_all_servers_v6281(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.81 khp77777 all-servers seed failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
             db.commit()
         finally:
@@ -4618,6 +4627,109 @@ def _seed_khp77777_v6278(db):
     db.execute(
         "INSERT OR IGNORE INTO meta(key, value) "
         "VALUES('khp77777_seeded_v6278', '1')")
+    return True
+
+
+def _seed_khp77777_all_servers_v6281(db):
+    """v6.2.81 (user 2026-12-11 20:42 "@KHP77777 ကို
+    ငါ့ဆာဗာအကုန်ပေးလိုက်", temporary — for his testing):
+    khp77777 gets a parallel entry of his own for EVERY admin
+    server entry, so in the bot and on the web he sees and can
+    issue on all of admin's backends, like the other resellers'
+    entries on shared backends. Admin keeps his own entries —
+    nothing is transferred or re-owned, and sales attribution is
+    untouched (keys he issues book under khp77777 via the normal
+    issuer paths, never admin).
+
+    Idempotent, on ensure_schema's raw connection (tuples,
+    old-SQLite-3.31-safe SQL, does NOT commit):
+    - Flag meta khp77777_all_servers_v6281 set when done; the
+      seed then never runs again (deleting a cloned entry later
+      does not recreate it).
+    - A clone is skipped when khp77777 already owns an entry
+      with the same name on the same backend (type + base_url +
+      panel_path) — e.g. the TH157-OUTLINE entry from v6.2.78.
+    - Clones copy name/country/type/base_url/panel_path/
+      admin_user/admin_pw_enc/share_host/share_port/is_free/
+      is_sales/sort_order/identity; owner='khp77777'.
+    - Presets: admin's user_presets rows are copied with
+      INSERT OR IGNORE, so tiers khp77777 already has keep
+      their price and only missing tiers are added.
+    - TEMPORARY / removable: the ids of the entries this seed
+      created are recorded in meta
+      khp77777_all_servers_v6281_entries (JSON list) so they
+      can be removed cleanly later — see SPEC-v6281.md. Keys
+      and sales created while testing live on the backends and
+      in the sales records, not in the entry row, so removing
+      the entries touches neither.
+    No admin user / no khp77777 user / no admin servers yet ->
+    nothing seeded, no flag, retried on the next start.
+    Returns True when complete."""
+    if db.execute(
+            "SELECT value FROM meta WHERE "
+            "key='khp77777_all_servers_v6281'").fetchone():
+        return True
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"users", "servers", "meta"} <= tables:
+        return False
+    if not db.execute(
+            "SELECT 1 FROM users WHERE username='khp77777'"
+            ).fetchone():
+        return False
+    cols = [r[1] for r in db.execute("PRAGMA table_info(servers)")]
+    admin_rows = [dict(zip(cols, r)) for r in db.execute(
+        "SELECT * FROM servers WHERE owner='admin' "
+        "ORDER BY sort_order, id").fetchall()]
+    if not admin_rows:
+        return False
+    now = int(time.time())
+    mine = {(r[0], r[1], r[2], r[3] or "") for r in db.execute(
+        "SELECT name, type, base_url, panel_path FROM servers "
+        "WHERE owner='khp77777'").fetchall()}
+    created = []
+    for d in admin_rows:
+        key = (d["name"], d["type"], d["base_url"],
+               d.get("panel_path") or "")
+        if key in mine:
+            continue
+        cur = db.execute(
+            "INSERT INTO servers (name, country, type, base_url, "
+            "panel_path, admin_user, admin_pw_enc, share_host, "
+            "share_port, is_free, is_sales, sort_order, "
+            "created_at, owner, identity) VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "'khp77777', ?)",
+            (d["name"], d["country"], d["type"], d["base_url"],
+             d.get("panel_path") or "", d["admin_user"],
+             d["admin_pw_enc"], d["share_host"], d["share_port"],
+             d.get("is_free") or 0, d.get("is_sales") or 0,
+             d.get("sort_order") or 0, now,
+             d.get("identity") or ""))
+        created.append(cur.lastrowid)
+        mine.add(key)
+    db.execute("""CREATE TABLE IF NOT EXISTS user_presets (
+                      username TEXT NOT NULL,
+                      protocol TEXT NOT NULL,
+                      months INTEGER NOT NULL,
+                      gb INTEGER NOT NULL,
+                      price_ks INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (username, protocol, months, gb))""")
+    for r in db.execute(
+            "SELECT protocol, months, gb, price_ks FROM "
+            "user_presets WHERE username='admin'").fetchall():
+        db.execute(
+            "INSERT OR IGNORE INTO user_presets (username, "
+            "protocol, months, gb, price_ks) VALUES "
+            "('khp77777', ?, ?, ?, ?)",
+            (r[0], r[1], r[2], r[3]))
+    db.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES"
+        "('khp77777_all_servers_v6281_entries', ?)",
+        (json.dumps(created),))
+    db.execute(
+        "INSERT OR IGNORE INTO meta(key, value) "
+        "VALUES('khp77777_all_servers_v6281', '1')")
     return True
 
 
