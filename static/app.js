@@ -280,6 +280,57 @@ let OV_TODAY_MONEY = null;
 // no scan), so it no longer waits on the slow full scan.
 // CHECK_KEYS_LOADED gates the loading state: while false the bar
 // shows '…' / 'loading…', never '' and never a fake 0.
+/* v6.2.75: UNASSIGNED SALES — uncertain native keys the panel
+   must not guess into anyone's list ("if unsure whose list, ask
+   me"). Admin only; the card sits under the summary bar and
+   only appears when something is waiting. One tap on an owner
+   button assigns the sale to that owner on its first-seen
+   date; until then it counts in nobody's totals. */
+let OV_UNASSIGNED = null;
+function renderUnassigned() {
+  const el = document.getElementById('unassigned-box');
+  if (!el) return;
+  const rows = (OV_UNASSIGNED && OV_UNASSIGNED.rows) || [];
+  if (!rows.length) { el.innerHTML = ''; return; }
+  let html = '<div class="card unassigned-card">' +
+    '<h2>⚠ Unassigned sales (' + rows.length + ')</h2>' +
+    '<div class="muted small">Whose key is this? Tap the owner — ' +
+    'it counts in nobody\'s list until you choose.</div>';
+  rows.forEach(r => {
+    html += '<div class="unassigned-row">' +
+      '<div class="unassigned-main"><b>' + esc(r.name) + '</b>' +
+      '<span class="muted small"> ' + esc(r.months) + 'M · ' +
+      esc(r.server) + ' · ' + esc(r.sale_date) + '</span></div>' +
+      '<div class="unassigned-btns">' +
+      (r.owners || []).map(o =>
+        '<button type="button" class="btn sm ghost" ' +
+        'onclick="assignUnassigned(' + r.id + ',\'' +
+        esc(o.username) + '\', this)">' + esc(o.display) +
+        '</button>').join('') +
+      '</div></div>';
+  });
+  html += '</div>';
+  el.innerHTML = html;
+}
+async function assignUnassigned(id, owner, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const j = await api('/api/sales/unassigned/assign', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: id, owner: owner})});
+    toast('Assigned to ' + (j.owner || owner));
+    if (OV_UNASSIGNED) {
+      OV_UNASSIGNED.rows = OV_UNASSIGNED.rows.filter(r => r.id !== id);
+      OV_UNASSIGNED.count = OV_UNASSIGNED.rows.length;
+    }
+    renderUnassigned();
+    try { loadDashboard(true); } catch (e) {}
+  } catch (e) {
+    toast(e.message || 'Assign failed');
+    if (btn) btn.disabled = false;
+  }
+}
 let OV_CHECK_KEYS = null, OV_CHECK_KEYS_BY_OWNER = null;
 let CHECK_KEYS_LOADED = false;
 function applyCheckKeys(j) {
@@ -1190,12 +1241,14 @@ function applyOverview(j, opts) {
   // v6.2.49 (item 5): CHECK KEYS warnings ride this payload too.
   if (j.check_keys) OV_CHECK_KEYS = j.check_keys;
   if (j.check_keys_by_owner) OV_CHECK_KEYS_BY_OWNER = j.check_keys_by_owner;
+  if (j.unassigned_sales !== undefined) OV_UNASSIGNED = j.unassigned_sales;
   // v6.2.62 (W4, item 5): the overview is a second writer of the
   // same rows the fast /api/check-keys feed serves — landing here
   // clears the loading state too, so the bar never sits on '…'
   // after a scan when the fast feed has not run yet.
   if (j.check_keys || j.check_keys_by_owner) CHECK_KEYS_LOADED = true;
   renderOver90Strip();
+  renderUnassigned();
   renderAdminDashRows();
   renderTodayMoneyBox();
   // v6.2.34 (fix): the per-server "N expiring" note reads the
