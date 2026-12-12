@@ -804,9 +804,12 @@ class XuiClient:
         return merge_xui_clients(self.list_clients(refresh=refresh),
                                  self.list_vless_clients())
 
-    def get_merged_client(self, email):
-        """Merged record by email, or None."""
-        for c in self.list_merged_clients():
+    def get_merged_client(self, email, refresh=False):
+        """Merged record by email, or None. v6.2.86: refresh=True
+        forces a LIVE inbounds fetch, bypassing the 60s cache — the
+        move flow re-checks a cached "already exists" hit live, so
+        a same-name key deleted moments ago cannot false-positive."""
+        for c in self.list_merged_clients(refresh=refresh):
             if c["name"] == email:
                 return c
         return None
@@ -999,6 +1002,65 @@ class XuiClient:
         if self.get_merged_client(email) is not None:
             raise PanelError("delete: client still on panel after delete")
         return True
+
+    def create_merged_client(self, name, total_gb_bytes, expiry_ms,
+                             want_outline=True, want_vless=True):
+        """v6.2.86: create the wanted side(s) in ONE clients/add
+        call with every inboundId at once. The old move flow added
+        the Outline side first and the VLESS side second under the
+        same email — 3X-UI email uniqueness rejected the second
+        add ("Email Already Exist", DevisDevis WWW-PREMIUM5 -> JP
+        2026-12-11), so a dual key could never Change Server.
+        There is no normal dual Add Key to copy (api_add_key is
+        Outline-only, add-vless is VLESS-only; duals are native
+        3X-UI clients attached to both inbounds) — one add with
+        the union client dict is how such a client is born: id =
+        fresh UUID for the VLESS side, no password (the panel
+        generates the Outline password, exactly as create_client
+        relies on). A wanted side whose inbound this server does
+        not have is SKIPPED, never an error (user 2026-12-12:
+        target has only Outline -> carry only Outline); only
+        "no wanted side can land" raises. Returns (merged_record,
+        created_sides). Verifies every created side is really on
+        the panel; a missing side raises so the caller rolls back
+        instead of reporting a half-moved key."""
+        inbounds = self.detect_inbounds()
+        ol = inbounds.get("outline") if want_outline else None
+        vl = inbounds.get("vless") or [] if want_vless else []
+        sides = (["outline"] if ol else []) + (["vless"] if vl else [])
+        if not sides:
+            raise PanelError("no Outline/VLESS inbound on this "
+                             "server for this key")
+        inbound_ids = ([ol["id"]] if ol else []) + \
+            [v["id"] for v in vl]
+        client = {"email": name, "totalGB": total_gb_bytes,
+                  "expiryTime": expiry_ms, "enable": True,
+                  "limitIp": 0}
+        if vl:
+            client["id"] = str(uuid.uuid4())
+            client["security"] = "auto"
+        r = self._request(
+            "POST", "/panel/api/clients/add",
+            json={"client": client, "inboundIds": inbound_ids},
+            headers={"Content-Type": "application/json"})
+        try:
+            res = r.json()
+        except Exception:
+            raise PanelError("create merged: bad response from panel")
+        if not res.get("success"):
+            raise PanelError("create merged failed: %s"
+                             % res.get("msg", r.text[:200]))
+        self._drop_inbounds_cache()
+        rec = verify_with_retry(lambda: self.get_merged_client(name))
+        if not rec:
+            raise PanelError("create merged: client not found on "
+                             "panel after add")
+        missing = [s for s in sides if s not in
+                   (rec.get("protocols") or [])]
+        if missing:
+            raise PanelError("create merged: %s side missing on "
+                             "panel after add" % "/".join(missing))
+        return rec, sides
 
     def get_vless_client(self, email):
         """Merged VLESS record by email, or None."""
