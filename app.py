@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.90"
+APP_VERSION = "6.2.91"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -932,6 +932,14 @@ def ensure_schema():
                               username TEXT NOT NULL,
                               updated_at INTEGER NOT NULL DEFAULT 0,
                               PRIMARY KEY (thread_key, username))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS reminder_marks (
+                              username TEXT NOT NULL,
+                              owner_scope TEXT NOT NULL,
+                              name TEXT NOT NULL,
+                              expiry_date TEXT NOT NULL,
+                              marked_at INTEGER NOT NULL DEFAULT 0,
+                              PRIMARY KEY (username, owner_scope, name,
+                                           expiry_date))""")
             db.execute("""CREATE TABLE IF NOT EXISTS panel_credits (
                               server_id INTEGER NOT NULL,
                               name TEXT NOT NULL,
@@ -1572,6 +1580,14 @@ def init_db():
                       username TEXT NOT NULL,
                       updated_at INTEGER NOT NULL DEFAULT 0,
                       PRIMARY KEY (thread_key, username))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS reminder_marks (
+                      username TEXT NOT NULL,
+                      owner_scope TEXT NOT NULL,
+                      name TEXT NOT NULL,
+                      expiry_date TEXT NOT NULL,
+                      marked_at INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (username, owner_scope, name,
+                                   expiry_date))""")
     db.execute("""CREATE TABLE IF NOT EXISTS panel_credits (
                       server_id INTEGER NOT NULL,
                       name TEXT NOT NULL,
@@ -11302,22 +11318,31 @@ def _slim_overview_payload(payload):
             slim_sbo[owner] = dd
         slim["sold_by_owner"] = slim_sbo
 
-    def _preview(bucket):
+    def _preview(bucket, _scope="total"):
         if not bucket:
             return bucket
         b = dict(bucket)
-        # v6.2.90: the expiry calendar (names per day, 92 days)
-        # never rides the slim main payload — it is served on
-        # demand from /api/key-overview/calendar.
-        b.pop("expiry_calendar", None)
+        # v6.2.91: reminder rows ride the slim payload (small:
+        # one expiry day's names); the viewer's sent-marks are
+        # read fresh here so a reload always shows true state.
+        rem = b.get("reminder")
+        if rem:
+            rem = dict(rem)
+            try:
+                rem["marked"] = sorted(reminder_marked_names(
+                    current_user()["username"], _scope,
+                    rem.get("date") or ""))
+            except Exception:
+                rem["marked"] = []
+            b["reminder"] = rem
         for key in ("expiring", "low_gb", "expired"):
             b[key] = list(b.get(key) or [])[:OVERVIEW_PREVIEW_ROWS]
         return b
 
     slim["by_owner"] = {
-        owner: _preview(b)
+        owner: _preview(b, owner)
         for owner, b in (payload.get("by_owner") or {}).items()}
-    slim["total"] = _preview(payload.get("total"))
+    slim["total"] = _preview(payload.get("total"), "total")
     # v6.2.34 (fix): per-server expiring counts from the FULL lists,
     # BEFORE slimming — counting the 5-row preview rows undercounts
     # the per-server "N expiring" note on server cards (a preview
@@ -11828,39 +11853,59 @@ def api_key_overview_lists():
                     "rows": rows, "total": total})
 
 
-@app.route("/api/key-overview/calendar")
-@key_api_auth
-def api_key_overview_calendar():
-    """v6.2.90: expiry calendar for the Expiring-in-3-days section
-    — {iso_date: [key names]} for the next 92 days, collected in
-    the SAME overview scan classification (bucket owner / legacy
-    all-visible, exactly like the expiring list), served on
-    demand from the 60s full-payload cache so the slim main
-    payload never carries it. owner="" = merged total across
-    VISIBLE servers; a reseller asking for another owner is 403,
-    mirroring /api/key-overview/lists."""
-    owner = request.args.get("owner") or ""
-    u = current_user()
-    if u["role"] != "admin" and owner and owner != u["username"]:
-        return jsonify({"ok": False, "error": "not your owner"}), 403
-    now = time.time()
-    payload, any_failed = _full_overview_payload()
-    if any_failed:
-        prev = _OVERVIEW_FULL_CACHE.get(owner_key())
-        if prev and now - prev[0] <= STALE_MAX_OVERVIEW:
-            seq = _overview_mutation_seq()
-            state = _overview_patch_state()
-            payload = _patch_overview_payload(
-                prev[1], state, today_mm_date(), False, owner_key())
-            _OVERVIEW_FULL_CACHE[owner_key()] = [
-                prev[0], payload, seq]
-    if owner:
-        bucket = (payload.get("by_owner") or {}).get(owner) or {}
+def reminder_marked_names(username, owner_scope, expiry_date):
+    """v6.2.91: names this user marked reminder-sent for one
+    owner scope + expiry date."""
+    try:
+        rows = get_db().execute(
+            "SELECT name FROM reminder_marks WHERE username=? "
+            "AND owner_scope=? AND expiry_date=?",
+            (username, owner_scope, expiry_date)).fetchall()
+    except Exception:
+        return set()
+    return {r["name"] for r in rows}
+
+
+def set_reminder_mark(username, owner_scope, name, expiry_date,
+                      marked):
+    db = get_db()
+    if marked:
+        db.execute(
+            "INSERT OR REPLACE INTO reminder_marks "
+            "(username, owner_scope, name, expiry_date, marked_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (username, owner_scope, name, expiry_date,
+             int(time.time())))
     else:
-        bucket = payload.get("total") or {}
-    return jsonify({"ok": True, "owner": owner,
-                    "today": today_mm_date().isoformat(),
-                    "calendar": bucket.get("expiry_calendar") or {}})
+        db.execute(
+            "DELETE FROM reminder_marks WHERE username=? "
+            "AND owner_scope=? AND name=? AND expiry_date=?",
+            (username, owner_scope, name, expiry_date))
+    db.commit()
+
+
+@app.route("/api/reminder-mark", methods=["POST"])
+@key_api_auth
+def api_reminder_mark():
+    """v6.2.91: mark/unmark 'reminder sent' for one key in the
+    ဒီနေ့ Reminder ပို့ရန် list. Persisted per user + owner scope
+    + key name + expiry date. A reseller may only mark their
+    own scope; admin any scope (incl. "total")."""
+    body = request.get_json(silent=True) or {}
+    owner = str(body.get("owner") or "")
+    name = str(body.get("name") or "").strip()
+    expiry_date = str(body.get("expiry_date") or "")
+    marked = bool(body.get("marked"))
+    if not name or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",
+                                    expiry_date):
+        return jsonify({"ok": False, "error": "bad body"}), 400
+    u = current_user()
+    if u["role"] != "admin" and owner != u["username"]:
+        return jsonify({"ok": False, "error": "not your owner"}), 403
+    set_reminder_mark(u["username"], owner, name, expiry_date,
+                      marked)
+    return jsonify({"ok": True, "owner": owner, "name": name,
+                    "expiry_date": expiry_date, "marked": marked})
 
 
 def _sold_proto_gb(server_type, client):
@@ -11878,6 +11923,22 @@ def _sold_proto_gb(server_type, client):
         limit = client.get("limit") or 0
         gb = int(limit // 1073741824) if limit else None
     return proto, gb
+
+
+def _reminder_bucket(rem, date_iso, tomorrow_iso):
+    """v6.2.91: one scope's reminder payload — rows sorted by
+    name (deduped), tomorrow count, dates for the UI."""
+    rem = rem or {"rows": [], "tomorrow": 0}
+    seen, rows = set(), []
+    for r in sorted(rem.get("rows") or [],
+                    key=lambda x: x["name"].lower()):
+        if r["name"] in seen:
+            continue
+        seen.add(r["name"])
+        rows.append(r)
+    return {"date": date_iso, "tomorrow_date": tomorrow_iso,
+            "tomorrow": int(rem.get("tomorrow") or 0),
+            "total": len(rows), "rows": rows[:200]}
 
 
 def _compute_overview_payload():
@@ -12128,12 +12189,15 @@ def _compute_overview_payload():
     _check_presets = {}
     per_server_online = {}
     buckets = {}
-    # v6.2.90: expiry calendar collectors — iso Yangon date ->
-    # [names], per list-owner (legacy all-visible, like the
-    # expiring list) plus one merged total. Future expiries
-    # within 92 days only; served via /api/key-overview/calendar.
-    _cal_by_owner = {}
-    _cal_total = {}
+    # v6.2.91: reminder collectors — keys expiring exactly
+    # Yangon today+2 (today's reminder list) + count for
+    # today+3 (tomorrow preview), per list-owner (legacy
+    # all-visible, like the expiring list) + merged total.
+    _rem_today = today_mm_date()
+    _rem_date = (_rem_today + timedelta(days=2)).isoformat()
+    _rem_tomorrow = (_rem_today + timedelta(days=3)).isoformat()
+    _rem_by_owner = {}
+    _rem_total = {"rows": [], "tomorrow": 0}
     # v6.2.77: legacy backends (shared-sold before TH157-
     # OUTLINE) are all-visible in the dashboard lists again —
     # a legacy key's expired/expiring/low-GB/CHECK row goes to
@@ -12413,17 +12477,26 @@ def _compute_overview_payload():
                     {"expired_reason": (
                         "date" if exp and exp <= now else "gb")})
                 continue
-            # v6.2.90: expiry calendar — a not-expired key with a
-            # future expiry inside 92 days lands on its Yangon
-            # expiry date, once per list-owner + once in total.
-            if exp and now < exp <= now + 92 * 86400:
-                _cal_iso = datetime.fromtimestamp(
+            # v6.2.91: reminder list — not-expired key expiring
+            # Yangon today+2; tomorrow preview counts today+3.
+            if exp and now < exp:
+                _exp_iso = datetime.fromtimestamp(
                     exp, MM).date().isoformat()
-                for _lo in _list_owners:
-                    _cal_by_owner.setdefault(
-                        _lo, {}).setdefault(
-                            _cal_iso, []).append(c["name"])
-                _cal_total.setdefault(_cal_iso, []).append(c["name"])
+                if _exp_iso == _rem_date:
+                    _rrow = {"name": c["name"], "expiry": exp,
+                             "expiry_date": _exp_iso,
+                             "server_name": full["name"]}
+                    for _lo in _list_owners:
+                        _rem_by_owner.setdefault(
+                            _lo, {"rows": [], "tomorrow": 0}
+                        )["rows"].append(_rrow)
+                    _rem_total["rows"].append(_rrow)
+                elif _exp_iso == _rem_tomorrow:
+                    for _lo in _list_owners:
+                        _rem_by_owner.setdefault(
+                            _lo, {"rows": [], "tomorrow": 0}
+                        )["tomorrow"] += 1
+                    _rem_total["tomorrow"] += 1
             if enable and (not exp or exp > now) and \
                     (not limit or used < limit):
                 active += 1
@@ -12998,9 +13071,9 @@ def _compute_overview_payload():
             "expiring": b["expiring"][:OVERVIEW_LIST_CAP],
             "low_gb": b["low_gb"][:OVERVIEW_LIST_CAP],
             "expired": b["expired"][:OVERVIEW_LIST_CAP],
-            "expiry_calendar": {
-                d: sorted(ns) for d, ns in
-                (_cal_by_owner.get(owner) or {}).items()}}
+            "reminder": _reminder_bucket(
+                _rem_by_owner.get(owner), _rem_date,
+                _rem_tomorrow)}
     # v6.1.2: the "total" aggregate — the same three lists merged
     # across ALL visible servers, same sort orders, same 100-row cap.
     # v6.2.77: sourced from _total_rows (one primary row per key)
@@ -13019,8 +13092,8 @@ def _compute_overview_payload():
         "expired": sorted(
             _total_rows["expired"], key=lambda r: r["expiry"],
             reverse=True)[:OVERVIEW_LIST_CAP],
-        "expiry_calendar": {d: sorted(ns)
-                            for d, ns in _cal_total.items()}}
+        "reminder": _reminder_bucket(
+            _rem_total, _rem_date, _rem_tomorrow)}
     # v6.2.15 (item 4): stage today's live list + freeze any earlier
     # staged day into the closing-total ledger. v6.2.49 (item 12):
     # staging is PER-SERVER now — the successful servers' rows are
