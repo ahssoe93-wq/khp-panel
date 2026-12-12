@@ -3012,3 +3012,14 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
 /* v6.2.37 (W2, item 3): the .summary-tappable class is gone with
    the old Today row / TOTAL tap wiring in summaryMainHtml — the
    reseller tap now lives on the reseller box itself. */
+
+/* v6.2.88: copy-names button inside the expiring list only */
+.exp-copy-names {
+  display: block; width: 100%; box-sizing: border-box;
+  margin: 8px 0; padding: 12px 16px;
+  background: #BFFF00; color: #0b1220;
+  border: none; border-radius: 12px;
+  font-size: 16px; font-weight: 800; text-align: center;
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.exp-copy-names:active { opacity: .75; }
