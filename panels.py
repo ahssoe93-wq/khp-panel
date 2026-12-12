@@ -80,6 +80,11 @@ _INBOUNDS_CACHE = {}  # (url, username) -> {"ts", "data"}
 # entries with it, so the miss path re-fetches instead of ever
 # serving a stale link.
 _SUBID_CACHE = {}
+# v6.2.83: last successful Marzban health counts per backend
+# (url, username) -> (clients, used, limit). Served when the full
+# user list times out but the light probe proves the panel alive,
+# so a slow route never paints a false DOWN with zeroed counts.
+_MARZBAN_LAST_GOOD = {}
 _CACHE_LOCK = threading.Lock()
 SESSION_TTL = 600
 SUBURI_TTL = 300
@@ -1936,10 +1941,40 @@ class MarzbanClient:
             return None
 
     def health(self):
-        users = self.list_users()
+        # v6.2.83: the full user list is the heavy way to ask "are
+        # you alive?" — on a slow panel-VPS->TH route it times out
+        # while the server (and its keys) are fine, and the
+        # dashboard painted a false DOWN (TH-XI, 2026-12-12 06:56,
+        # server answering in ~2s from elsewhere). If the list
+        # fails, fall back to a LIGHT probe (GET /api/admin, short
+        # timeout): probe OK = online with the last-known counts;
+        # probe fails too = genuinely unreachable, raise.
+        try:
+            users = self.list_users()
+        except Exception:
+            if self._light_probe():
+                with _CACHE_LOCK:
+                    last = _MARZBAN_LAST_GOOD.get(self._cache_key)
+                if last:
+                    return True, last[0], last[1], last[2]
+                return True, 0, 0, 0
+            raise
         used = sum(u["used"] for u in users)
         limit = sum(u["limit"] or 0 for u in users)
+        with _CACHE_LOCK:
+            _MARZBAN_LAST_GOOD[self._cache_key] = (len(users), used,
+                                                   limit)
         return True, len(users), used, limit
+
+    def _light_probe(self):
+        """v6.2.83: cheap Marzban liveness — GET /api/admin with the
+        JWT (re-login on 401 via _request), short timeout. True
+        only on HTTP 200; any error = not proven alive."""
+        try:
+            r = self._request("GET", "/api/admin", timeout=(3, 5))
+            return r.status_code == 200
+        except Exception:
+            return False
 
 
 def make_client(server):
