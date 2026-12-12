@@ -6830,7 +6830,9 @@ function creditListHtml(rows) {
       esc(fmtSoldDate(r.created_date)) + ' • ' + wait + '</span></span>' +
       '<span class="credit-amt">' + fmtKs(r.price_ks) + '</span>' +
       '<button type="button" class="btn sm credit-paid" onclick="event.stopPropagation();markCreditPaid(' +
-      r.server_id + ', \'' + n + '\', this)">Paid</button></div>';
+      r.server_id + ', \'' + n + '\', this)">Paid</button>' +
+      '<button type="button" class="btn sm credit-dismiss" title="Remove credit record" onclick="event.stopPropagation();dismissCredit(' +
+      r.server_id + ', \'' + n + '\', this)">✕</button></div>';
   }).join('');
   return '<div class="sold-list credit-list">' + inner + '</div>';
 }
@@ -6879,6 +6881,36 @@ async function markCreditPaid(serverId, name, btn) {
       body: JSON.stringify({server_id: serverId, name: name})});
     if (!j.ok) throw new Error(j.error || 'failed');
     toast('Paid — sale counted today (' + fmtKs(j.price_ks) + ')');
+    try { applyCredits(await api('/api/credits')); } catch (e) {}
+    refreshDashboardQuiet();
+  } catch (e) { toast('Failed: ' + e.message); }
+  if (btn) btn.disabled = false;
+}
+async function dismissCredit(serverId, name, btn) {
+  // v6.2.87: ✕ removes a pending credit RECORD (cancelled credit /
+  // key deleted outside the panel). Two-tap confirm like delete:
+  // first tap arms ("✕?"), second tap within 4s dismisses. The key
+  // itself is untouched and never becomes a sale.
+  if (btn && !btn.dataset.armed) {
+    btn.dataset.armed = '1';
+    btn.textContent = '✕?';
+    btn.classList.add('armed');
+    setTimeout(() => {
+      if (btn.isConnected) {
+        delete btn.dataset.armed;
+        btn.textContent = '✕';
+        btn.classList.remove('armed');
+      }
+    }, 4000);
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const j = await api('/api/credits/dismiss', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({server_id: serverId, name: name})});
+    if (!j.ok) throw new Error(j.error || 'failed');
+    toast('Credit record removed (' + fmtKs(j.price_ks) + ')');
     try { applyCredits(await api('/api/credits')); } catch (e) {}
     refreshDashboardQuiet();
   } catch (e) { toast('Failed: ' + e.message); }
