@@ -5375,10 +5375,6 @@ function secBodyHtml(owner, which, list, total) {
   const m = SEC_META[which];
   if (!OVERVIEW_LOADED) return '<div class="spin">Loading…</div>';
   if (!list.length) {
-    // v6.2.90: the expiry calendar shows even when nothing
-    // expires within 3 days — future days still matter.
-    if (which === 'exp3') return expCalHtml(owner) +
-      '<div class="empty">' + m.empty + '</div>';
     return '<div class="empty">' + m.empty + '</div>';
   }
   const all = SEC_ALL.has(secKey(owner, which));
@@ -5397,12 +5393,6 @@ function secBodyHtml(owner, which, list, total) {
   // v6.1.3: bulk renew on EXPIRING sections only — Select all +
   // month picker + Renew selected above the rows, checkboxes on the
   // rows. Expired / Low keys never get a renew bar.
-  // v6.2.88: copy-names button at the TOP of the expiring list
-  // only (dashboard unchanged) — copies every name in this
-  // section's scope, one per line, for reminder sending.
-  if (which === 'exp3') body += '<button class="exp-copy-names" onclick="copyExpiringNames(\'' + esc(owner) + '\')">📋 နာမည်တွေ ကူးယူ</button>';
-  // v6.2.90: expiry calendar below the copy-names button.
-  if (which === 'exp3') body += expCalHtml(owner);
   if (which === 'exp3') body += renSelBarHtml(owner, list, total);
   body += shown.map(m.row).join('');
   if (!showingAll && total > 5) {
@@ -5415,178 +5405,90 @@ function secBodyHtml(owner, which, list, total) {
   }
   return body;
 }
-async function copyExpiringNames(owner) {
-  // v6.2.88: copy ALL names in this expiring section's scope
-  // (admin own/total or reseller own — exactly the rows this
-  // list shows), one per line. Fetches the full list first when
-  // only the 5-row preview is in hand. Names only, never links.
-  const okFull = await ensureFullSecList(owner, 'exp3');
-  const rows = secRows(owner, 'exp3');
-  const names = rows.map(c => c && c.name).filter(Boolean);
-  if (!names.length) { toast('ကူးယူစရာ နာမည် မရှိဘူး'); return; }
-  const text = names.join('\n');
-  let ok = false;
-  try { await navigator.clipboard.writeText(text); ok = true; }
-  catch (e) {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text; ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed'; ta.style.opacity = '0';
-      document.body.appendChild(ta); ta.select();
-      ok = document.execCommand('copy'); ta.remove();
-    } catch (e2) { ok = false; }
+/* v6.2.91: ဒီနေ့ Reminder ပို့ရန် — lime tile directly under
+   EXPIRING IN 3 DAYS, for every user in their own scope.
+   Rows = keys expiring Yangon today+2 (from the overview
+   bucket's reminder payload); badge = unsent count (red),
+   green once all sent; tomorrow preview = today+3 count.
+   Sent marks persist server-side per user+scope+name+date. */
+let REM_OPEN = {}; // owner|'total' -> true when expanded
+function reminderData(owner) {
+  const b = owner === 'total' ? OV_TOTAL : OV_BY_OWNER[owner];
+  return (b && b.reminder) || null;
+}
+function reminderUnsent(owner) {
+  const r = reminderData(owner);
+  if (!r) return 0;
+  const marked = new Set(r.marked || []);
+  return (r.rows || []).filter(x => !marked.has(x.name)).length;
+}
+function toggleReminderBox(owner) {
+  REM_OPEN[owner] = !REM_OPEN[owner];
+  renderServers();
+}
+async function toggleReminderMark(owner, name, expiryDate, checked, el) {
+  const r = reminderData(owner);
+  if (r) {
+    const marked = new Set(r.marked || []);
+    if (checked) marked.add(name); else marked.delete(name);
+    r.marked = [...marked];
   }
-  toast(ok ? ('နာမည် ' + names.length + ' လုံး ကူးပြီးပြီ')
-           : 'ကူးယူလို့ မရဘူး — ထပ်နှိပ်ကြည့်ပါ');
-}
-/* v6.2.90: shared clipboard write (API + fallback). */
-async function copyTextToClipboard(text) {
-  try { await navigator.clipboard.writeText(text); return true; }
-  catch (e) {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text; ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed'; ta.style.opacity = '0';
-      document.body.appendChild(ta); ta.select();
-      const ok = document.execCommand('copy'); ta.remove();
-      return ok;
-    } catch (e2) { return false; }
-  }
-}
-/* v6.2.90: Yangon calendar date parts for a unix ts (seconds). */
-function yangonDateParts(tsSec) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Yangon', year: 'numeric', month: '2-digit',
-    day: '2-digit'}).formatToParts(new Date(tsSec * 1000));
-  const o = {};
-  parts.forEach(p => { o[p.type] = parseInt(p.value, 10); });
-  return o; // {year, month, day}
-}
-/* v6.2.90: short Burmese renewal-reminder text for one key,
-   phrase by Yangon days until expiry (ဒီနေ့ / မနက်ဖြန် /
-   သဘက်ခါ / plain date beyond that). Core only, as sampled. */
-function reminderTextFor(expiryTs, nowSec) {
-  const e = yangonDateParts(expiryTs);
-  const t = yangonDateParts(nowSec || Math.floor(Date.now() / 1000));
-  const diff = Math.round((Date.UTC(e.year, e.month - 1, e.day) -
-    Date.UTC(t.year, t.month - 1, t.day)) / 86400000);
-  const phrase = diff <= 0 ? 'ဒီနေ့' : diff === 1 ? 'မနက်ဖြန်'
-    : diff === 2 ? 'သဘက်ခါ' : '';
-  return 'ဟိုင်း 🙏 Premium Key လေး ' +
-    (phrase ? phrase + ' ' : '') +
-    '(' + e.day + ' ရက်နေ့) သက်တမ်းကုန်တော့မှာမို့ ' +
-    'ကြိုအသိပေးတာပါဗျ…';
-}
-async function copyReminderText(expiryTs) {
-  const ok = await copyTextToClipboard(reminderTextFor(expiryTs));
-  toast(ok ? 'စာ ကူးပြီးပြီ' : 'ကူးယူလို့ မရဘူး — ထပ်နှိပ်ကြည့်ပါ');
-}
-/* v6.2.90: EXPIRY CALENDAR inside the expiring section.
-   Data: GET /api/key-overview/calendar?owner= (92 days of
-   {iso: [names]}, same scope as the section). State per owner;
-   month nav is client-side over the fetched data. */
-let EXP_CAL = {}; // owner -> {data, today, month:'YYYY-MM', sel, loading, failed}
-function expCalState(owner) {
-  if (!EXP_CAL[owner]) EXP_CAL[owner] = {data: null, today: null,
-    month: null, sel: null, loading: false, failed: false};
-  return EXP_CAL[owner];
-}
-async function fetchExpCal(owner) {
-  const st = expCalState(owner);
-  if (st.loading || st.data) return;
-  st.loading = true;
+  renderServers();
   try {
-    const o = (owner === 'total') ? '' : owner;
-    const j = await api('/api/key-overview/calendar?owner=' +
-      encodeURIComponent(o));
-    st.data = (j && j.calendar) || {};
-    st.today = (j && j.today) || null;
-    if (!st.month && st.today) st.month = st.today.slice(0, 7);
-    st.failed = false;
-  } catch (e) { st.failed = true; }
-  st.loading = false;
-  renderServers();
+    await api('/api/reminder-mark', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({owner: owner, name: name,
+        expiry_date: expiryDate, marked: !!checked})});
+  } catch (e) {
+    // revert local state on failure
+    if (r) {
+      const marked = new Set(r.marked || []);
+      if (checked) marked.delete(name); else marked.add(name);
+      r.marked = [...marked];
+    }
+    renderServers();
+    toast('မှတ်လို့ မရဘူး — ထပ်နှိပ်ကြည့်ပါ');
+  }
 }
-function expCalNav(owner, delta) {
-  const st = expCalState(owner);
-  if (!st.month) return;
-  const y = parseInt(st.month.slice(0, 4), 10);
-  const m = parseInt(st.month.slice(5, 7), 10) - 1 + delta;
-  const d = new Date(Date.UTC(y, m, 1));
-  st.month = d.getUTCFullYear() + '-' +
-    String(d.getUTCMonth() + 1).padStart(2, '0');
-  st.sel = null;
-  renderServers();
-}
-function expCalPick(owner, iso) {
-  const st = expCalState(owner);
-  st.sel = (st.sel === iso) ? null : iso;
-  renderServers();
-}
-function expCalRetry(owner) {
-  const st = expCalState(owner);
-  st.failed = false; st.data = null;
-  renderServers();
-}
-function expCalHtml(owner) {
-  const st = expCalState(owner);
+function reminderBoxHtml(owner) {
+  const r = reminderData(owner);
+  if (!OVERVIEW_LOADED || !r) return '';
   const o = esc(owner).replace(/'/g, "\\'");
-  if (!st.data) {
-    if (!st.loading && !st.failed) fetchExpCal(owner);
-    return '<div class="exp-cal"><div class="muted small">' +
-      (st.failed
-        ? 'ပြက္ခဒိန် မရဘူး — <button type="button" class="exp-cal-retry" onclick="expCalRetry(\'' + o + '\')">ထပ်နှိပ်</button>'
-        : 'ပြက္ခဒိန် တင်နေတယ်…') + '</div></div>';
+  const total = r.total || 0;
+  const unsent = reminderUnsent(owner);
+  const badgeCls = unsent > 0 ? 'rem-badge rem-badge-red'
+    : 'rem-badge rem-badge-green';
+  const badgeText = total ? (unsent + '/' + total) : '0';
+  let html = '<div class="sec-head rem-head" onclick="toggleReminderBox(\'' + o + '\')">' +
+    '<h2 class="sec sec-reminder">ဒီနေ့ Reminder ပို့ရန်</h2>' +
+    '<span class="' + badgeCls + '">' + badgeText + '</span></div>';
+  if (!REM_OPEN[owner]) return html;
+  const marked = new Set(r.marked || []);
+  const dparts = (r.date || '').split('-');
+  const dlabel = dparts.length === 3
+    ? parseInt(dparts[2], 10) + ' ရက်နေ့' : '';
+  html += '<div class="rem-list">' +
+    '<div class="rem-sub">' + esc(dlabel) +
+    ' သက်တမ်းကုန်မယ့်လူ ' + total + ' ယောက်</div>';
+  if (!total) {
+    html += '<div class="empty">ဒီနေ့ Reminder ပို့ရန် မရှိဘူး</div>';
+  } else {
+    html += (r.rows || []).map(x => {
+      const done = marked.has(x.name);
+      const n = esc(x.name).replace(/'/g, "\\'");
+      return '<label class="rem-row' + (done ? ' rem-done' : '') + '">' +
+        '<input type="checkbox" class="rem-check"' +
+        (done ? ' checked' : '') +
+        ' onchange="toggleReminderMark(\'' + o + '\', \'' + n +
+        '\', \'' + esc(x.expiry_date || r.date || '') +
+        '\', this.checked, this)">' +
+        '<span class="rem-name">' + esc(x.name) + '</span>' +
+        '<span class="rem-date">' + esc(dlabel) + '</span></label>';
+    }).join('');
   }
-  const month = st.month || (st.today || '').slice(0, 7);
-  const y = parseInt(month.slice(0, 4), 10);
-  const m = parseInt(month.slice(5, 7), 10);
-  const firstDow = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7; // Mon=0
-  const daysIn = new Date(Date.UTC(y, m, 0)).getUTCDate();
-  const monthName = new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(
-    'en-US', {month: 'long', timeZone: 'UTC'});
-  const curMonth = (st.today || '').slice(0, 7);
-  const maxMonth = (() => {
-    const cy = parseInt(curMonth.slice(0, 4), 10);
-    const cm = parseInt(curMonth.slice(5, 7), 10) - 1 + 2;
-    const d = new Date(Date.UTC(cy, cm, 1));
-    return d.getUTCFullYear() + '-' +
-      String(d.getUTCMonth() + 1).padStart(2, '0');
-  })();
-  let cells = '';
-  ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].forEach(dn => {
-    cells += '<div class="exp-cal-dow">' + dn + '</div>';
-  });
-  for (let i = 0; i < firstDow; i++) cells += '<div></div>';
-  for (let d = 1; d <= daysIn; d++) {
-    const iso = month + '-' + String(d).padStart(2, '0');
-    const n = (st.data[iso] || []).length;
-    const cls = 'exp-cal-day' + (iso === st.today ? ' today' : '') +
-      (iso === st.sel ? ' sel' : '') + (n ? ' has' : '');
-    cells += '<div class="' + cls + '"' +
-      (n ? ' onclick="expCalPick(\'' + o + '\', \'' + iso + '\')"' : '') +
-      '><span class="exp-cal-num">' + d + '</span>' +
-      (n ? '<span class="exp-cal-count">' + n + '</span>' : '') +
-      '</div>';
-  }
-  let html = '<div class="exp-cal">' +
-    '<div class="exp-cal-head">' +
-    '<button type="button" class="exp-cal-nav" ' +
-      (month <= curMonth ? 'disabled ' : '') +
-      'onclick="expCalNav(\'' + o + '\', -1)">‹</button>' +
-    '<span class="exp-cal-title">' + monthName + ' ' + y + '</span>' +
-    '<button type="button" class="exp-cal-nav" ' +
-      (month >= maxMonth ? 'disabled ' : '') +
-      'onclick="expCalNav(\'' + o + '\', 1)">›</button></div>' +
-    '<div class="exp-cal-grid">' + cells + '</div>';
-  if (st.sel && (st.data[st.sel] || []).length) {
-    html += '<div class="exp-cal-names"><div class="exp-cal-names-head">' +
-      esc(st.sel) + ' — ' + st.data[st.sel].length + ' ခု</div>' +
-      st.data[st.sel].map(n =>
-        '<div class="exp-cal-name">' + esc(n) + '</div>').join('') +
-      '</div>';
-  }
-  return html + '</div>';
+  html += '<div class="rem-tomorrow">မနက်ဖြန် Reminder ' +
+    (r.tomorrow || 0) + ' ယောက်</div></div>';
+  return html;
 }
 /* v6.2.3: TODAY'S SALES — reseller-only box directly ABOVE the
    EXPIRING IN 3 DAYS bar. Works like the TOTAL bars: tapping the bar
@@ -6700,9 +6602,10 @@ function ownerSectionsHtml(owner) {
     const list = secRows(owner, which);
     const collapsed = secCollapsed(owner, which);
     const h = secHeaderHtml(owner, which, m.title, total);
-    if (collapsed) return h;
+    const rem = which === 'exp3' ? reminderBoxHtml(owner) : '';
+    if (collapsed) return h + rem;
     return h + '<div class="owner-sec-list" data-owner="' + esc(owner) + '" data-which="' + which + '">' +
-      secBodyHtml(owner, which, list, total) + '</div>';
+      secBodyHtml(owner, which, list, total) + '</div>' + rem;
   }).join('');
 }
 /* v6.1.2: the TOTAL sections — same three lists aggregated across ALL
@@ -6734,9 +6637,10 @@ function totalSectionsHtml() {
     const list = secRows('total', which);
     const collapsed = secCollapsed('total', which);
     const h = secHeaderHtml('total', which, 'Total ' + m.title, total);
-    if (collapsed) return h;
+    const rem = which === 'exp3' ? reminderBoxHtml('total') : '';
+    if (collapsed) return h + rem;
     return h + '<div class="owner-sec-list" data-owner="total" data-which="' + which + '">' +
-      secBodyHtml('total', which, list, total) + '</div>';
+      secBodyHtml('total', which, list, total) + '</div>' + rem;
   }).join('');
 }
 /* v6.2.22 (W2, items 2+4): Change Server + Moved Keys — ONE block.
@@ -7398,8 +7302,7 @@ function expiringRowHtml(c) {
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
     '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
     newBadgeHtml(c) + '</div></div>' +
-    '<div class="actions"><button class="btn sm exp-reminder-copy" onclick="copyReminderText(' +
-    (c.expiry || 0) + ')">📋 စာကူး</button>' + keyRowActions(c) + '</div></div>';
+    '<div class="actions">' + keyRowActions(c) + '</div></div>';
 }
 function lowGbRowHtml(c) {
   const proto = c.protocol || 'outline';
