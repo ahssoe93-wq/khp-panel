@@ -2587,9 +2587,32 @@ function initSettings() {
   loadBackupStatus();  // v6.2.0
   setTimeout(() => prefetchTab('/dashboard'), 800);
 }
+/* v6.2.83: down cards + count are per BACKEND, not per entry —
+   TH-XI's 5 entries (admin/SBH/WWW/X/clone) rendered 5 identical
+   "is down" cards for ONE server. /api/health rows carry an
+   opaque backend id; keep one row per backend, preferring the
+   admin-owned entry's name (resellers only see their own rows,
+   so theirs is the one kept). */
+function dedupeDownByBackend(rows, idOf, backendOf, ownerOf) {
+  const byBackend = {};
+  const out = [];
+  rows.forEach(x => {
+    const b = backendOf(x) || ('id:' + idOf(x));
+    if (!(b in byBackend)) { byBackend[b] = out.length; out.push(x); }
+    else if (ownerOf(x) === 'admin' &&
+             ownerOf(out[byBackend[b]]) !== 'admin') {
+      out[byBackend[b]] = x;
+    }
+  });
+  return out;
+}
 function renderDownBanner(health) {
   const el = document.getElementById('down-banner');
-  const down = health.filter(x => !x.online);
+  const ownerById = {};
+  SERVERS.forEach(s => { ownerById[s.id] = s.owner || ''; });
+  const down = dedupeDownByBackend(
+    health.filter(x => !x.online),
+    x => x.id, x => x.backend, x => ownerById[x.id] || '');
   if (!down.length) { el.innerHTML = ''; return; }
   el.innerHTML = down.map(x => {
     const seen = x.last_seen ? 'last seen ' + fmtTime(x.last_seen) : 'never seen';
@@ -2617,7 +2640,13 @@ async function retryServer(id, btn) {
    servers, so resellers see only their own). The banner itself is
    untouched. */
 function downServers() {
-  return SERVERS.filter(s => HEALTH[s.id] && !HEALTH[s.id].online);
+  /* v6.2.83: one row per down BACKEND (see dedupeDownByBackend)
+     — the tile count and the down view count servers, not
+     entries. Retry/open uses the kept entry (admin's when the
+     admin is looking; a reseller's own entry otherwise). */
+  return dedupeDownByBackend(
+    SERVERS.filter(s => HEALTH[s.id] && !HEALTH[s.id].online),
+    s => s.id, s => HEALTH[s.id].backend, s => s.owner || '');
 }
 function renderDownStrip() {
   const el = document.getElementById('stat-down');
