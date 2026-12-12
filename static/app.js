@@ -818,6 +818,7 @@ async function loadDashboard(force) {
     const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
     const labelsP = loadMyLabelsAndNotes().catch(() => null); // v6.2.25 (W4, k)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
+    loadVersionBar().catch(() => null); // v6.2.86: non-blocking
     const sj = await api('/api/servers');
     SERVERS = sj.servers;
     IS_ADMIN = sj.role === 'admin';
@@ -914,6 +915,7 @@ async function refreshDashboardQuiet() {
     refreshFastBars();
     const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
+    loadVersionBar().catch(() => null); // v6.2.86: non-blocking
     const h = await healthP;
     if (h) applyHealth(h); // v6.2.84
     const oj = await ovP;
@@ -1357,6 +1359,55 @@ async function loadNotice() {
     NOTICES = j.notices || [];
   } catch (e) { /* notices stay as-is on a failed fetch */ }
   renderNotice();
+}
+/* v6.2.86: dashboard-top bars — (1) new-version banner, (2)
+   unread-message bar. White, black text, red badge (approved
+   sample; lime rejected — it blends with the DEC summary tile).
+   Version bar stacks above the message bar. Both paint when
+   their data arrives; neither blocks the instant dashboard
+   paint. The message bar rides the existing 30s unread poll
+   (refreshMsgBadge) and disappears once read; the version bar
+   disappears once updated (running == latest). */
+let TOP_BARS = {version: null, msg: null};
+function renderTopBars() {
+  const el = document.getElementById('khp-top-bars');
+  if (!el) return;
+  let html = '';
+  if (TOP_BARS.version) {
+    html += '<button type="button" class="khp-top-bar" ' +
+      'onclick="location.href=\'/settings\'">' +
+      '<span class="ktb-icon">↻</span>' +
+      '<span class="ktb-text">Version ' + esc(TOP_BARS.version) +
+      ' ကို Update တင်ပါ။</span></button>';
+  }
+  if (TOP_BARS.msg && TOP_BARS.msg.unread > 0) {
+    const n = TOP_BARS.msg.unread;
+    html += '<button type="button" class="khp-top-bar" ' +
+      'onclick="openTopMsg()">' +
+      '<span class="ktb-icon">✉</span>' +
+      '<span class="ktb-text">' +
+      esc(TOP_BARS.msg.sender || '') +
+      ' က စာအသစ် ပို့ထားတယ်</span>' +
+      '<span class="ktb-badge">' + (n > 99 ? '99+' : n) +
+      '</span></button>';
+  }
+  el.innerHTML = html;
+}
+async function loadVersionBar() {
+  try {
+    const j = await api('/api/version/latest');
+    TOP_BARS.version = (j && j.update_available && j.latest)
+      ? j.latest : null;
+  } catch (e) { /* banner stays as-is on a failed fetch */ }
+  renderTopBars();
+}
+async function openTopMsg() {
+  const key = TOP_BARS.msg && TOP_BARS.msg.thread_key;
+  openMessages();
+  if (key) {
+    try { await renderMsgThreads(); } catch (e) {}
+    openMsgThread(key);
+  }
 }
 /* (q) the amber 90% strip — v6.2.27 (item 9b): moved OFF the
    dashboard into Settings > STATS. Same strip, same tap: tap it
@@ -3330,6 +3381,15 @@ async function refreshMsgBadge() {
     const n = j.unread || 0;
     badge.hidden = n === 0;
     badge.textContent = n > 99 ? '99+' : String(n);
+    // v6.2.86: dashboard-top message bar rides this same poll —
+    // appears with unread, gone once read (n back to 0).
+    if (typeof TOP_BARS !== 'undefined') {
+      TOP_BARS.msg = n > 0
+        ? {unread: n, sender: j.latest_sender || '',
+           thread_key: j.latest_thread_key || null}
+        : null;
+      if (typeof renderTopBars === 'function') renderTopBars();
+    }
     const total = document.getElementById('msg-total-badge');
     if (total) { total.hidden = n === 0; total.textContent = n > 99 ? '99+' : String(n); }
   } catch (e) { /* badge stays as-is on a failed poll */ }
