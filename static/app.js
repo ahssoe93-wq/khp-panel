@@ -109,8 +109,8 @@ fitHeaderTitle();
    and on resize. Hidden rows (clientWidth 0, e.g. collapsed
    sections) are skipped — they are re-fit when their section
    renders on expand. */
-function fitKeyNames() {
-  var els = document.querySelectorAll('.name-text');
+function fitKeyNames(root) {
+  var els = (root || document).querySelectorAll('.name-text');
   for (var i = 0; i < els.length; i++) {
     var el = els[i];
     if (!el.clientWidth) continue;
@@ -1073,14 +1073,18 @@ async function refreshServerKeys(btn) {
   const b = btn || document.getElementById('refresh-keys-btn');
   if (b) b.disabled = true;
   toast('Refreshing keys from server…');
+  const seqAtFetch = CLIENTS_MUTATION_SEQ;
   try {
     const j = await api('/api/server/' + SERVER_ID + '/clients');
-    applyClientsPayload(j);
-    const dot = document.getElementById('srv-dot');
-    if (dot) dot.className = 'dot on';
-    renderClients();
-    renderServerUsage(); // v6.2.52 (item 7)
-    toast('Keys refreshed');
+    if (!applyLiveClients(j, seqAtFetch)) {
+      scheduleQuietSync(SERVER_ID); // v6.2.85: mutation won the race
+    } else {
+      const dot = document.getElementById('srv-dot');
+      if (dot) dot.className = 'dot on';
+      renderClients();
+      renderServerUsage(); // v6.2.52 (item 7)
+      toast('Keys refreshed');
+    }
   } catch (e) { toast('Refresh failed: ' + e.message); }
   if (b) b.disabled = false;
   REFRESHING_KEYS = false;
@@ -7483,9 +7487,14 @@ function exportServerKeys() {
   window.location.href = '/api/server/' + SERVER_ID + '/export';
 }
 let LAST_SEARCH = [];
+let SEARCH_PENDING = false; // v6.2.85: live pass still running
 function renderSearchResults() {
   const el = document.getElementById('search-results');
-  if (!LAST_SEARCH.length) { el.innerHTML = ''; return; }
+  if (!LAST_SEARCH.length) {
+    el.innerHTML = SEARCH_PENDING
+      ? '<div class="spin">Searching all servers…</div>' : '';
+    return;
+  }
   el.innerHTML = LAST_SEARCH.map(c => {
       const n = esc(c.name).replace(/'/g, "\\'");
       const proto = c.protocol || 'outline';
@@ -7511,12 +7520,17 @@ function renderSearchResults() {
       // v6.2.8: the protocol pill is a solid box too — Outline blue,
       // VLESS purple (pill-proto-outline / pill-proto-vless).
       '<button class="pill-proto ' + (proto === 'vless' ? 'pill-proto-vless' : 'pill-proto-outline') + '" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>';
-    }).join('');
-  fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
+    }).join('') +
+    // v6.2.85: cached hits are on screen while the live pass
+    // finishes — say so, never present a partial list as final.
+    (SEARCH_PENDING
+      ? '<div class="spin">Searching all servers…</div>' : '');
+  fitKeyNames(el); // v6.2.12: key names shrink to fit, never "…"
 }
 /* v6.2.28 (W2, item 2): one-shot skip for the debounced echo of an
    auto-paste — see autoPasteFindKey below. */
 let AUTO_SEARCH_SKIP = null;
+let SEARCH_SEQ = 0;
 async function globalSearch() {
   const q = document.getElementById('q').value.trim();
   // v6.2.28 (W2, item 2): the auto-paste already searched this exact
@@ -7529,15 +7543,38 @@ async function globalSearch() {
     AUTO_SEARCH_SKIP = null;
   }
   const el = document.getElementById('search-results');
-  if (q.length < 2) { LAST_SEARCH = []; el.innerHTML = ''; return; }
+  if (q.length < 2) {
+    SEARCH_SEQ++; SEARCH_PENDING = false;
+    LAST_SEARCH = []; el.innerHTML = ''; return;
+  }
+  // v6.2.85: instant search — known-data hits (?cached=1, warmed
+  // by the dashboard scan / server pages) paint at once; the live
+  // scan streams in behind and replaces them with the identical
+  // complete result. Sequence guard: a stale answer for an older
+  // query never overwrites a newer one.
+  const seq = ++SEARCH_SEQ;
+  SEARCH_PENDING = true;
+  let liveDone = false;
   el.innerHTML = '<div class="spin">Searching all servers…</div>';
+  api('/api/search?cached=1&q=' + encodeURIComponent(q)).then(j => {
+    if (seq !== SEARCH_SEQ || liveDone) return;
+    if (j.results && j.results.length) {
+      LAST_SEARCH = j.results;
+      renderSearchResults();
+    }
+  }).catch(() => {});
   try {
     const j = await api('/api/search?q=' + encodeURIComponent(q));
+    if (seq !== SEARCH_SEQ) return;
+    liveDone = true; SEARCH_PENDING = false;
     if (!j.results.length) { LAST_SEARCH = []; el.innerHTML = '<div class="empty">No key found for “' + esc(q) + '” on any server.</div>'; return; }
     LAST_SEARCH = j.results;
     renderSearchResults();
   } catch (e) {
-    el.innerHTML = '<div class="error">Search failed: ' + esc(e.message) + '</div>';
+    if (seq !== SEARCH_SEQ) return;
+    liveDone = true; SEARCH_PENDING = false;
+    if (LAST_SEARCH.length) renderSearchResults();
+    else el.innerHTML = '<div class="error">Search failed: ' + esc(e.message) + '</div>';
   }
 }
 
@@ -7599,12 +7636,15 @@ async function silentReloadServer(serverId) {
   if (document.querySelector('.modal.open')) return;
   try {
     if (document.getElementById('client-list') && serverId === SERVER_ID) {
+      const seqAtFetch = CLIENTS_MUTATION_SEQ;
       const j = await api('/api/server/' + serverId + '/clients');
       // v4: a modal may have opened while this fetch was in flight — a
       // snapshot taken mid-rename is stale, so drop it; the action's own
       // quiet sync refreshes once it finishes.
       if (document.querySelector('.modal.open')) return;
-      applyClientsPayload(j);
+      // v6.2.85: a mutation landed mid-fetch — this snapshot
+      // predates it; drop it, the mutation's quiet sync refreshes.
+      if (!applyLiveClients(j, seqAtFetch)) return;
       renderClients();
       renderServerUsage(); // v6.2.52 (item 7)
       // v6.1.5: the list is MERGED, so one re-fetch covers both
@@ -7615,6 +7655,7 @@ async function silentReloadServer(serverId) {
   } catch (e) { /* ignore — local rows already show the result */ }
 }
 function applyKeyPatch(serverId, oldName, patch, skipRender) {
+  CLIENTS_MUTATION_SEQ++; // v6.2.85: in-flight live fetches go stale
   // patch: {name?, expiry?, expiry_h?, gb?, limit?, used?, enable?, status?, created_at?, channel?, remove?}
   // v6.2.62 (W2, item 8): a removed key drops any bulk-delete
   // failure mark it carried, under every protocol spelling.
@@ -8111,6 +8152,18 @@ function applyClientsPayload(j) {
   TOTAL_CLIENTS = (j.total_clients != null) ? j.total_clients : j.clients.length;
   stampClientCounts();
 }
+/* v6.2.85: mutation sequence — every local key mutation bumps it.
+   A live /clients fetch that STARTED before a mutation must never
+   land after it (it would resurrect a deleted key / drop a new
+   one); applyLiveClients drops such a payload and the caller
+   quiet-syncs instead. This is what makes the instant last-known
+   paint safe: acting on a stale card can never be overwritten. */
+let CLIENTS_MUTATION_SEQ = 0;
+function applyLiveClients(j, seqAtFetch) {
+  if (seqAtFetch !== CLIENTS_MUTATION_SEQ) return false;
+  applyClientsPayload(j);
+  return true;
+}
 async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   bindClientListTap(); // v6.2.49 (items 3 + 8): instant 1-tap Show/Hide
@@ -8148,30 +8201,61 @@ async function loadServerPage() {
   // the whole time. A successful /clients fetch IS proof this
   // server is online, and its length IS the client count; on
   // failure the header shows offline and the error box shows why.
-  try {
-    const j = await api('/api/server/' + SERVER_ID + '/clients');
-    applyClientsPayload(j);
-    document.getElementById('srv-dot').className = 'dot on';
-    // v6.2.5 (item 1): the sort/filter vars start on Newest / All,
-    // as the chips render. (item 2, v6.2.29 W3 item 1): a ?key=
-    // from the magnifier search marks that key with a one-time
-    // solid Violet card IN ITS ORIGINAL PLACE — never pinned
-    // to the top.
-    resetListToNewest();
-    const hk = new URLSearchParams(location.search).get('key');
-    if (hk) { HIGHLIGHT_NAME = hk; HIGHLIGHT_SCROLLED = false; }
+  // v6.2.85: instant paint — the persisted last-known list (DB
+  // read, no backend wait) renders at once, labelled updating;
+  // the live fetch below replaces it. A mutation on the stale
+  // paint bumps CLIENTS_MUTATION_SEQ, which makes both the
+  // cached paint (if it lands late) and this live payload drop
+  // instead of overwriting the mutation.
+  const seqAtLoad = CLIENTS_MUTATION_SEQ;
+  let liveDone = false, cachedPainted = false;
+  let paintedOnce = false;
+  const paintClients = (j) => {
+    if (!paintedOnce) { // live replace must not reset a typed filter
+      paintedOnce = true;
+      resetListToNewest();
+      const hk = new URLSearchParams(location.search).get('key');
+      if (hk) { HIGHLIGHT_NAME = hk; HIGHLIGHT_SCROLLED = false; }
+    }
     renderClients();
-    renderServerUsage(); // v6.2.52 (item 7)
-    // v6: VLESS section (3X-UI only) — shown when the server has a
-    // VLESS inbound; the Add Key modal gets the Outline/VLESS switch.
+    renderServerUsage();
     if (j.vless && j.vless.length) {
       HAS_VLESS = true;
       const pw = document.getElementById('add-proto-wrap');
       if (pw) pw.style.display = '';
-      // v6.1.5: the key list itself is MERGED (one row per customer),
-      // so there is no separate VLESS fetch or section any more.
     }
+  };
+  api('/api/server/' + SERVER_ID + '/clients?cached=1').then(j => {
+    if (liveDone || seqAtLoad !== CLIENTS_MUTATION_SEQ) return;
+    if (!j || !j.clients) return;
+    cachedPainted = true;
+    applyClientsPayload(j);
+    paintClients(j);
+    const ss = document.getElementById('srv-status');
+    if (ss) ss.textContent += ' • updating…';
+  }).catch(() => {});
+  bindLoadMoreObserver(); // v6.2.85: chunk auto-load on scroll
+  try {
+    const j = await api('/api/server/' + SERVER_ID + '/clients');
+    liveDone = true;
+    if (!applyLiveClients(j, seqAtLoad)) { scheduleQuietSync(SERVER_ID); return; }
+    document.getElementById('srv-dot').className = 'dot on';
+    // v6.2.5 (item 1): sort/filter start on Newest / All; a ?key=
+    // highlight stays IN PLACE (paintClients, v6.2.85). VLESS
+    // switch shows when the server has a VLESS inbound; the list
+    // itself is MERGED (one row per customer).
+    paintClients(j);
   } catch (e) {
+    liveDone = true;
+    if (cachedPainted) {
+      // v6.2.85: live failed but last-known keys are on screen —
+      // keep them, say so truthfully, never blank the list.
+      document.getElementById('srv-status').textContent =
+        (TOTAL_CLIENTS || ALL_CLIENTS.length) +
+        ' clients • could not update — ' + e.message;
+      document.getElementById('srv-dot').className = 'dot off';
+      return;
+    }
     document.getElementById('srv-status').textContent = 'offline — ' + e.message;
     document.getElementById('srv-dot').className = 'dot off';
     // v6.2.52 (item 7): no client data — the usage line is
@@ -8334,6 +8418,7 @@ async function submitBulkCreate() {
     // the new keys appear at the top at once (Newest sort + NEW badge)
     // — unshifted in reverse so BulkA-1 (not the last one) is first.
     const now = Math.floor(Date.now() / 1000);
+    CLIENTS_MUTATION_SEQ++; // v6.2.85
     j.created.slice().reverse().forEach(k => {
       const c = {name: k.name, server_id: SERVER_ID, status: 'active', enable: true,
         used: 0, used_h: '0 GB', limit: j.limit, limit_h: fmtGB(j.limit),
@@ -8487,6 +8572,130 @@ function frameClass(c) {
   if (c.expiry && c.expiry - now <= 3 * 86400) return ' frame-expiring';
   return '';
 }
+/* v6.2.85: one key card's HTML — extracted from renderClients
+   so chunk appends build ONLY the new rows. */
+function clientCardHtml(c) {
+    const n = esc(c.name).replace(/'/g, "\\'");
+    const toggleLabel = c.enable ? 'Disable' : 'Enable';
+    // v6.1.5: one row per customer — the row's protocol is
+    // 'both' (Outline + VLESS), 'outline' or 'vless'; the checkbox
+    // and every action carry it, so bulk delete/renew and the
+    // sharing badge all key off the same value.
+    const proto = c.protocol || 'outline';
+    const checked = SEL.has(proto + ':' + c.name) ? ' checked' : '';
+    // v4 cleaner card: name (+ NEW badge) and status on one row,
+    // usage line below, slim full-width bar, then the buttons.
+    // v6.1.5: copy buttons per side — Outline link and/or WS +
+    // XHTTP links; actions run on BOTH sides of a dual customer.
+    // v6.1.10: link buttons are labelled Outline / Vless-WS /
+    // Vless-XHTTP (user's exact words) and sit in the 3-column
+    // .actions grid: row 1 links, row 2 Renew/Swap/Disable,
+    // row 3 Edit/Delete. Behaviour unchanged.
+    // v6.1.12: Vless-XHTTP renamed Vless-X (user: the long label
+    // truncated to "Vless-XH…" in narrow cards) — same button,
+    // same XHTTP link, only the label is shorter.
+    // v6.2.26 (items 12/13/14): the OPEN card's header is the SAME
+    // compact 2-column .cc-grid as the collapsed card v2 — row 1
+    // name | Active, row 2 GB | Online, row 3 exp | 1Month, row 4
+    // bar | Hide (gold, in Show's exact spot) — then the actions
+    // grid follows at once, nothing empty. The exp line is the
+    // same 15px bold muted grey as the GB line (never white).
+    // The actions grid is FIXED 2 rows x 3, same for every
+    // protocol: row 1 Outline | Vless | Sub-info, row 2
+    // Renew | Edit | Disable. Delete is OUT of the grid:
+    // full-width solid red under Change Server (two-tap
+    // armOrRun confirm kept). The Vless button is ALWAYS
+    // present — handleVlessBtn() reads the WS + XHTTP links
+    // from the panel and shows Vless-W / Vless-X copy buttons
+    // when there are two, copies directly when there is one,
+    // toasts when there are none. No Diagnose button (item 7).
+    const collapsed =
+      !EXPANDED_CARDS.has(cardCollapseKey(c.server_id, proto, c.name));
+    // v6.2.29 (W3, item 1): at search time ONLY, the searched
+    // card is a whole solid Violet box (class
+    // search-highlight, #8B5CF6 — his colour pick is still
+    // pending; Blue was explicitly NOT chosen). data-* stamps
+    // identify the card for the tap gestures (item 4).
+    // solid while HIGHLIGHT_NAME is set (scroll happens only
+    // once, via HIGHLIGHT_SCROLLED); a later re-render must
+    // NOT drop the solid box before he has seen it.
+    const isSearchHit = HIGHLIGHT_NAME && c.name === HIGHLIGHT_NAME;
+    const cardOpen = '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (isSearchHit ? ' search-highlight' : '') + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) + '" data-proto="' + proto + '">';
+    // v6.2.49 (item 3): the GB cell shows used/total ONLY — the
+    // v6.2.29 GB tap-cycle is removed (see bindClientListTap).
+    const gbHtml = '<span class="used-big">' + esc(c.used_h || '') + '</span> ' +
+      '<span class="muted">/ ' + esc(c.limit_h || '') + '</span>';
+    // v6.2.49 (item 5): the yellow warning strip — name date vs
+    // expiry, term vs tier, missing expiry / GB (see
+    // key_warnings server-side). Full-width, between the exp
+    // row and the usage bar, exactly like the sample.
+    const warnHtml = (c.warnings && c.warnings.length)
+      ? '<div class="cc-warn">' +
+        c.warnings.map(w => esc(w)).join(' • ') + '</div>' : '';
+    // v6.2.25 (item a) — collapsed card v2 (smallest box, per the
+    // sample): a 2-column grid, 4 rows. Left: name / GB / exp /
+    // usage bar. Right: Active / Offline / 1Month / Show — so the
+    // GB row sits on the SAME line as Offline, expiry on the SAME
+    // line as the lifecycle badge, and the bar shares its row
+    // with Show. The expanded card below is untouched.
+    if (collapsed) {
+      return cardOpen +
+      '<div class="cc-grid">' +
+      '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
+      '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
+      '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
+      '<div class="cc-gb">' + gbHtml + '</div>' +
+      '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
+      '<div class="cc-exp muted small">exp ' + esc(c.expiry_h) + '</div>' +
+      '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
+      warnHtml +
+      '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
+      '<div class="cc-show">' + srcPillHtml(c) + '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
+      '</div></div>';
+    }
+    // v6.2.26 (item 14): OPEN card header — the same compact
+    // .cc-grid as the collapsed card (name | Active / GB | Online
+    // / exp | 1Month / bar | Hide). The exp line carries .exp-big:
+    // 15px bold muted grey, exactly the GB line's size and colour.
+    return cardOpen +
+    '<div class="cc-grid open-grid">' +
+    '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
+    '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
+    '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
+    '<div class="cc-gb">' + gbHtml + '</div>' +
+    '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
+    '<div class="cc-exp exp-big">exp ' + esc(c.expiry_h) + '</div>' +
+    '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
+    warnHtml +
+    '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
+    '<div class="cc-hide">' + srcPillHtml(c) + '<button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
+    '</div>' +
+    // v6.2.26 (item 13): FIXED 2-row grid — same order for every
+    // protocol. Row 1: Outline | Vless | Sub-info. Row 2:
+    // Renew | Edit | Disable. The Vless row (Vless-W / Vless-X
+    // copy buttons) drops in under the grid when handleVlessBtn
+    // finds two links; it starts empty and hidden.
+    '<div class="actions">' +
+    '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button>' +
+    '<button class="btn ghost sm" onclick="event.stopPropagation();handleVlessBtn(' + c.server_id + ', \'' + n + '\', this)">Vless</button>' +
+    '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
+    '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
+    '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', null, \'\', \'' + proto + '\')">Edit</button>' +
+    '<button class="btn ghost sm" onclick="toggleKey(' + c.server_id + ', \'' + n + '\', ' + (!c.enable) + ', this, \'' + proto + '\')">' + toggleLabel + '</button>' +
+    '</div>' +
+    '<div class="vless-row" style="display:none"></div>' +
+    // v6.2.22 (W2, item 2): Change Server — full-width blue button,
+    // under the .actions grid; the picker drops in below it.
+    // Hidden with the grid when the card is collapsed (CSS).
+    '<button class="btn move-btn" onclick="event.stopPropagation();toggleMovePicker(this, ' + c.server_id + ', \'' + n + '\')">Change Server</button>' +
+    // v6.2.26 (item 13): Delete — full-width SOLID red (#EF4444,
+    // white text) directly under Change Server, so its spot never
+    // moves when the picker opens. The two-tap confirm lives in
+    // deleteKey() via armOrRun (first tap arms: "Sure?", 4s
+    // window; second tap deletes) — unchanged, no window.confirm().
+    '<button class="btn delete-btn" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
+    '<div class="move-picker" onclick="event.stopPropagation()"></div></div>';
+}
 function renderClients() {
   const el = document.getElementById('client-list');
   // v6.2.50 (item 4): no key list on this page (dashboard /
@@ -8502,128 +8711,7 @@ function renderClients() {
   }
   if (!list.length) { el.innerHTML = '<div class="empty">No keys found.</div>'; }
   else {
-    el.innerHTML = list.slice(0, SHOWN).map(c => {
-      const n = esc(c.name).replace(/'/g, "\\'");
-      const toggleLabel = c.enable ? 'Disable' : 'Enable';
-      // v6.1.5: one row per customer — the row's protocol is
-      // 'both' (Outline + VLESS), 'outline' or 'vless'; the checkbox
-      // and every action carry it, so bulk delete/renew and the
-      // sharing badge all key off the same value.
-      const proto = c.protocol || 'outline';
-      const checked = SEL.has(proto + ':' + c.name) ? ' checked' : '';
-      // v4 cleaner card: name (+ NEW badge) and status on one row,
-      // usage line below, slim full-width bar, then the buttons.
-      // v6.1.5: copy buttons per side — Outline link and/or WS +
-      // XHTTP links; actions run on BOTH sides of a dual customer.
-      // v6.1.10: link buttons are labelled Outline / Vless-WS /
-      // Vless-XHTTP (user's exact words) and sit in the 3-column
-      // .actions grid: row 1 links, row 2 Renew/Swap/Disable,
-      // row 3 Edit/Delete. Behaviour unchanged.
-      // v6.1.12: Vless-XHTTP renamed Vless-X (user: the long label
-      // truncated to "Vless-XH…" in narrow cards) — same button,
-      // same XHTTP link, only the label is shorter.
-      // v6.2.26 (items 12/13/14): the OPEN card's header is the SAME
-      // compact 2-column .cc-grid as the collapsed card v2 — row 1
-      // name | Active, row 2 GB | Online, row 3 exp | 1Month, row 4
-      // bar | Hide (gold, in Show's exact spot) — then the actions
-      // grid follows at once, nothing empty. The exp line is the
-      // same 15px bold muted grey as the GB line (never white).
-      // The actions grid is FIXED 2 rows x 3, same for every
-      // protocol: row 1 Outline | Vless | Sub-info, row 2
-      // Renew | Edit | Disable. Delete is OUT of the grid:
-      // full-width solid red under Change Server (two-tap
-      // armOrRun confirm kept). The Vless button is ALWAYS
-      // present — handleVlessBtn() reads the WS + XHTTP links
-      // from the panel and shows Vless-W / Vless-X copy buttons
-      // when there are two, copies directly when there is one,
-      // toasts when there are none. No Diagnose button (item 7).
-      const collapsed =
-        !EXPANDED_CARDS.has(cardCollapseKey(c.server_id, proto, c.name));
-      // v6.2.29 (W3, item 1): at search time ONLY, the searched
-      // card is a whole solid Violet box (class
-      // search-highlight, #8B5CF6 — his colour pick is still
-      // pending; Blue was explicitly NOT chosen). data-* stamps
-      // identify the card for the tap gestures (item 4).
-      // solid while HIGHLIGHT_NAME is set (scroll happens only
-      // once, via HIGHLIGHT_SCROLLED); a later re-render must
-      // NOT drop the solid box before he has seen it.
-      const isSearchHit = HIGHLIGHT_NAME && c.name === HIGHLIGHT_NAME;
-      const cardOpen = '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (isSearchHit ? ' search-highlight' : '') + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) + '" data-proto="' + proto + '">';
-      // v6.2.49 (item 3): the GB cell shows used/total ONLY — the
-      // v6.2.29 GB tap-cycle is removed (see bindClientListTap).
-      const gbHtml = '<span class="used-big">' + esc(c.used_h || '') + '</span> ' +
-        '<span class="muted">/ ' + esc(c.limit_h || '') + '</span>';
-      // v6.2.49 (item 5): the yellow warning strip — name date vs
-      // expiry, term vs tier, missing expiry / GB (see
-      // key_warnings server-side). Full-width, between the exp
-      // row and the usage bar, exactly like the sample.
-      const warnHtml = (c.warnings && c.warnings.length)
-        ? '<div class="cc-warn">' +
-          c.warnings.map(w => esc(w)).join(' • ') + '</div>' : '';
-      // v6.2.25 (item a) — collapsed card v2 (smallest box, per the
-      // sample): a 2-column grid, 4 rows. Left: name / GB / exp /
-      // usage bar. Right: Active / Offline / 1Month / Show — so the
-      // GB row sits on the SAME line as Offline, expiry on the SAME
-      // line as the lifecycle badge, and the bar shares its row
-      // with Show. The expanded card below is untouched.
-      if (collapsed) {
-        return cardOpen +
-        '<div class="cc-grid">' +
-        '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
-        '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
-        '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
-        '<div class="cc-gb">' + gbHtml + '</div>' +
-        '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
-        '<div class="cc-exp muted small">exp ' + esc(c.expiry_h) + '</div>' +
-        '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
-        warnHtml +
-        '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
-        '<div class="cc-show">' + srcPillHtml(c) + '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
-        '</div></div>';
-      }
-      // v6.2.26 (item 14): OPEN card header — the same compact
-      // .cc-grid as the collapsed card (name | Active / GB | Online
-      // / exp | 1Month / bar | Hide). The exp line carries .exp-big:
-      // 15px bold muted grey, exactly the GB line's size and colour.
-      return cardOpen +
-      '<div class="cc-grid open-grid">' +
-      '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
-      '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
-      '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
-      '<div class="cc-gb">' + gbHtml + '</div>' +
-      '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
-      '<div class="cc-exp exp-big">exp ' + esc(c.expiry_h) + '</div>' +
-      '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
-      warnHtml +
-      '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
-      '<div class="cc-hide">' + srcPillHtml(c) + '<button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
-      '</div>' +
-      // v6.2.26 (item 13): FIXED 2-row grid — same order for every
-      // protocol. Row 1: Outline | Vless | Sub-info. Row 2:
-      // Renew | Edit | Disable. The Vless row (Vless-W / Vless-X
-      // copy buttons) drops in under the grid when handleVlessBtn
-      // finds two links; it starts empty and hidden.
-      '<div class="actions">' +
-      '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button>' +
-      '<button class="btn ghost sm" onclick="event.stopPropagation();handleVlessBtn(' + c.server_id + ', \'' + n + '\', this)">Vless</button>' +
-      '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
-      '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
-      '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', null, \'\', \'' + proto + '\')">Edit</button>' +
-      '<button class="btn ghost sm" onclick="toggleKey(' + c.server_id + ', \'' + n + '\', ' + (!c.enable) + ', this, \'' + proto + '\')">' + toggleLabel + '</button>' +
-      '</div>' +
-      '<div class="vless-row" style="display:none"></div>' +
-      // v6.2.22 (W2, item 2): Change Server — full-width blue button,
-      // under the .actions grid; the picker drops in below it.
-      // Hidden with the grid when the card is collapsed (CSS).
-      '<button class="btn move-btn" onclick="event.stopPropagation();toggleMovePicker(this, ' + c.server_id + ', \'' + n + '\')">Change Server</button>' +
-      // v6.2.26 (item 13): Delete — full-width SOLID red (#EF4444,
-      // white text) directly under Change Server, so its spot never
-      // moves when the picker opens. The two-tap confirm lives in
-      // deleteKey() via armOrRun (first tap arms: "Sure?", 4s
-      // window; second tap deletes) — unchanged, no window.confirm().
-      '<button class="btn delete-btn" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
-      '<div class="move-picker" onclick="event.stopPropagation()"></div></div>';
-    }).join('');
+    el.innerHTML = list.slice(0, SHOWN).map(clientCardHtml).join('');
   }
   // v6.2.29 (W3, item 1): the searched key's solid Violet card
   // scrolls into view once (it may sit far down its original
@@ -8637,6 +8725,13 @@ function renderClients() {
       setTimeout(clearHighlight, 60000);
     }
   }
+  updateClientListFooter(list);
+  updateSelBar();
+  fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
+  restoreMovePicker(); // v6.2.62 (W2, item 3): a quiet re-render must
+  // not silently drop an open picker (with its armed row).
+}
+function updateClientListFooter(list) {
   document.getElementById('page-info').textContent =
     'Showing ' + Math.min(SHOWN, list.length) + ' of ' + list.length + ' keys' +
     // v6.2.62 (item 1): the backend TOTAL beside the own count,
@@ -8645,12 +8740,38 @@ function renderClients() {
       ' • ' + TOTAL_CLIENTS + ' total on server' : '');
   document.getElementById('load-more').style.display =
     (SHOWN < list.length) ? '' : 'none';
-  updateSelBar();
-  fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
-  restoreMovePicker(); // v6.2.62 (W2, item 3): a quiet re-render must
-  // not silently drop an open picker (with its armed row).
 }
-function loadMoreClients() { SHOWN += PAGE_SIZE; renderClients(); }
+/* v6.2.85: chunk append — Load more / scroll builds ONLY the next
+   PAGE_SIZE cards and appends them; the rows already on screen
+   (expanded cards, checkbox state, scroll) are never rebuilt.
+   Filter/sort/search still run over ALL_CLIENTS in
+   filteredClients(), so counts and matches cover every key. */
+function loadMoreClients() {
+  const el = document.getElementById('client-list');
+  const list = filteredClients();
+  const from = SHOWN;
+  if (!el || from >= list.length || !el.querySelector('.card.client')) {
+    SHOWN += PAGE_SIZE; renderClients(); return;
+  }
+  SHOWN = Math.min(list.length, SHOWN + PAGE_SIZE);
+  el.insertAdjacentHTML('beforeend',
+    list.slice(from, SHOWN).map(clientCardHtml).join(''));
+  updateClientListFooter(list);
+  updateSelBar();
+  fitKeyNames(el);
+  restoreMovePicker();
+}
+let LOAD_MORE_OBSERVER = null;
+function bindLoadMoreObserver() {
+  if (LOAD_MORE_OBSERVER || typeof IntersectionObserver === 'undefined') return;
+  const btn = document.getElementById('load-more');
+  if (!btn) return;
+  LOAD_MORE_OBSERVER = new IntersectionObserver(entries => {
+    if (entries.some(e => e.isIntersecting) &&
+        btn.style.display !== 'none') loadMoreClients();
+  }, {rootMargin: '400px'});
+  LOAD_MORE_OBSERVER.observe(btn);
+}
 function filterClients() { SHOWN = PAGE_SIZE; renderClients(); }
 async function copyLink(serverId, name, btn, proto) {
   btn.disabled = true;
@@ -9537,6 +9658,7 @@ async function submitAddKey() {
     // v6.2.24 (item 2): a JUST-CREATED key renders EXPANDED — every
     // other card stays collapsed (the default).
     if (typeof ALL_CLIENTS !== 'undefined') {
+      CLIENTS_MUTATION_SEQ++; // v6.2.85
       ALL_CLIENTS.unshift({
         name: j.name, server_id: SERVER_ID, status: 'active', enable: true,
         used: 0, used_h: '0 GB', limit: j.limit, limit_h: fmtGB(j.limit),
@@ -9682,7 +9804,7 @@ async function autoPasteFindKey() {
   if ((inp.value || '').trim()) return;
   inp.value = value;
   inp.dispatchEvent(new Event('input', {bubbles: true}));
-  globalSearch(); // immediate — bypass the 350ms debounce
+  globalSearch(); // immediate — bypass the 200ms debounce
   // Arm the one-shot skip BEFORE the debounced echo fires, so the
   // input event above does not run the same search a second time.
   AUTO_SEARCH_SKIP = value;
@@ -9699,7 +9821,7 @@ function closeFindBox(which) {
 }
 function bindDashboardInputs() {
   const q = document.getElementById('q');
-  if (q) q.addEventListener('input', debounce(globalSearch, 350));
+  if (q) q.addEventListener('input', debounce(globalSearch, 200));
   if (location.hash === '#search') {
     // v6.1.15: the search field lives inside the box now — open it
     // first, otherwise focusing a hidden input does nothing.
