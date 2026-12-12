@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.82"
+APP_VERSION = "6.2.83"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -7602,6 +7602,14 @@ _SOLD_DAY_CACHE = {}
 STALE_MAX_OVERVIEW = 600
 # last successful check per server (for "last seen" on down servers)
 LAST_SEEN = {}
+# v6.2.83: false-DOWN hysteresis, per BACKEND (backend_key tuple):
+# consecutive failed check cycles + last good counts. One failed
+# cycle on a previously-online backend keeps showing online
+# (stale counts); DOWN only after 2 consecutive failed cycles.
+# Per-worker memory like the other health caches.
+_HEALTH_FAIL_STREAK = {}
+_HEALTH_LAST_GOOD = {}
+_BACKEND_LAST_SEEN = {}
 
 
 # v6.2.22 (W3, S1): search index cache — backend_key ->
@@ -8248,21 +8256,40 @@ def server_health(server, force=False):
     # server DOWN for 60s — the user saw "TH-XI is down" while the
     # keys on it worked fine and the direct panel opened. A retry
     # costs one more round-trip only on failure.
+    bkey = backend_key(server)
     last_exc = None
     for _ in range(2):
         try:
             client = make_client(server)
             online, count, used, limit = client.health()
             LAST_SEEN[server["id"]] = now
+            _BACKEND_LAST_SEEN[bkey] = now
+            _HEALTH_FAIL_STREAK[bkey] = 0
+            _HEALTH_LAST_GOOD[bkey] = (count, used, limit)
             result = {"online": True, "clients": count, "used": used,
                       "limit": limit, "error": ""}
             break
         except Exception as exc:  # noqa: BLE001 - surfaced to the UI
             last_exc = exc
     else:
-        result = {"online": False, "clients": 0, "used": 0, "limit": 0,
-                  "error": str(last_exc)[:200]}
-    result["last_seen"] = LAST_SEEN.get(server["id"], 0)
+        # v6.2.83: hysteresis — one failed check CYCLE (the inner
+        # retry above already ran) must not flip a previously
+        # online backend to DOWN; a slow route painted TH-XI down
+        # on 2026-12-12 while it answered fine. Keep showing
+        # online with last-known counts (stale) until 2
+        # consecutive cycles fail. Never seen online = down now.
+        streak = _HEALTH_FAIL_STREAK.get(bkey, 0) + 1
+        _HEALTH_FAIL_STREAK[bkey] = streak
+        last_good = _HEALTH_LAST_GOOD.get(bkey)
+        if last_good is not None and streak < 2:
+            result = {"online": True, "clients": last_good[0],
+                      "used": last_good[1], "limit": last_good[2],
+                      "error": str(last_exc)[:200], "stale": True}
+        else:
+            result = {"online": False, "clients": 0, "used": 0,
+                      "limit": 0, "error": str(last_exc)[:200]}
+    result["last_seen"] = max(LAST_SEEN.get(server["id"], 0),
+                              _BACKEND_LAST_SEEN.get(bkey, 0))
     HEALTH_CACHE[server["id"]] = (now, result)
     return result
 
@@ -8611,7 +8638,9 @@ def _health_for_servers(servers):
     for full in servers:
         h = results[backend_key(full)]
         HEALTH_CACHE[full["id"]] = (now, h)
-        if h.get("online"):
+        # v6.2.83: a stale (hysteresis) online is NOT a fresh
+        # sighting — last_seen must stay at the last real success.
+        if h.get("online") and not h.get("stale"):
             LAST_SEEN[full["id"]] = now
         out[full["id"]] = h
     return out
@@ -8633,7 +8662,13 @@ def api_health():
     # _health_for_servers); force clears the cache first so the
     # shared check really re-runs.
     health = _health_for_servers(servers)
+    # v6.2.83: opaque backend id per row (hash of backend_key —
+    # never the URL) so the dashboard can dedupe down cards /
+    # the Down Servers count per BACKEND: TH-XI's 5 entries used
+    # to render 5 identical down cards for one server.
     out = [{"id": full["id"], "name": full["name"],
+            "backend": hashlib.sha1(
+                repr(backend_key(full)).encode()).hexdigest()[:12],
             **health[full["id"]]} for full in servers]
     return jsonify({"ok": True, "health": out,
                     "checked_at": int(time.time())})
@@ -12997,7 +13032,9 @@ def api_diagnose_key(server_id, name):
     server_err = ""
     try:
         h = server_health(server, force=True)
-        server_up = bool(h.get("online"))
+        # v6.2.83: stale = hysteresis grace, panel did NOT answer
+        # this cycle — diagnose must report the live truth.
+        server_up = bool(h.get("online")) and not h.get("stale")
         server_err = h.get("error") or ""
     except Exception as exc:  # noqa: BLE001
         server_err = str(exc)[:200]
