@@ -1990,10 +1990,7 @@ h2.sec-credit { color: #0b1220; background: #8B5CF6;
 .credit-sub { font-size: 13px; font-weight: 600; color: var(--muted); }
 .credit-amt { flex: none; font-size: 14px; font-weight: 800; color: var(--text); }
 .credit-paid { flex: none; background: #BFFF00; color: #111827; border-color: #BFFF00; }
-/* v6.2.87: ✕ dismiss on a CREDIT row — quiet until armed. */
-.credit-dismiss { flex: none; background: transparent; color: var(--muted);
-  border-color: var(--border); padding-left: 9px; padding-right: 9px; }
-.credit-dismiss.armed { background: #EF4444; color: #fff; border-color: #EF4444; }
+/* v6.2.90: credit ✕ button removed (mis-tap risk next to Paid); auto-reconcile stays. */
 /* v6.2.49 (item 5) — CHECK KEYS bar: solid BLUE #60A5FA with dark
    text (NOT red — EXPIRED KEYS is already red), same bar shape.
    The list rows show the key name + server tag on top, the issue
@@ -3023,3 +3020,37 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
   cursor: pointer; -webkit-tap-highlight-color: transparent;
 }
 .exp-copy-names:active { opacity: .75; }
+
+/* v6.2.90: expiry calendar inside the expiring section */
+.exp-cal { background: #fff; color: #0b1220; border-radius: 14px;
+  padding: 12px; margin: 8px 0; box-sizing: border-box; width: 100%; }
+.exp-cal-head { display: flex; align-items: center;
+  justify-content: space-between; margin-bottom: 8px; }
+.exp-cal-title { font-size: 17px; font-weight: 800; }
+.exp-cal-nav { flex: none; width: 40px; height: 36px; font-size: 20px;
+  font-weight: 800; background: #eef2f7; color: #0b1220;
+  border: none; border-radius: 10px; cursor: pointer;
+  -webkit-tap-highlight-color: transparent; }
+.exp-cal-nav:disabled { opacity: .3; }
+.exp-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px; }
+.exp-cal-dow { text-align: center; font-size: 12px; color: #6b7280;
+  font-weight: 700; padding: 2px 0; }
+.exp-cal-day { text-align: center; padding: 5px 0 4px;
+  border-radius: 8px; min-height: 38px; box-sizing: border-box; }
+.exp-cal-day.has { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.exp-cal-day.today { background: #BFFF00; }
+.exp-cal-day.sel { outline: 2px solid #0b1220; outline-offset: -2px; }
+.exp-cal-num { display: block; font-size: 15px; font-weight: 700;
+  line-height: 1.15; }
+.exp-cal-count { display: block; font-size: 13px; font-weight: 800;
+  color: #dc2626; line-height: 1.15; }
+.exp-cal-names { margin-top: 10px; border-top: 1px solid #e5e7eb;
+  padding-top: 8px; }
+.exp-cal-names-head { font-weight: 800; margin-bottom: 4px; }
+.exp-cal-name { padding: 3px 0; font-size: 14px; word-break: break-all; }
+.exp-cal-retry { background: #BFFF00; color: #0b1220; border: none;
+  border-radius: 8px; padding: 4px 10px; font-weight: 800; cursor: pointer; }
+/* v6.2.90: per-key reminder copy button (expiring rows) */
+.exp-reminder-copy { background: #BFFF00; color: #0b1220;
+  border-color: #BFFF00; font-weight: 800; }
