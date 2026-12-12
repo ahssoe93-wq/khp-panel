@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.85"
+APP_VERSION = "6.2.86"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1273,6 +1273,27 @@ def ensure_schema():
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.81 khp77777 all-servers seed failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
+            # v6.2.86: TEST-reseller sales exclusion cleanup —
+            # any khp77777 rows staged before this version are
+            # dropped (frozen ledger untouched; verified zero
+            # rows live 2026-12-12, this is belt and braces) and
+            # his issued keys are stamped dont_count so no scan
+            # can stage them. One-time, meta-flagged.
+            try:
+                if not db.execute(
+                        "SELECT value FROM meta WHERE key="
+                        "'khp77777_nosale_v6286'").fetchone():
+                    db.execute("DELETE FROM sold_stage "
+                               "WHERE owner='khp77777'")
+                    db.execute("UPDATE panel_keys SET "
+                               "dont_count=1 "
+                               "WHERE issuer='khp77777'")
+                    db.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) "
+                        "VALUES('khp77777_nosale_v6286', '1')")
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.86 khp77777 nosale cleanup failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
             db.commit()
         finally:
             db.close()
@@ -1813,7 +1834,13 @@ def note_key_created(server_id, name, created_at=None, source="add",
     flag alone (Paid flip, swap); a fresh row defaults to 0. A swap
     therefore KEEPS the flag (the upsert below only sets the listed
     columns); a move must pass it explicitly, because the source row
-    is deleted first (see api_move_key)."""
+    is deleted first (see api_move_key).
+    v6.2.86: a key issued by the TEST reseller (khp77777) is
+    forced dont_count=1 here — web UI, API and bot adds all funnel
+    through this function, so his test keys can never stage as a
+    sale in any list, whatever the caller passed."""
+    if issuer == TEST_RESELLER:
+        dont_count = True
     db = get_db()
     _extra_cols = ""
     _extra_vals = ()
@@ -2636,6 +2663,17 @@ TAGGING_OWNERS = frozenset(("sbh04", "www93", "xxx09"))
 # staged, and never resurrected into the unassigned list either.
 KHIN_TRIO = frozenset(("10-1-2027-Khin", "10-1-2027-Khin1",
                        "10-1-2027-WaiPhyoNaung"))
+
+# v6.2.86: @KHP77777 is the admin's own TEST reseller (user
+# 2026-12-12 16:13: "သူ့ကီးတွေစမ်းရင် ဘယ်အရောင်းစာရင်းမှ
+# မထည့်နဲ့" + "KHP ငါ့မူရင်းစာရင်းနဲ့ လာမရောနဲ့"). Keys he
+# issues work normally and stay visible, but they are NEVER a
+# sale in ANY list — not his own, never admin's. Enforced at
+# every staging funnel: note_key_created forces dont_count,
+# the scan skips his bucket, _stage_sale_today and
+# stage_and_freeze_sold refuse his rows, the stage repair dooms
+# them, and a one-time cleanup clears any pre-v6.2.86 rows.
+TEST_RESELLER = "khp77777"
 
 
 def sale_bucket_owner(issuer, tag_owner, entry_owner,
@@ -5011,6 +5049,11 @@ def clean_misattributed_stage_rows(db=None):
         # shape of the row.
         if (r["sale_date"], _name) in _pending:
             continue
+        # v6.2.86: a TEST-reseller staged row is never a sale.
+        if r["owner"] == TEST_RESELLER:
+            doomed.append((r["sale_date"], r["owner"],
+                           r["server_id"], _name))
+            continue
         # v6.2.50 (items 1+2): a change / credit-tagged name is
         # never a sale, under any owner.
         if is_change_key(_name) or is_credit_tagged(_name):
@@ -6318,6 +6361,12 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.82 KYan/SawMoeYan fix failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
+        # v6.2.86: TEST-reseller stage rows never freeze into the
+        # ledger — drop any that exist before the repair/freeze
+        # below (belt and braces; the staging funnels already
+        # refuse them, this covers rows staged by older code).
+        db.execute("DELETE FROM sold_stage WHERE owner=?",
+                   (TEST_RESELLER,))
         # v6.2.76: heal blank-issuer move/swap/credit rows from
         # audit/credit proof before the repair judges staged
         # rows (KoKyawHtet shape).
@@ -6359,6 +6408,9 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
                     "DELETE FROM sold_stage WHERE sale_date=? "
                     "AND owner=? AND server_id IN (%s)" % _ph,
                     (today_iso, me, *_ids))
+        # v6.2.86: the TEST reseller's own scan stages nothing.
+        if me == TEST_RESELLER:
+            sold_rows = []
         for b in sold_rows:
             db.execute(
                 "INSERT OR IGNORE INTO sold_stage "
@@ -7787,7 +7839,12 @@ def _stage_sale_today(server_id, name, owner, months, created_at,
     other date. v6.2.70: paid_date comes from the sale_notes marker
     when one exists (a missed-payment payment date) — it is in the
     INSERT list but NEVER in the DO UPDATE SET list, so a later
-    scan never overwrites a recorded payment date."""
+    scan never overwrites a recorded payment date.
+    v6.2.86: the TEST reseller's keys never stage (see
+    TEST_RESELLER) — every add/renew/edit/paid path that stages
+    today funnels through here."""
+    if owner == TEST_RESELLER:
+        return
     srv = get_server(server_id)
     db = get_db()
     _paid = db.execute(
@@ -9761,50 +9818,71 @@ def api_move_key(server_id, name):
                           + used)
         _orig_limit = ((_prev_move.get("orig_limit_bytes") or 0)
                        or limit)
-        # The target must already hold a key with this name — refuse
-        # before creating anything.
+        # The target must not already hold a key with this name —
+        # refuse before creating anything. v6.2.86: a cached hit
+        # is re-checked LIVE (bypassing the 60s inbounds cache)
+        # before refusing, so a same-name key deleted moments ago
+        # cannot false-positive; the error names the target server
+        # and the side(s) found there.
         tclient = make_client(target)
         if target["type"] == "xui":
-            if tclient.get_merged_client(name):
+            _existing = tclient.get_merged_client(name)
+            if _existing:
+                _existing = tclient.get_merged_client(name,
+                                                      refresh=True)
+            if _existing:
                 return jsonify({"ok": False,
-                                "error": "target already has a key "
-                                "named " + name}), 409
-            # The target needs the SAME protocol inbound(s) as the
-            # source key — detected by protocol, never assumed
-            # (a panel's Outline is not always id 1; some panels
-            # have no Outline at all).
+                                "error": target["name"] +
+                                " already has a key named " + name +
+                                " (" + "/".join(
+                                    _existing.get("protocols")
+                                    or ["outline"]) + ")"}), 409
+            # v6.2.86 (user 2026-12-12): carry the side(s) the
+            # target CAN hold — a dual key moving to an
+            # Outline-only server carries Outline only (and vice
+            # versa), never a refusal for the missing protocol.
+            # Inbounds detected by protocol, never assumed (a
+            # panel's Outline is not always id 1; some panels
+            # have no Outline at all). Refuse only when NO wanted
+            # side can land.
             inbounds = tclient.detect_inbounds()
-            if "outline" in protocols and not inbounds.get("outline"):
+            carry = [p for p in protocols
+                     if (inbounds.get("outline") if p == "outline"
+                         else inbounds.get("vless"))]
+            if not carry:
                 return jsonify({"ok": False,
-                                "error": "target server has no "
-                                "Outline inbound"}), 400
-            if "vless" in protocols and not inbounds.get("vless"):
-                return jsonify({"ok": False,
-                                "error": "target server has no "
-                                "VLESS inbound"}), 400
+                                "error": target["name"] +
+                                " has no " +
+                                "/".join(protocols) +
+                                " inbound for this key"}), 400
         else:
+            # Marzban get_user is a live read already (no cache).
             if tclient.get_user(name):
                 return jsonify({"ok": False,
-                                "error": "target already has a key "
-                                "named " + name}), 409
-            if "vless" in protocols:
+                                "error": target["name"] +
+                                " already has a key named " + name +
+                                " (outline)"}), 409
+            # Marzban carries Outline only — a dual key carries
+            # its Outline side; a VLESS-only key cannot land.
+            carry = [p for p in protocols if p == "outline"]
+            if not carry:
                 return jsonify({"ok": False,
-                                "error": "target server has no "
-                                "VLESS inbound"}), 400
-        # Create on the TARGET first, side by side; verify each side
-        # exists before touching the source. A failure mid-way rolls
-        # back any side already created on the target.
+                                "error": target["name"] +
+                                " has no VLESS inbound for "
+                                "this key"}), 400
+        # Create on the TARGET first; verify before touching the
+        # source. v6.2.86: both sides in ONE clients/add call
+        # (create_merged_client) — the old side-by-side adds
+        # collided with 3X-UI email uniqueness on the second side
+        # ("Email Already Exist"). A failure rolls back whatever
+        # landed on the target.
         created_sides = []
         try:
             if target["type"] == "xui":
-                if "outline" in protocols:
-                    tclient.create_client(name, remaining, expiry_ms)
-                    created_sides.append("outline")
-                if "vless" in protocols:
-                    tclient.create_vless_client(name, remaining,
-                                                expiry_ms)
-                    created_sides.append("vless")
-                rec = tclient.get_merged_client(name)
+                rec, created_sides = tclient.create_merged_client(
+                    name, remaining, expiry_ms,
+                    want_outline="outline" in carry,
+                    want_vless="vless" in carry)
                 if not rec:
                     raise PanelError("move: key not found on target "
                                      "after create")
@@ -9823,17 +9901,20 @@ def api_move_key(server_id, name):
                 link = tclient.build_link(rec)
                 links = None
         except Exception as exc:  # noqa: BLE001 - roll back, source untouched
-            for side in created_sides:
-                try:
-                    if target["type"] == "xui":
-                        if side == "outline":
-                            tclient.delete_client(name)
-                        else:
-                            tclient.delete_vless_client(name)
-                    else:
-                        tclient.delete_user(name)
-                except Exception:  # noqa: BLE001 - best effort only
-                    pass
+            # v6.2.86: roll back whatever landed on the target —
+            # even when create_merged_client raised AFTER its add
+            # (a missing-side verify), created_sides is still
+            # empty, so delete by name, not by recorded side.
+            # Best effort: absent key = nothing to roll back.
+            try:
+                if target["type"] == "xui":
+                    if tclient.get_merged_client(name,
+                                                 refresh=True):
+                        tclient.delete_merged_client(name)
+                elif created_sides:
+                    tclient.delete_user(name)
+            except Exception:  # noqa: BLE001 - best effort only
+                pass
             return jsonify({"ok": False, "error": str(exc)[:300]}), 502
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
@@ -12451,6 +12532,14 @@ def _compute_overview_payload():
                         if _proven:
                             _bucket_owner = _proven
                             break
+                # v6.2.86: TEST-reseller keys bucket to nobody —
+                # no sale row, and NEVER the unassigned ask list
+                # either (his test keys must not mix into admin's
+                # list or ask queue). Checked before the
+                # unassigned-assigned override below.
+                if _bucket_owner == TEST_RESELLER or \
+                        _issuer == TEST_RESELLER:
+                    continue
                 _ustate = _unassigned_map.get(
                     (_backend_key_str(_bk), c["name"]))
                 if _bucket_owner is None and _ustate and \
@@ -15508,17 +15597,45 @@ def api_my_notice_put():
 @app.route("/api/messages/unread")
 @login_required
 def api_messages_unread():
+    """Unread total for the badge. v6.2.86: also the LATEST
+    unread message's sender (display name) + thread key, for the
+    dashboard-top message bar ("✉ WWW က စာအသစ် ပို့ထားတယ်") —
+    same visibility as the count (admin: every thread, reseller:
+    own threads), same hidden-for-me exclusion as _thread_unread.
+    latest_* are null when nothing is unread."""
     me = current_user()
     db = get_db()
     keys = [r[0] for r in db.execute(
         "SELECT DISTINCT thread_key FROM panel_messages").fetchall()]
     total = 0
+    latest = None  # (message_id, sender, thread_key)
     for k in keys:
         if len(k.split("|")) != 2:
             continue  # v6.2.16: same malformed-key guard as threads
         if me["role"] == "admin" or me["username"] in k.split("|"):
-            total += _thread_unread(db, k, me["username"])
-    return jsonify({"ok": True, "unread": total})
+            n = _thread_unread(db, k, me["username"])
+            total += n
+            if n:
+                row = db.execute(
+                    "SELECT last_read_id FROM message_reads "
+                    "WHERE thread_key=? AND username=?",
+                    (k, me["username"])).fetchone()
+                last = row["last_read_id"] if row else 0
+                m = db.execute(
+                    "SELECT id, sender FROM panel_messages "
+                    "WHERE thread_key=? AND id>? AND sender<>? "
+                    "AND id NOT IN (SELECT message_id FROM "
+                    "message_hidden WHERE thread_key=? AND "
+                    "username=?) ORDER BY id DESC LIMIT 1",
+                    (k, last, me["username"], k,
+                     me["username"])).fetchone()
+                if m and (latest is None or m["id"] > latest[0]):
+                    latest = (m["id"], m["sender"], k)
+    return jsonify({
+        "ok": True, "unread": total,
+        "latest_sender": (_display_of(latest[1])
+                          if latest else None),
+        "latest_thread_key": latest[2] if latest else None})
 
 
 @app.route("/api/messages/peers")
@@ -17563,6 +17680,80 @@ def api_version():
     """v6.2.25 (item p): the running version, for the Update button
     to poll — it reloads once this changes after an update."""
     return jsonify({"ok": True, "version": APP_VERSION})
+
+
+# v6.2.86: new-version banner. The repo root VERSION file is the
+# release marker (pushed with every version, same repo Settings ->
+# Update git-pulls). The panel reads it from raw.githubusercontent,
+# caches it in meta for 30 minutes, refreshes in a background
+# thread, and fails silently offline — the dashboard never waits
+# on it. The banner shows to EVERY user (admin + resellers) while
+# latest > running and disappears once updated.
+LATEST_VERSION_URL = ("https://raw.githubusercontent.com/"
+                      "ahssoe93-wq/khp-panel/main/VERSION")
+LATEST_VERSION_TTL = 1800
+_LATEST_VERSION_LOCK = threading.Lock()
+_LATEST_VERSION_FETCHING = [False]
+
+
+def _version_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().split("."))
+    except (TypeError, ValueError):
+        return ()
+
+
+def _fetch_latest_version():
+    """Background refresh of the cached latest version. Any
+    failure (offline, 404, garbage) leaves the cache untouched."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            LATEST_VERSION_URL,
+            headers={"User-Agent": "KHP-Panel/" + APP_VERSION})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            text = resp.read(64).decode("utf-8", "ignore").strip()
+        if _version_tuple(text):
+            meta_set("latest_version_cache",
+                     json.dumps({"version": text,
+                                 "ts": int(time.time())}))
+    except Exception:  # noqa: BLE001 - silent by design
+        pass
+    finally:
+        with _LATEST_VERSION_LOCK:
+            _LATEST_VERSION_FETCHING[0] = False
+
+
+def latest_known_version():
+    """Cached latest version string or None; kicks a background
+    refresh when the cache is stale. Never blocks on network."""
+    cached, ts = None, 0
+    try:
+        raw = meta_get("latest_version_cache")
+        if raw:
+            data = json.loads(raw)
+            cached = data.get("version")
+            ts = int(data.get("ts") or 0)
+    except Exception:  # noqa: BLE001 - cache is best-effort
+        cached, ts = None, 0
+    if time.time() - ts >= LATEST_VERSION_TTL:
+        with _LATEST_VERSION_LOCK:
+            if not _LATEST_VERSION_FETCHING[0]:
+                _LATEST_VERSION_FETCHING[0] = True
+                threading.Thread(target=_fetch_latest_version,
+                                 daemon=True).start()
+    return cached
+
+
+@app.route("/api/version/latest")
+@login_required
+def api_version_latest():
+    latest = latest_known_version()
+    return jsonify({
+        "ok": True, "current": APP_VERSION, "latest": latest,
+        "update_available": bool(
+            latest and _version_tuple(latest)
+            > _version_tuple(APP_VERSION))})
 
 
 UPDATE_HELPER_PATH = "/usr/local/bin/khp-panel-update.sh"
