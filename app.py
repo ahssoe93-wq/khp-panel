@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.89"
+APP_VERSION = "6.2.90"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -11306,6 +11306,10 @@ def _slim_overview_payload(payload):
         if not bucket:
             return bucket
         b = dict(bucket)
+        # v6.2.90: the expiry calendar (names per day, 92 days)
+        # never rides the slim main payload — it is served on
+        # demand from /api/key-overview/calendar.
+        b.pop("expiry_calendar", None)
         for key in ("expiring", "low_gb", "expired"):
             b[key] = list(b.get(key) or [])[:OVERVIEW_PREVIEW_ROWS]
         return b
@@ -11824,6 +11828,41 @@ def api_key_overview_lists():
                     "rows": rows, "total": total})
 
 
+@app.route("/api/key-overview/calendar")
+@key_api_auth
+def api_key_overview_calendar():
+    """v6.2.90: expiry calendar for the Expiring-in-3-days section
+    — {iso_date: [key names]} for the next 92 days, collected in
+    the SAME overview scan classification (bucket owner / legacy
+    all-visible, exactly like the expiring list), served on
+    demand from the 60s full-payload cache so the slim main
+    payload never carries it. owner="" = merged total across
+    VISIBLE servers; a reseller asking for another owner is 403,
+    mirroring /api/key-overview/lists."""
+    owner = request.args.get("owner") or ""
+    u = current_user()
+    if u["role"] != "admin" and owner and owner != u["username"]:
+        return jsonify({"ok": False, "error": "not your owner"}), 403
+    now = time.time()
+    payload, any_failed = _full_overview_payload()
+    if any_failed:
+        prev = _OVERVIEW_FULL_CACHE.get(owner_key())
+        if prev and now - prev[0] <= STALE_MAX_OVERVIEW:
+            seq = _overview_mutation_seq()
+            state = _overview_patch_state()
+            payload = _patch_overview_payload(
+                prev[1], state, today_mm_date(), False, owner_key())
+            _OVERVIEW_FULL_CACHE[owner_key()] = [
+                prev[0], payload, seq]
+    if owner:
+        bucket = (payload.get("by_owner") or {}).get(owner) or {}
+    else:
+        bucket = payload.get("total") or {}
+    return jsonify({"ok": True, "owner": owner,
+                    "today": today_mm_date().isoformat(),
+                    "calendar": bucket.get("expiry_calendar") or {}})
+
+
 def _sold_proto_gb(server_type, client):
     """v6.2.40 (item 4): a live client's (protocol, gb) for sold-row
     pricing. 3X-UI merged records carry protocol "outline" / "vless" /
@@ -12089,6 +12128,12 @@ def _compute_overview_payload():
     _check_presets = {}
     per_server_online = {}
     buckets = {}
+    # v6.2.90: expiry calendar collectors — iso Yangon date ->
+    # [names], per list-owner (legacy all-visible, like the
+    # expiring list) plus one merged total. Future expiries
+    # within 92 days only; served via /api/key-overview/calendar.
+    _cal_by_owner = {}
+    _cal_total = {}
     # v6.2.77: legacy backends (shared-sold before TH157-
     # OUTLINE) are all-visible in the dashboard lists again —
     # a legacy key's expired/expiring/low-GB/CHECK row goes to
@@ -12368,6 +12413,17 @@ def _compute_overview_payload():
                     {"expired_reason": (
                         "date" if exp and exp <= now else "gb")})
                 continue
+            # v6.2.90: expiry calendar — a not-expired key with a
+            # future expiry inside 92 days lands on its Yangon
+            # expiry date, once per list-owner + once in total.
+            if exp and now < exp <= now + 92 * 86400:
+                _cal_iso = datetime.fromtimestamp(
+                    exp, MM).date().isoformat()
+                for _lo in _list_owners:
+                    _cal_by_owner.setdefault(
+                        _lo, {}).setdefault(
+                            _cal_iso, []).append(c["name"])
+                _cal_total.setdefault(_cal_iso, []).append(c["name"])
             if enable and (not exp or exp > now) and \
                     (not limit or used < limit):
                 active += 1
@@ -12941,7 +12997,10 @@ def _compute_overview_payload():
                        "low_gb": b["n_low"], "expired": b["n_expired"]},
             "expiring": b["expiring"][:OVERVIEW_LIST_CAP],
             "low_gb": b["low_gb"][:OVERVIEW_LIST_CAP],
-            "expired": b["expired"][:OVERVIEW_LIST_CAP]}
+            "expired": b["expired"][:OVERVIEW_LIST_CAP],
+            "expiry_calendar": {
+                d: sorted(ns) for d, ns in
+                (_cal_by_owner.get(owner) or {}).items()}}
     # v6.1.2: the "total" aggregate — the same three lists merged
     # across ALL visible servers, same sort orders, same 100-row cap.
     # v6.2.77: sourced from _total_rows (one primary row per key)
@@ -12959,7 +13018,9 @@ def _compute_overview_payload():
             key=lambda r: r["remaining"])[:OVERVIEW_LIST_CAP],
         "expired": sorted(
             _total_rows["expired"], key=lambda r: r["expiry"],
-            reverse=True)[:OVERVIEW_LIST_CAP]}
+            reverse=True)[:OVERVIEW_LIST_CAP],
+        "expiry_calendar": {d: sorted(ns)
+                            for d, ns in _cal_total.items()}}
     # v6.2.15 (item 4): stage today's live list + freeze any earlier
     # staged day into the closing-total ledger. v6.2.49 (item 12):
     # staging is PER-SERVER now — the successful servers' rows are
