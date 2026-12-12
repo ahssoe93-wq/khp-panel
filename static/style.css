@@ -165,6 +165,23 @@ main { max-width: 720px; margin: 0 auto; padding: 16px 16px 16px; }
    survives snapshot restores that rebuild the main element. */
 .stats[hidden] { display: none; }
 body.msg-open .stats { display: none; }
+/* v6.2.86: the top bars (version + unread message) hide with the
+   stat tiles while Messages is open. */
+body.msg-open #khp-top-bars { display: none; }
+/* v6.2.86: dashboard-top bars — WHITE, black text (user: lime
+   blends with the DEC summary tile), red count badge. Same spot
+   for admin + resellers: under the header, above the stat tiles. */
+.khp-top-bar { display: flex; align-items: center; gap: 10px;
+  width: 100%; background: #FFFFFF; color: #0F172A; border: 0;
+  border-radius: 12px; padding: 14px; font-size: 16px;
+  font-weight: 800; cursor: pointer; margin-bottom: 12px;
+  text-align: left; line-height: 1.35; }
+.khp-top-bar .ktb-icon { flex: none; font-size: 20px; }
+.khp-top-bar .ktb-text { flex: 1 1 auto; min-width: 0; }
+.khp-top-bar .ktb-badge { flex: none; min-width: 26px; height: 26px;
+  background: #DC2626; color: #FFFFFF; border-radius: 13px;
+  padding: 0 7px; font-size: 14px; font-weight: 800;
+  line-height: 26px; text-align: center; }
 /* v6.2.18 (item 5): NO Settings/Messages pills while the Messages
    view is open — the body class is set by openMessages() and
    cleared by closeMessages() / tab swaps. */
