@@ -5374,7 +5374,13 @@ function secHeaderHtml(owner, which, title, total) {
 function secBodyHtml(owner, which, list, total) {
   const m = SEC_META[which];
   if (!OVERVIEW_LOADED) return '<div class="spin">Loading…</div>';
-  if (!list.length) return '<div class="empty">' + m.empty + '</div>';
+  if (!list.length) {
+    // v6.2.90: the expiry calendar shows even when nothing
+    // expires within 3 days — future days still matter.
+    if (which === 'exp3') return expCalHtml(owner) +
+      '<div class="empty">' + m.empty + '</div>';
+    return '<div class="empty">' + m.empty + '</div>';
+  }
   const all = SEC_ALL.has(secKey(owner, which));
   // v6.2.34 (W2, item 3): "all" only counts when the full list is
   // actually in hand — after a fresh overview drops the cache, an
@@ -5395,6 +5401,8 @@ function secBodyHtml(owner, which, list, total) {
   // only (dashboard unchanged) — copies every name in this
   // section's scope, one per line, for reminder sending.
   if (which === 'exp3') body += '<button class="exp-copy-names" onclick="copyExpiringNames(\'' + esc(owner) + '\')">📋 နာမည်တွေ ကူးယူ</button>';
+  // v6.2.90: expiry calendar below the copy-names button.
+  if (which === 'exp3') body += expCalHtml(owner);
   if (which === 'exp3') body += renSelBarHtml(owner, list, total);
   body += shown.map(m.row).join('');
   if (!showingAll && total > 5) {
@@ -5430,6 +5438,155 @@ async function copyExpiringNames(owner) {
   }
   toast(ok ? ('နာမည် ' + names.length + ' လုံး ကူးပြီးပြီ')
            : 'ကူးယူလို့ မရဘူး — ထပ်နှိပ်ကြည့်ပါ');
+}
+/* v6.2.90: shared clipboard write (API + fallback). */
+async function copyTextToClipboard(text) {
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch (e) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      const ok = document.execCommand('copy'); ta.remove();
+      return ok;
+    } catch (e2) { return false; }
+  }
+}
+/* v6.2.90: Yangon calendar date parts for a unix ts (seconds). */
+function yangonDateParts(tsSec) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Yangon', year: 'numeric', month: '2-digit',
+    day: '2-digit'}).formatToParts(new Date(tsSec * 1000));
+  const o = {};
+  parts.forEach(p => { o[p.type] = parseInt(p.value, 10); });
+  return o; // {year, month, day}
+}
+/* v6.2.90: short Burmese renewal-reminder text for one key,
+   phrase by Yangon days until expiry (ဒီနေ့ / မနက်ဖြန် /
+   သဘက်ခါ / plain date beyond that). Core only, as sampled. */
+function reminderTextFor(expiryTs, nowSec) {
+  const e = yangonDateParts(expiryTs);
+  const t = yangonDateParts(nowSec || Math.floor(Date.now() / 1000));
+  const diff = Math.round((Date.UTC(e.year, e.month - 1, e.day) -
+    Date.UTC(t.year, t.month - 1, t.day)) / 86400000);
+  const phrase = diff <= 0 ? 'ဒီနေ့' : diff === 1 ? 'မနက်ဖြန်'
+    : diff === 2 ? 'သဘက်ခါ' : '';
+  return 'ဟိုင်း 🙏 Premium Key လေး ' +
+    (phrase ? phrase + ' ' : '') +
+    '(' + e.day + ' ရက်နေ့) သက်တမ်းကုန်တော့မှာမို့ ' +
+    'ကြိုအသိပေးတာပါဗျ…';
+}
+async function copyReminderText(expiryTs) {
+  const ok = await copyTextToClipboard(reminderTextFor(expiryTs));
+  toast(ok ? 'စာ ကူးပြီးပြီ' : 'ကူးယူလို့ မရဘူး — ထပ်နှိပ်ကြည့်ပါ');
+}
+/* v6.2.90: EXPIRY CALENDAR inside the expiring section.
+   Data: GET /api/key-overview/calendar?owner= (92 days of
+   {iso: [names]}, same scope as the section). State per owner;
+   month nav is client-side over the fetched data. */
+let EXP_CAL = {}; // owner -> {data, today, month:'YYYY-MM', sel, loading, failed}
+function expCalState(owner) {
+  if (!EXP_CAL[owner]) EXP_CAL[owner] = {data: null, today: null,
+    month: null, sel: null, loading: false, failed: false};
+  return EXP_CAL[owner];
+}
+async function fetchExpCal(owner) {
+  const st = expCalState(owner);
+  if (st.loading || st.data) return;
+  st.loading = true;
+  try {
+    const o = (owner === 'total') ? '' : owner;
+    const j = await api('/api/key-overview/calendar?owner=' +
+      encodeURIComponent(o));
+    st.data = (j && j.calendar) || {};
+    st.today = (j && j.today) || null;
+    if (!st.month && st.today) st.month = st.today.slice(0, 7);
+    st.failed = false;
+  } catch (e) { st.failed = true; }
+  st.loading = false;
+  renderServers();
+}
+function expCalNav(owner, delta) {
+  const st = expCalState(owner);
+  if (!st.month) return;
+  const y = parseInt(st.month.slice(0, 4), 10);
+  const m = parseInt(st.month.slice(5, 7), 10) - 1 + delta;
+  const d = new Date(Date.UTC(y, m, 1));
+  st.month = d.getUTCFullYear() + '-' +
+    String(d.getUTCMonth() + 1).padStart(2, '0');
+  st.sel = null;
+  renderServers();
+}
+function expCalPick(owner, iso) {
+  const st = expCalState(owner);
+  st.sel = (st.sel === iso) ? null : iso;
+  renderServers();
+}
+function expCalRetry(owner) {
+  const st = expCalState(owner);
+  st.failed = false; st.data = null;
+  renderServers();
+}
+function expCalHtml(owner) {
+  const st = expCalState(owner);
+  const o = esc(owner).replace(/'/g, "\\'");
+  if (!st.data) {
+    if (!st.loading && !st.failed) fetchExpCal(owner);
+    return '<div class="exp-cal"><div class="muted small">' +
+      (st.failed
+        ? 'ပြက္ခဒိန် မရဘူး — <button type="button" class="exp-cal-retry" onclick="expCalRetry(\'' + o + '\')">ထပ်နှိပ်</button>'
+        : 'ပြက္ခဒိန် တင်နေတယ်…') + '</div></div>';
+  }
+  const month = st.month || (st.today || '').slice(0, 7);
+  const y = parseInt(month.slice(0, 4), 10);
+  const m = parseInt(month.slice(5, 7), 10);
+  const firstDow = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7; // Mon=0
+  const daysIn = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const monthName = new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(
+    'en-US', {month: 'long', timeZone: 'UTC'});
+  const curMonth = (st.today || '').slice(0, 7);
+  const maxMonth = (() => {
+    const cy = parseInt(curMonth.slice(0, 4), 10);
+    const cm = parseInt(curMonth.slice(5, 7), 10) - 1 + 2;
+    const d = new Date(Date.UTC(cy, cm, 1));
+    return d.getUTCFullYear() + '-' +
+      String(d.getUTCMonth() + 1).padStart(2, '0');
+  })();
+  let cells = '';
+  ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].forEach(dn => {
+    cells += '<div class="exp-cal-dow">' + dn + '</div>';
+  });
+  for (let i = 0; i < firstDow; i++) cells += '<div></div>';
+  for (let d = 1; d <= daysIn; d++) {
+    const iso = month + '-' + String(d).padStart(2, '0');
+    const n = (st.data[iso] || []).length;
+    const cls = 'exp-cal-day' + (iso === st.today ? ' today' : '') +
+      (iso === st.sel ? ' sel' : '') + (n ? ' has' : '');
+    cells += '<div class="' + cls + '"' +
+      (n ? ' onclick="expCalPick(\'' + o + '\', \'' + iso + '\')"' : '') +
+      '><span class="exp-cal-num">' + d + '</span>' +
+      (n ? '<span class="exp-cal-count">' + n + '</span>' : '') +
+      '</div>';
+  }
+  let html = '<div class="exp-cal">' +
+    '<div class="exp-cal-head">' +
+    '<button type="button" class="exp-cal-nav" ' +
+      (month <= curMonth ? 'disabled ' : '') +
+      'onclick="expCalNav(\'' + o + '\', -1)">‹</button>' +
+    '<span class="exp-cal-title">' + monthName + ' ' + y + '</span>' +
+    '<button type="button" class="exp-cal-nav" ' +
+      (month >= maxMonth ? 'disabled ' : '') +
+      'onclick="expCalNav(\'' + o + '\', 1)">›</button></div>' +
+    '<div class="exp-cal-grid">' + cells + '</div>';
+  if (st.sel && (st.data[st.sel] || []).length) {
+    html += '<div class="exp-cal-names"><div class="exp-cal-names-head">' +
+      esc(st.sel) + ' — ' + st.data[st.sel].length + ' ခု</div>' +
+      st.data[st.sel].map(n =>
+        '<div class="exp-cal-name">' + esc(n) + '</div>').join('') +
+      '</div>';
+  }
+  return html + '</div>';
 }
 /* v6.2.3: TODAY'S SALES — reseller-only box directly ABOVE the
    EXPIRING IN 3 DAYS bar. Works like the TOTAL bars: tapping the bar
@@ -6858,9 +7015,7 @@ function creditListHtml(rows) {
       esc(fmtSoldDate(r.created_date)) + ' • ' + wait + '</span></span>' +
       '<span class="credit-amt">' + fmtKs(r.price_ks) + '</span>' +
       '<button type="button" class="btn sm credit-paid" onclick="event.stopPropagation();markCreditPaid(' +
-      r.server_id + ', \'' + n + '\', this)">Paid</button>' +
-      '<button type="button" class="btn sm credit-dismiss" title="Remove credit record" onclick="event.stopPropagation();dismissCredit(' +
-      r.server_id + ', \'' + n + '\', this)">✕</button></div>';
+      r.server_id + ', \'' + n + '\', this)">Paid</button></div>';
   }).join('');
   return '<div class="sold-list credit-list">' + inner + '</div>';
 }
@@ -6909,36 +7064,6 @@ async function markCreditPaid(serverId, name, btn) {
       body: JSON.stringify({server_id: serverId, name: name})});
     if (!j.ok) throw new Error(j.error || 'failed');
     toast('Paid — sale counted today (' + fmtKs(j.price_ks) + ')');
-    try { applyCredits(await api('/api/credits')); } catch (e) {}
-    refreshDashboardQuiet();
-  } catch (e) { toast('Failed: ' + e.message); }
-  if (btn) btn.disabled = false;
-}
-async function dismissCredit(serverId, name, btn) {
-  // v6.2.87: ✕ removes a pending credit RECORD (cancelled credit /
-  // key deleted outside the panel). Two-tap confirm like delete:
-  // first tap arms ("✕?"), second tap within 4s dismisses. The key
-  // itself is untouched and never becomes a sale.
-  if (btn && !btn.dataset.armed) {
-    btn.dataset.armed = '1';
-    btn.textContent = '✕?';
-    btn.classList.add('armed');
-    setTimeout(() => {
-      if (btn.isConnected) {
-        delete btn.dataset.armed;
-        btn.textContent = '✕';
-        btn.classList.remove('armed');
-      }
-    }, 4000);
-    return;
-  }
-  if (btn) btn.disabled = true;
-  try {
-    const j = await api('/api/credits/dismiss', {method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({server_id: serverId, name: name})});
-    if (!j.ok) throw new Error(j.error || 'failed');
-    toast('Credit record removed (' + fmtKs(j.price_ks) + ')');
     try { applyCredits(await api('/api/credits')); } catch (e) {}
     refreshDashboardQuiet();
   } catch (e) { toast('Failed: ' + e.message); }
@@ -7273,7 +7398,8 @@ function expiringRowHtml(c) {
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
     '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
     newBadgeHtml(c) + '</div></div>' +
-    '<div class="actions">' + keyRowActions(c) + '</div></div>';
+    '<div class="actions"><button class="btn sm exp-reminder-copy" onclick="copyReminderText(' +
+    (c.expiry || 0) + ')">📋 စာကူး</button>' + keyRowActions(c) + '</div></div>';
 }
 function lowGbRowHtml(c) {
   const proto = c.protocol || 'outline';
