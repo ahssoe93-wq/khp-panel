@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.88"
+APP_VERSION = "6.2.89"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -15027,14 +15027,29 @@ def api_audit_log():
     """Admin-only audit log (item aa): every recorded action, newest
     first. Kept forever, like panel_moves."""
     db = get_db()
+    # v6.2.89: ?q= searches target/username/action/detail (key name,
+    # who, what). LIKE wildcards in q are escaped so % and _ typed by
+    # the admin match literally; the pattern is a bound parameter.
+    q = (request.args.get("q") or "").strip()
     try:
-        limit = int(request.args.get("limit") or 100)
+        limit = int(request.args.get("limit") or (200 if q else 100))
     except (TypeError, ValueError):
-        limit = 100
+        limit = 200 if q else 100
     limit = max(1, min(limit, 200))
-    rows = db.execute(
-        "SELECT * FROM audit_log ORDER BY created_at DESC, id DESC "
-        "LIMIT ?", (limit,)).fetchall()
+    if q:
+        pat = "%" + q.replace("\\", "\\\\").replace(
+            "%", "\\%").replace("_", "\\_") + "%"
+        rows = db.execute(
+            "SELECT * FROM audit_log WHERE target LIKE ? ESCAPE '\\' "
+            "OR username LIKE ? ESCAPE '\\' "
+            "OR action LIKE ? ESCAPE '\\' "
+            "OR detail LIKE ? ESCAPE '\\' "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (pat, pat, pat, pat, limit)).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT * FROM audit_log ORDER BY created_at DESC, id DESC "
+            "LIMIT ?", (limit,)).fetchall()
     return jsonify({"ok": True, "audit": [dict(r) for r in rows]})
 
 
