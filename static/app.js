@@ -11608,12 +11608,27 @@ async function kickSession(prefix, btn) {
     loadSessions();
   } catch (e) { toast('Kick failed: ' + e.message); btn.disabled = false; }
 }
+let _auditSearchTimer = null;
+function clearAuditSearch() {
+  const inp = document.getElementById('audit-search');
+  if (inp) inp.value = '';
+  loadAuditLog();
+}
 async function loadAuditLog() {
   const el = document.getElementById('audit-log-list');
   if (!el) return;
+  const inp = document.getElementById('audit-search');
+  const q = inp ? inp.value.trim() : '';
+  const clr = document.getElementById('audit-search-clear');
+  if (clr) clr.style.display = q ? '' : 'none';
   try {
-    const j = await api('/api/audit-log?limit=100');
-    if (!j.audit.length) { el.innerHTML = '<div class="muted">No actions recorded yet.</div>'; return; }
+    const j = await api('/api/audit-log' + (q ? '?q=' + encodeURIComponent(q) : '?limit=100'));
+    if (!j.audit.length) {
+      el.innerHTML = '<div class="muted">' + (q
+        ? '“' + esc(q) + '” နဲ့ ကိုက်တာ မတွေ့ဘူး။'
+        : 'No actions recorded yet.') + '</div>';
+      return;
+    }
     el.innerHTML = j.audit.map(a =>
       '<div class="row" style="padding:8px 0;border-bottom:1px solid var(--border)">' +
       '<div class="grow"><b>' + esc(a.username) + '</b> ' + esc(a.action) +
@@ -11621,6 +11636,17 @@ async function loadAuditLog() {
       '<div class="muted small" style="text-align:right">' + fmtDateTime(a.created_at) + '</div></div>').join('');
   } catch (e) { el.innerHTML = '<div class="error">Could not load audit log: ' + esc(e.message) + '</div>'; }
 }
+/* v6.2.89: audit search — debounce typing, results below the box. */
+(function () {
+  const inp = typeof document !== 'undefined' &&
+    document.getElementById && document.getElementById('audit-search');
+  if (!inp || inp._auditWired) return;
+  inp._auditWired = true;
+  inp.addEventListener('input', function () {
+    clearTimeout(_auditSearchTimer);
+    _auditSearchTimer = setTimeout(loadAuditLog, 300);
+  });
+})();
 /* --- W3-SECURITY-END --- */
 
 /* v6.2.29 (W2, item 9): the login page itself resets the collapse
