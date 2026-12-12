@@ -5391,6 +5391,10 @@ function secBodyHtml(owner, which, list, total) {
   // v6.1.3: bulk renew on EXPIRING sections only — Select all +
   // month picker + Renew selected above the rows, checkboxes on the
   // rows. Expired / Low keys never get a renew bar.
+  // v6.2.88: copy-names button at the TOP of the expiring list
+  // only (dashboard unchanged) — copies every name in this
+  // section's scope, one per line, for reminder sending.
+  if (which === 'exp3') body += '<button class="exp-copy-names" onclick="copyExpiringNames(\'' + esc(owner) + '\')">📋 နာမည်တွေ ကူးယူ</button>';
   if (which === 'exp3') body += renSelBarHtml(owner, list, total);
   body += shown.map(m.row).join('');
   if (!showingAll && total > 5) {
@@ -5402,6 +5406,30 @@ function secBodyHtml(owner, which, list, total) {
     body += '<div class="muted small" style="text-align:center;padding:6px 0">Showing ' + list.length + ' of ' + total + '</div>';
   }
   return body;
+}
+async function copyExpiringNames(owner) {
+  // v6.2.88: copy ALL names in this expiring section's scope
+  // (admin own/total or reseller own — exactly the rows this
+  // list shows), one per line. Fetches the full list first when
+  // only the 5-row preview is in hand. Names only, never links.
+  const okFull = await ensureFullSecList(owner, 'exp3');
+  const rows = secRows(owner, 'exp3');
+  const names = rows.map(c => c && c.name).filter(Boolean);
+  if (!names.length) { toast('ကူးယူစရာ နာမည် မရှိဘူး'); return; }
+  const text = names.join('\n');
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; }
+  catch (e) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      ok = document.execCommand('copy'); ta.remove();
+    } catch (e2) { ok = false; }
+  }
+  toast(ok ? ('နာမည် ' + names.length + ' လုံး ကူးပြီးပြီ')
+           : 'ကူးယူလို့ မရဘူး — ထပ်နှိပ်ကြည့်ပါ');
 }
 /* v6.2.3: TODAY'S SALES — reseller-only box directly ABOVE the
    EXPIRING IN 3 DAYS bar. Works like the TOTAL bars: tapping the bar
