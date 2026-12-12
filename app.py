@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.83"
+APP_VERSION = "6.2.84"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -135,6 +135,27 @@ def _gzip_response(resp):
         return resp
     except Exception:  # noqa: BLE001 — gzip must never break a response
         return resp
+
+
+# v6.2.84: static asset caching. Templates reference assets with
+# ?v=<APP_VERSION>; a versioned URL is immutable for a year (the
+# phone reuses app.js/style.css/logo across loads — repeat loads
+# download 0 asset bytes), and a new release changes the URL so
+# the new files are fetched at once, never a stale app.js. An
+# unversioned /static/ URL (fonts from CSS, old bookmarks) stays
+# no-cache = revalidate with ETag, so it can never go stale.
+@app.after_request
+def _static_cache_headers(resp):
+    try:
+        if request.path.startswith("/static/"):
+            if request.args.get("v") == APP_VERSION:
+                resp.headers["Cache-Control"] = (
+                    "public, max-age=31536000, immutable")
+            else:
+                resp.headers["Cache-Control"] = "no-cache"
+    except Exception:  # noqa: BLE001 — headers must never break a response
+        pass
+    return resp
 
 
 # ---------------------------------------------------------------- secrets
@@ -8443,13 +8464,51 @@ def today_sales_list(owner=None):
              "owner": r["owner"]} for r in rows]
 
 
+# v6.2.84: last-known dashboard summary, persisted per viewer in
+# meta so a cold worker / fresh login paints real numbers at once
+# (rides the fast /api/servers response) while the live health +
+# overview scans run in the background and replace them. Written
+# by /api/health and the main /api/key-overview route after a real
+# check; checked_at is when those numbers were actually checked,
+# so the header "Last checked" stays truthful.
+def _dash_last_known_load():
+    try:
+        raw = meta_get("dash_last_known:" + owner_key())
+        d = json.loads(raw) if raw else None
+        return d if isinstance(d, dict) and d else None
+    except Exception:  # noqa: BLE001 — paint aid only, never fatal
+        return None
+
+
+def _dash_last_known_save(part, payload, checked_at):
+    try:
+        key = "dash_last_known:" + owner_key()
+        raw = meta_get(key)
+        d = json.loads(raw) if raw else {}
+        if not isinstance(d, dict):
+            d = {}
+        # throttle: the 60s tick re-saves the same numbers; a write
+        # per feed per minute is plenty for a paint aid.
+        prev_ts = d.get(part + "_checked_at") or 0
+        if prev_ts and checked_at - prev_ts < 20:
+            return
+        d[part] = payload
+        d[part + "_checked_at"] = int(checked_at)
+        d["checked_at"] = int(checked_at)
+        meta_set(key, json.dumps(d, ensure_ascii=False))
+    except Exception:  # noqa: BLE001 — paint aid only, never fatal
+        pass
+
+
 @app.route("/api/servers")
 @login_required
 def api_servers():
     # v6.1: the dashboard needs the role to pick owner-grouping (admin)
     # vs country-grouping (reseller).
+    # v6.2.84: last_known rides along (additive) for instant paint.
     return jsonify({"ok": True, "role": current_user()["role"],
-                    "servers": list_servers()})
+                    "servers": list_servers(),
+                    "last_known": _dash_last_known_load()})
 
 
 @app.route("/api/today-sales")
@@ -8670,8 +8729,10 @@ def api_health():
             "backend": hashlib.sha1(
                 repr(backend_key(full)).encode()).hexdigest()[:12],
             **health[full["id"]]} for full in servers]
+    checked_at = int(time.time())
+    _dash_last_known_save("health", out, checked_at)  # v6.2.84
     return jsonify({"ok": True, "health": out,
-                    "checked_at": int(time.time())})
+                    "checked_at": checked_at})
 
 
 @app.route("/api/server/<int:server_id>/clients")
@@ -11377,6 +11438,7 @@ def api_key_overview():
     # with no backend scan at all.
     ent = _overview_cache_entry()
     if ent:
+        _dash_last_known_save("overview", ent[1], ent[0])  # v6.2.84
         return jsonify(ent[1])
     # v6.2.34 (item 3): the scan is shared with the on-demand
     # /api/key-overview/lists endpoint — one scan per 60s serves
@@ -11406,8 +11468,10 @@ def api_key_overview():
         patched = _patch_overview_payload(
             prev[1], state, today_mm_date(), True, owner_key())
         OVERVIEW_CACHE[owner_key()] = [prev[0], patched, seq]
+        _dash_last_known_save("overview", patched, prev[0])  # v6.2.84
         return jsonify(patched)
     OVERVIEW_CACHE[owner_key()] = [now, slim, _overview_mutation_seq()]
+    _dash_last_known_save("overview", slim, now)  # v6.2.84
     return jsonify(slim)
 
 
