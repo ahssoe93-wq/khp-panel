@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.86"
+APP_VERSION = "6.2.87"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -6840,8 +6840,14 @@ _TOTP_WINDOW = 1  # accept the previous / current / next 30s step
 
 
 def _client_ip():
-    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return fwd or (request.remote_addr or "")
+    # v6.2.87: audit writes also happen outside a request (the
+    # scan's credit auto-reconcile) — no request, no IP.
+    try:
+        fwd = (request.headers.get("X-Forwarded-For") or "") \
+            .split(",")[0].strip()
+        return fwd or (request.remote_addr or "")
+    except RuntimeError:
+        return ""
 
 
 def _audit(action, detail="", target="", server_id=None, username=None):
@@ -10061,6 +10067,65 @@ def api_moves():
 
 
 # ---------------------------------------------------------------- v6.2.49 (item 4): credit keys
+# v6.2.87: orphan credit records. A credit key deleted OUTSIDE the
+# panel (native 3X-UI / Marzban — WWW's DawYeYeCho2, 2026-12-10)
+# left its panel_credits row behind forever: the debt showed in the
+# CREDIT list, Paid refused (409, key gone), and no dismiss path
+# existed. Two fixes: POST /api/credits/dismiss (✕ on the row) and
+# reconcile_orphan_credits() in the overview scan (auto-clear when
+# a SUCCESSFUL backend scan proves the key is gone). The grace
+# window keeps a just-issued credit safe from a scan whose backend
+# list was fetched (or 60s-cached) before the key was created.
+CREDIT_RECONCILE_GRACE = 180
+
+
+def reconcile_orphan_credits(live_by_backend, now=None):
+    """v6.2.87: drop panel_credits rows whose key is absent from a
+    successfully scanned backend's live client list. live_by_backend
+    maps backend_key -> {live names} for backends that ANSWERED
+    only — a down/failed backend is absent from the map, so its
+    credits are never touched. Shared backends reconcile by
+    backend, not entry: a credit row on any entry of the backend
+    clears when the key is gone from that backend (a moved credit's
+    stale source row clears the same way; its destination row sits
+    on another backend and is untouched). Rows younger than
+    CREDIT_RECONCILE_GRACE are kept (scan/cache race). The
+    panel_keys row is left alone — source='credit' keeps the name
+    out of sales forever. Returns the removed rows."""
+    now = int(now or time.time())
+    if not live_by_backend:
+        return []
+    db = get_db()
+    entries = {}
+    for r in db.execute(
+            "SELECT id, type, base_url, panel_path FROM servers"):
+        entries[r["id"]] = backend_key(dict(r))
+    removed = []
+    for r in db.execute("SELECT * FROM panel_credits").fetchall():
+        bk = entries.get(r["server_id"])
+        if bk is None or bk not in live_by_backend:
+            continue
+        if r["name"] in live_by_backend[bk]:
+            continue
+        if int(r["created_at"] or 0) > now - CREDIT_RECONCILE_GRACE:
+            continue
+        removed.append(dict(r))
+    for r in removed:
+        db.execute(
+            "DELETE FROM panel_credits WHERE server_id=? AND name=?",
+            (r["server_id"], r["name"]))
+    if removed:
+        db.commit()
+    for r in removed:
+        _audit("credit_dismissed",
+               "Credit key %s auto-cleared — key no longer on the "
+               "server (deleted outside the panel); %s Ks no "
+               "longer owed" % (r["name"], r["price_ks"]),
+               target=r["name"], server_id=r["server_id"],
+               username="panel")
+    return removed
+
+
 @app.route("/api/credits")
 @key_api_auth
 def api_credits():
@@ -10143,8 +10208,8 @@ def api_credits_paid():
     bar drops by one and the amount stops being owed. A reseller
     can only mark their own credits paid; the admin can mark any.
     If the key no longer exists (deleted before payment), the sale
-    cannot be staged — the request fails and the entry stays for
-    the admin to sort out by hand. v6.2.67 (item 2): the paid flip
+    cannot be staged — the request fails; the entry is cleared by
+    the ✕ dismiss button or the scan's auto-reconcile (v6.2.87). v6.2.67 (item 2): the paid flip
     passes issuer=row["owner"] to note_key_created — the credit
     record KNOWS the owner, so even a key whose issuer was lost
     (pruned to a bare stamp before payment, e.g. YawYing) is
@@ -10206,6 +10271,47 @@ def api_credits_paid():
     return jsonify({"ok": True, "name": name, "server_id": server_id,
                     "price_ks": row["price_ks"],
                     "paid_date": today_mm_date().isoformat()})
+
+
+@app.route("/api/credits/dismiss", methods=["POST"])
+@key_api_auth
+def api_credits_dismiss():
+    """v6.2.87: remove a pending credit RECORD (the ✕ on a CREDIT
+    row) — for a cancelled credit whose key was deleted outside
+    the panel, or a debt the owner writes off. Only the
+    panel_credits row goes: the key itself (if it still exists) is
+    untouched and never becomes a sale (its panel_keys row stays
+    source='credit'). Owner or admin only, same as Paid."""
+    u = current_user()
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        server_id = int(data.get("server_id") or 0)
+    except (TypeError, ValueError):
+        server_id = 0
+    name = (data.get("name") or "").strip()
+    if not server_id or not name:
+        return jsonify({"ok": False,
+                        "error": "server_id and name are required"}), 400
+    db = get_db()
+    row = db.execute(
+        "SELECT * FROM panel_credits WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    if not row:
+        return jsonify({"ok": False,
+                        "error": "no pending credit for that key"}), 404
+    if u["role"] != "admin" and row["owner"] != u["username"]:
+        return jsonify({"ok": False,
+                        "error": "not your credit"}), 403
+    db.execute("DELETE FROM panel_credits WHERE server_id=? AND name=?",
+               (server_id, name))
+    db.commit()
+    _audit("credit_dismissed",
+           "Credit key %s dismissed (%s Ks no longer owed)"
+           % (name, row["price_ks"]),
+           target=name, server_id=server_id)
+    refresh_overview_after_mutation()
+    return jsonify({"ok": True, "name": name, "server_id": server_id,
+                    "price_ks": row["price_ks"]})
 
 
 @app.route("/api/sales/paid-date", methods=["POST"])
@@ -12015,6 +12121,18 @@ def _compute_overview_payload():
         _cl, _on, _ok = scan_results[backend_key(_full)]
         if _ok:
             _warm_search_cache(_full, _cl, _on)
+    # v6.2.87: auto-clear orphan credit records — a credit key
+    # deleted outside the panel (native 3X-UI/Marzban) leaves its
+    # debt row behind forever. Only backends that ANSWERED this
+    # scan can prove a key gone; a down backend's credits stay.
+    try:
+        reconcile_orphan_credits(
+            {_bk: {c["name"] for c in _cl}
+             for _bk, (_cl, _on, _ok) in scan_results.items() if _ok},
+            now=int(now))
+    except Exception as exc:  # noqa: BLE001
+        print("v6.2.87 credit reconcile failed: %r" % (exc,),
+              file=sys.stderr, flush=True)
     # v6.2.78: per-server ACTIVE key counts for the bot's server
     # buttons (user 2026-12-11 17:32 — active only, never the
     # panel_keys total that includes expired/disabled). Active is
