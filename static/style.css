@@ -1990,6 +1990,10 @@ h2.sec-credit { color: #0b1220; background: #8B5CF6;
 .credit-sub { font-size: 13px; font-weight: 600; color: var(--muted); }
 .credit-amt { flex: none; font-size: 14px; font-weight: 800; color: var(--text); }
 .credit-paid { flex: none; background: #BFFF00; color: #111827; border-color: #BFFF00; }
+/* v6.2.87: ✕ dismiss on a CREDIT row — quiet until armed. */
+.credit-dismiss { flex: none; background: transparent; color: var(--muted);
+  border-color: var(--border); padding-left: 9px; padding-right: 9px; }
+.credit-dismiss.armed { background: #EF4444; color: #fff; border-color: #EF4444; }
 /* v6.2.49 (item 5) — CHECK KEYS bar: solid BLUE #60A5FA with dark
    text (NOT red — EXPIRED KEYS is already red), same bar shape.
    The list rows show the key name + server tag on top, the issue
