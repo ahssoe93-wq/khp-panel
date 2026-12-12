@@ -7,17 +7,17 @@
 {# v6.1.11: PWA — installable as an app (Home screen icon, standalone
    full-screen, no browser address bar). Zoom is NOT disabled: the
    layout is fixed instead (see style.css v6.1.11). #}
-<link rel="manifest" href="{{ url_for('static', filename='manifest.json') }}">
+<link rel="manifest" href="{{ url_for('static', filename='manifest.json', v=app_version) }}">
 <meta name="theme-color" content="#040b1a">
 {# v6.1.18: Dark/Light mode — apply the stored theme before first
    paint so the page never flashes dark on a light-mode device.
    app.js re-applies it at load and keeps the pill + meta in sync. #}
 <script>try{if(localStorage.getItem('khp_theme')==='light'){document.documentElement.setAttribute('data-theme','light');var _m=document.querySelector('meta[name="theme-color"]');if(_m)_m.setAttribute('content','#eef2f7');}}catch(e){}</script>
-<link rel="apple-touch-icon" href="{{ url_for('static', filename='icon-192.png') }}">
+<link rel="apple-touch-icon" href="{{ url_for('static', filename='icon-192.png', v=app_version) }}">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="KHP Panel">
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=app_version) }}">
 </head>
 <body data-role="{{ session.get('role') or '' }}" data-user="{{ session.get('username') or '' }}" class="{% block body_class %}{% endblock %}">
 {# v6.1.1: the role + username are baked into the page so app.js knows
@@ -30,7 +30,7 @@
      button — tap it and the page reloads. Applies to every user:
      the header is shared by admin + resellers. #}
   <div class="hdr-brand" onclick="location.reload()" title="Tap to reload" role="button">
-  <img class="logo-img" src="{{ url_for('static', filename='logo.png') }}" alt="KHP">
+  <img class="logo-img" src="{{ url_for('static', filename='logo.png', v=app_version) }}" alt="KHP">
   <div class="hdr-title">
     {# v6: the header shows the logged-in user's display name — the
        Super Admin sees "KHP PANEL", resellers see their channel name.
@@ -139,7 +139,7 @@
     </div>
   </div>
 </div>
-<script src="{{ url_for('static', filename='app.js') }}"></script>
+<script src="{{ url_for('static', filename='app.js', v=app_version) }}"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>
