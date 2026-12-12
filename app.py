@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.84"
+APP_VERSION = "6.2.85"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -8500,6 +8500,54 @@ def _dash_last_known_save(part, payload, checked_at):
         pass
 
 
+# v6.2.85: last-known key list per server ENTRY, persisted in meta
+# so opening a server page paints its keys at once (DB read only)
+# while the live backend fetch runs behind it and replaces them.
+# The payload is the exact owner-filtered /clients response, so
+# scoping is identical to live; checked_at is when it was really
+# fetched and the UI labels it "updating" until live lands.
+def _clients_last_known_load(server_id):
+    try:
+        raw = meta_get("clients_last_known:%d" % int(server_id))
+        d = json.loads(raw) if raw else None
+        if isinstance(d, dict) and isinstance(d.get("payload"), dict):
+            return d
+    except Exception:  # noqa: BLE001 — paint aid only, never fatal
+        pass
+    return None
+
+
+def _clients_last_known_save(server_id, payload, checked_at):
+    try:
+        prev = _clients_last_known_load(server_id)
+        if prev and checked_at - (prev.get("checked_at") or 0) < 20:
+            return
+        blob = json.dumps({"checked_at": int(checked_at),
+                           "payload": payload}, ensure_ascii=False)
+        if len(blob) > 2_000_000:  # never bloat meta with a huge list
+            return
+        meta_set("clients_last_known:%d" % int(server_id), blob)
+    except Exception:  # noqa: BLE001 — paint aid only, never fatal
+        pass
+
+
+def _warm_search_cache(server, clients, online=None):
+    """v6.2.85: a raw client list another path already fetched
+    (server page, overview scan) warms SEARCH_CACHE, so the first
+    global search of a session can answer from known data at once
+    instead of scanning ~55 backends. Copies, so later mutation of
+    the caller's dicts (online stamps) never leaks into search."""
+    try:
+        key = backend_key(server)
+        with _SEARCH_LOCK:
+            SEARCH_CACHE[key] = [time.time(),
+                                 [dict(c) for c in clients]]
+            if online is not None:
+                SEARCH_ONLINE_CACHE[key] = [time.time(), set(online)]
+    except Exception:  # noqa: BLE001 — cache aid only, never fatal
+        pass
+
+
 @app.route("/api/servers")
 @login_required
 def api_servers():
@@ -8741,6 +8789,18 @@ def api_clients(server_id):
     server, err = _owned_server(server_id)
     if err:
         return err
+    # v6.2.85: ?cached=1 — instant paint from the persisted
+    # last-known payload (DB only, no backend round trip). Same
+    # ownership gate as live above; the live fetch follows and
+    # replaces it. No payload yet -> clients null, UI just waits.
+    if request.args.get("cached") == "1":
+        lk = _clients_last_known_load(server_id)
+        if lk:
+            out = dict(lk["payload"])
+            out.update({"cached": True,
+                        "checked_at": lk.get("checked_at") or 0})
+            return jsonify(out)
+        return jsonify({"ok": True, "cached": False, "clients": None})
     try:
         client = make_client(server)
         if server["type"] == "xui":
@@ -8757,6 +8817,7 @@ def api_clients(server_id):
             # the cached path (no prune there, a 60s delay is
             # harmless).
             clients = client.list_merged_clients(refresh=True)
+            _warm_search_cache(server, clients)  # v6.2.85
             # v6.1: one extra POST for the currently-connected list; a
             # failed read returns None and the pill is omitted (never
             # "everyone Offline"). Marzban users already carry "online"
@@ -8778,6 +8839,7 @@ def api_clients(server_id):
                                   [c["name"] for c in clients])
         else:
             clients = client.list_users()
+            _warm_search_cache(server, clients)  # v6.2.85
             vless_info = []
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
@@ -8884,14 +8946,17 @@ def api_clients(server_id):
             _credit_map)
         if _legacy_list or _pc["owner"] == _entry_owner:
             _owned_out.append(_pc)
-    return jsonify({"ok": True, "server": server["name"],
-                    "vless": vless_info,
-                    "owner": _entry_owner,
-                    "total_clients": _total_clients,
-                    # v6.2.8 (item 4): the panel's own created_at wins;
-                    # otherwise the server's own (Marzban users carry
-                    # created_at; 3X-UI clients have none, so 0).
-                    "clients": _owned_out})
+    _payload = {"ok": True, "server": server["name"],
+                "vless": vless_info,
+                "owner": _entry_owner,
+                "total_clients": _total_clients,
+                # v6.2.8 (item 4): the panel's own created_at wins;
+                # otherwise the server's own (Marzban users carry
+                # created_at; 3X-UI clients have none, so 0).
+                "clients": _owned_out}
+    # v6.2.85: persist for instant paint next open (paint aid).
+    _clients_last_known_save(server_id, _payload, _now)
+    return jsonify(dict(_payload, cached=False, checked_at=_now))
 
 
 @app.route("/api/server/<int:server_id>/link/<path:name>")
@@ -10744,9 +10809,34 @@ def api_search():
     for _full in servers:
         by_backend.setdefault(backend_key(_full), []).append(_full)
 
+    # v6.2.85: ?cached=1 — answer ONLY from lists already known
+    # (SEARCH_CACHE, any age; mutations clear it, so it never
+    # resurrects a just-deleted key). Uncached backends count as
+    # pending; the frontend paints these hits at once and the
+    # live search streams in behind. Scoping is unchanged:
+    # list_servers() already limits entries to the caller.
+    cached_only = request.args.get("cached") == "1"
+    if cached_only:
+        with _SEARCH_LOCK:
+            pending_n = sum(1 for k in by_backend
+                            if k not in SEARCH_CACHE)
+    else:
+        pending_n = 0
+
     def fetch(key):
         entries = by_backend[key]
         full0 = entries[0]
+        if cached_only:
+            with _SEARCH_LOCK:
+                ent = SEARCH_CACHE.get(key)
+            if not ent:
+                return key, [], None
+            online = None
+            if full0["type"] == "xui":
+                with _SEARCH_LOCK:
+                    oent = SEARCH_ONLINE_CACHE.get(key)
+                online = oent[1] if oent else None
+            return key, ent[1], online
         try:
             clients, client = _search_backend_clients(full0)
         except Exception:  # noqa: BLE001 - one down server must not break search
@@ -10815,7 +10905,11 @@ def api_search():
     results = _dedupe_backend_rows(
         pairs, current_user()["username"])
     results.sort(key=lambda r: r["name"].lower())
-    return jsonify({"ok": True, "results": results[:100]})
+    return jsonify({"ok": True, "results": results[:100],
+                    # v6.2.85: cached pass says whether it covered
+                    # every backend; live is always complete.
+                    "complete": pending_n == 0,
+                    "pending_backends": pending_n})
 
 
 @app.route("/api/server/<int:server_id>/match-link", methods=["POST"])
@@ -11833,6 +11927,13 @@ def _compute_overview_payload():
         for full, res in zip(backend_firsts,
                              pool.map(scan, backend_firsts)):
             scan_results[backend_key(full)] = res
+    # v6.2.85: the dashboard scan already paid for every backend
+    # list — warm the search cache so global search answers from
+    # known data first instead of re-scanning ~55 backends.
+    for _full in backend_firsts:
+        _cl, _on, _ok = scan_results[backend_key(_full)]
+        if _ok:
+            _warm_search_cache(_full, _cl, _on)
     # v6.2.78: per-server ACTIVE key counts for the bot's server
     # buttons (user 2026-12-11 17:32 — active only, never the
     # panel_keys total that includes expired/disabled). Active is
