@@ -780,6 +780,25 @@ async function fetchOverviewWithRetry(delayMs) {
    never show a spinner after the first load — the auto-refresh updates
    in place, silently. Each feed is applied as soon as it arrives: the
    server list must not wait for the (slow) expiring scan. */
+/* v6.2.84: ONE health-apply writer (was copy-pasted in
+   loadDashboard + refreshDashboardQuiet) — also used for the
+   last-known paint, so all three paint identical tiles/cards. */
+function applyHealth(h) {
+  if (!h || !h.health) return;
+  HEALTH = {};
+  h.health.forEach(x => HEALTH[x.id] = x);
+  CHECKED_AT = h.checked_at || 0;
+  renderDownBanner(h.health);
+  renderDownStrip();
+  renderDownView();
+  const online = h.health.filter(x => x.online).length;
+  const statEl = document.getElementById('stat-servers');
+  if (statEl) {
+    statEl.textContent = online + ' / ' + h.health.length;
+    statEl.parentElement.classList.toggle('down', online < h.health.length);
+  }
+  fillLastChecked(); // truthful: h.checked_at is when checked
+}
 async function loadDashboard(force) {
   try {
     // v6.2.28 (W1, item 1): a fresh load (no snapshot) renders the
@@ -808,27 +827,32 @@ async function loadDashboard(force) {
       EXPANDED.add('owner:admin');
       localStorage.setItem('khp_owner_seeded_v61', '1');
     }
+    /* v6.2.84: paint NOW with the server-side last-known numbers
+       (rides /api/servers, a fast DB read) instead of waiting for
+       the slowest backend scan. Live health/overview below replace
+       them the moment each lands. Never overwrite fresher data
+       already on screen (snapshot restore / a landed feed). */
+    const lk = sj.last_known;
+    if (lk && (lk.checked_at || 0) >= CHECKED_AT) {
+      if (lk.health) applyHealth({health: lk.health,
+        checked_at: lk.health_checked_at || lk.checked_at});
+      if (lk.overview) applyOverview(lk.overview, {deferRender: true});
+      renderServers();
+    } else if (!CHECKED_AT) {
+      renderServers(); // shell + server rows at once, numbers fill in
+    }
+    /* v6.2.84: each slow feed paints on arrival — the server list
+       no longer waits for health AND overview AND sales in series. */
+    healthP.then(h => { if (h) { applyHealth(h); renderServers(); } });
+    let _ovPainted = false;
+    ovP.then(oj => { if (oj && !_ovPainted) { _ovPainted = true; applyOverview(oj, {deferRender: true}); renderServers(); } });
     // v6.2.34 (W2, item 2): ONE render per load, at the end — the
     // intermediate renders after servers / health / sales / labels
     // are gone (each rebuilt the whole dashboard HTML string).
     const h = await healthP;
-    if (h) {
-      HEALTH = {};
-      h.health.forEach(x => HEALTH[x.id] = x);
-      CHECKED_AT = h.checked_at || 0;
-      renderDownBanner(h.health);
-      renderDownStrip();
-      renderDownView();
-      const online = h.health.filter(x => x.online).length;
-      const statEl = document.getElementById('stat-servers');
-      statEl.textContent = online + ' / ' + h.health.length;
-      statEl.parentElement.classList.toggle('down', online < h.health.length);
-      // v6.1: the blue "Active keys" card comes from the overview scan,
-      // not the health total (active = enabled + not expired + under GB).
-      fillLastChecked(); // v6.2.49 (item 2)
-    }
+    if (h) applyHealth(h); // v6.2.84 (already painted on arrival)
     const oj = await ovP;
-    if (oj) applyOverview(oj, {deferRender: true});
+    if (oj && !_ovPainted) { _ovPainted = true; applyOverview(oj, {deferRender: true}); }
     // v6.2.2: the sale set landed in parallel — stamp the badges +
     // the box now that SERVERS is the fresh list (loadSales applied
     // them to the stale list while the fetch was in flight).
@@ -891,19 +915,7 @@ async function refreshDashboardQuiet() {
     const pinsP = loadPins().catch(() => null); // v6.2.51 (item 7)
     const noticeP = loadNotice().catch(() => null); // v6.2.25 (W4, r)
     const h = await healthP;
-    if (h) {
-      HEALTH = {};
-      h.health.forEach(x => HEALTH[x.id] = x);
-      CHECKED_AT = h.checked_at || 0;
-      renderDownBanner(h.health);
-      renderDownStrip();
-      renderDownView();
-      const online = h.health.filter(x => x.online).length;
-      const statEl = document.getElementById('stat-servers');
-      statEl.textContent = online + ' / ' + h.health.length;
-      statEl.parentElement.classList.toggle('down', online < h.health.length);
-      fillLastChecked(); // v6.2.49 (item 2)
-    }
+    if (h) applyHealth(h); // v6.2.84
     const oj = await ovP;
     if (oj) applyOverview(oj, {deferRender: true});
     // v6.2.2: a pick made on another device shows up within 60s —
@@ -10824,7 +10836,7 @@ browser shows its natural install prompt. A failed registration
 works exactly as before without it. */
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.register('/sw.js', {updateViaCache: 'none'}).catch(() => {}); // v6.2.84
   });
 }
 
