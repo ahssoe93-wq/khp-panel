@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.91"
+APP_VERSION = "6.2.92"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1923,10 +1923,23 @@ def note_key_edited(server_id, name, issuer, actual_price_ks):
     db.commit()
 
 
-def note_key_deleted(server_id, name):
+def note_key_deleted(server_id, name, remove_sale=False):
     db = get_db()
     db.execute("DELETE FROM panel_keys WHERE server_id=? AND name=?",
                (server_id, name))
+    if remove_sale:
+        # v6.2.92 (user order 2026-12-14): deleting a key removes
+        # its sales-list entry too — a deleted test key must never
+        # stay in the sales list. Only this key's own rows, on this
+        # server entry. Move/swap and expired-cleanup callers pass
+        # False: a moved key keeps its sale, an old expired key's
+        # past sale was real.
+        for _tbl in ("sold_stage", "sold_ledger"):
+            db.execute("DELETE FROM %s WHERE server_id=? AND name=?"
+                       % _tbl, (server_id, name))
+        _ensure_unassigned_sales(db)
+        db.execute("DELETE FROM unassigned_sales WHERE name=?",
+                   (name,))
     # v6.2.49 (item 4): a credit key deleted before it is paid drops
     # its pending entry too — it was never a sale, so nothing is ever
     # counted for it.
@@ -6377,6 +6390,22 @@ def stage_and_freeze_sold(sold_rows, today, server_ids=None,
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.82 KYan/SawMoeYan fix failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
+        # v6.2.92: the six Dec 13 test keys (MOE/LOE/AOE/KOE/
+        # LOEE/DOE) were deleted but stayed in the Dec 13 sales
+        # list — drop their rows once (idempotent).
+        if not db.execute(
+                "SELECT value FROM meta WHERE "
+                "key='dec13_test6_v6292'").fetchone():
+            for _n in ("MOE__13_3_2027", "LOE__13_3_2027",
+                       "AOE__13_3_2027", "KOE__13_2_2027",
+                       "LOEE__13_3_2027", "DOE__13_3_2027"):
+                db.execute("DELETE FROM sold_ledger WHERE "
+                           "sale_date='2026-12-13' AND name=?",
+                           (_n,))
+                db.execute("DELETE FROM sold_stage WHERE name=?",
+                           (_n,))
+            db.execute("INSERT OR REPLACE INTO meta(key, value) "
+                       "VALUES('dec13_test6_v6292', '1')")
         # v6.2.86: TEST-reseller stage rows never freeze into the
         # ledger — drop any that exist before the repair/freeze
         # below (belt and braces; the staging funnels already
@@ -9277,7 +9306,7 @@ def api_delete_key(server_id):
             client.delete_user(name)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
-    note_key_deleted(server_id, name)
+    note_key_deleted(server_id, name, remove_sale=True)
     _audit("key_deleted", "Outline key %s deleted from %s" % (name, server["name"]), target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.1.2: keep dashboard sections from resurrecting this row
@@ -14287,7 +14316,8 @@ def api_bulk_delete_key(server_id):
                 exact = _bulk_delete_exact_name(client, server["type"],
                                                 name)
                 if exact == name:
-                    note_key_deleted(server_id, name)
+                    note_key_deleted(server_id, name,
+                                     remove_sale=True)
                     deleted.append(name)
                     continue
             _do_delete(exact)
@@ -14309,7 +14339,7 @@ def api_bulk_delete_key(server_id):
                 failed.append({"name": name,
                                "error": "still on panel after delete"})
                 continue
-            note_key_deleted(server_id, exact)
+            note_key_deleted(server_id, exact, remove_sale=True)
             deleted.append(name)
         except Exception as exc:  # noqa: BLE001
             failed.append({"name": name, "error": str(exc)[:120]})
@@ -14463,7 +14493,7 @@ def api_delete_vless_key(server_id):
         client.delete_vless_client(name)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
-    note_key_deleted(server_id, name)
+    note_key_deleted(server_id, name, remove_sale=True)
     _audit("key_deleted", "VLESS key %s deleted from %s" % (name, server["name"]), target=name, server_id=server_id)
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.1.2: keep dashboard sections from resurrecting this row
