@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.92"
+APP_VERSION = "6.2.93"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1301,6 +1301,11 @@ def ensure_schema():
                         "VALUES('khp77777_nosale_v6286', '1')")
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.86 khp77777 nosale cleanup failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
+            try:
+                _fix_th45_country_v6293(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.2.93 th45/country fix failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
             db.commit()
         finally:
@@ -4856,6 +4861,56 @@ def _seed_khp77777_v6278(db):
         "INSERT OR IGNORE INTO meta(key, value) "
         "VALUES('khp77777_seeded_v6278', '1')")
     return True
+
+
+
+_COUNTRY_CODE = {"singapore": "SG", "japan": "JP", "thailand": "TH",
+                 "sg": "SG", "jp": "JP", "th": "TH"}
+
+
+def _country_code(c):
+    """v6.2.93 (user 2026-12-14): short code only."""
+    v = (c or "").strip()
+    return _COUNTRY_CODE.get(v.lower(), v.upper())
+
+
+def _fix_th45_country_v6293(db):
+    """v6.2.93 (user 2026-12-14 23:32/23:39): country short
+    code only (Thailand->TH etc.) everywhere, and rename the
+    shared WWW-THAILAND backend to TH45-OUTLINE for ALL owners
+    (every entry sharing its base_url). Idempotent; counts and
+    attribution untouched."""
+    if db.execute("SELECT value FROM meta WHERE key="
+                  "'th45_country_v6293'").fetchone():
+        return
+    for tbl in ("servers", "sold_stage", "sold_ledger"):
+        try:
+            rows = db.execute(
+                "SELECT DISTINCT country FROM %s" % tbl).fetchall()
+        except Exception:
+            continue
+        for r in rows:
+            old = r[0] or ""
+            new = _country_code(old)
+            if new != old:
+                db.execute("UPDATE %s SET country=? WHERE country=?"
+                           % tbl, (new, old))
+    row = db.execute("SELECT base_url FROM servers "
+                     "WHERE name='WWW-THAILAND' LIMIT 1").fetchone()
+    if row:
+        db.execute("UPDATE servers SET name='TH45-OUTLINE' "
+                   "WHERE base_url=?", (row[0],))
+    else:
+        db.execute("UPDATE servers SET name='TH45-OUTLINE' "
+                   "WHERE name='WWW-THAILAND'")
+    for tbl in ("sold_stage", "sold_ledger"):
+        try:
+            db.execute("UPDATE %s SET server_name='TH45-OUTLINE' "
+                       "WHERE server_name='WWW-THAILAND'" % tbl)
+        except Exception:
+            pass
+    db.execute("INSERT OR REPLACE INTO meta(key, value) "
+               "VALUES('th45_country_v6293', '1')")
 
 
 def _seed_khp77777_all_servers_v6281(db):
