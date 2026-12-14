@@ -720,6 +720,12 @@ function countryName(c) {
   const m = {sg: 'Singapore', jp: 'Japan', th: 'Thailand'};
   return m[(c || '').toLowerCase()] || c || 'Other';
 }
+// v6.2.93 (user 2026-12-14): short code only — Thailand->TH.
+function countryCode(c) {
+  const m = {singapore: 'SG', japan: 'JP', thailand: 'TH'};
+  const v = (c || '').trim();
+  return m[v.toLowerCase()] || v.toUpperCase();
+}
 function fmtGB(n) {
   if (!n) return '0 GB';
   return Math.round(n / 1073741824).toLocaleString('en-US') + ' GB';
@@ -1842,7 +1848,7 @@ function summaryBuyerRowHtml(b, i, viewIso) {
     '<span class="summary-buyer-name">' + esc(b.name) + '</span>' +
     '<span class="summary-buyer-time">' + esc(t) + '</span>' +
     '<span class="summary-buyer-dur">' + b.months + 'M</span>' +
-    '<span class="summary-buyer-country">' + esc((b.country || '').toUpperCase()) + '</span>' +
+    '<span class="summary-buyer-country">' + esc(countryCode(b.country)) + '</span>' +
     '<span class="sold-chev">›</span></div>';
   /* v6.2.70: missed-payment note — the sale's payment date is an
      earlier day than the issue day (viewIso): "Dec 10 ငွေလွှဲ —
@@ -6432,7 +6438,7 @@ function soldBuyerRowHtml(b, i) {
   return '<div class="' + cls + '"' + extra + '><span class="sold-num">' + (i + 1) + '.</span>' +
     '<span class="sold-name">' + esc(b.name) + '</span>' +
     '<span class="sold-dur">' + b.months + 'M</span>' +
-    '<span class="sold-country">' + esc((b.country || '').toUpperCase()) + '</span>' + chev + '</div>';
+    '<span class="sold-country">' + esc(countryCode(b.country)) + '</span>' + chev + '</div>';
 }
 function renderSoldKeyBox() {
   // v6.2.29 (W2, item 8): the lime TODAY'S SOLD KEY box is GONE —
