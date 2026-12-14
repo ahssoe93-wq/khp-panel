@@ -16,6 +16,7 @@ Security: panel passwords are NEVER logged. Full ss:// / vless:// links
 are built only in memory and returned to the logged-in user.
 """
 import base64
+import functools
 import json
 import secrets
 import string
@@ -86,6 +87,32 @@ _SUBID_CACHE = {}
 # so a slow route never paints a false DOWN with zeroed counts.
 _MARZBAN_LAST_GOOD = {}
 _CACHE_LOCK = threading.Lock()
+# v6.2.94: per-backend write lock. _update_inbound_client does a
+# whole-inbound read-modify-write; a client created between its GET
+# and POST was overwritten out with no delete audit (KoKoLwin
+# 2026-12-14). One write at a time per backend closes that race
+# inside the panel. RLock: renew->update etc. nest on one thread.
+_BACKEND_LOCKS = {}
+_BACKEND_LOCKS_GUARD = threading.Lock()
+
+
+def _backend_lock(key):
+    with _BACKEND_LOCKS_GUARD:
+        lock = _BACKEND_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _BACKEND_LOCKS[key] = lock
+        return lock
+
+
+def _locked_backend(fn):
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        key = getattr(self, "_cache_key", None) or (
+            getattr(self, "url", ""), getattr(self, "username", ""))
+        with _backend_lock(key):
+            return fn(self, *args, **kwargs)
+    return wrapper
 SESSION_TTL = 600
 SUBURI_TTL = 300
 INBOUNDS_TTL = 60
@@ -822,6 +849,7 @@ class XuiClient:
             raise PanelError("client not found: %s" % email)
         return cur, bool(cur.get("outline")), bool(cur.get("vless"))
 
+    @_locked_backend
     def _update_inbound_client(self, inbound_id, email, changes):
         """Edit ONE inbound's copy of a client via the inbound-update
         endpoint: GET the inbound, change just that settings entry,
@@ -851,7 +879,25 @@ class XuiClient:
         if target is None:
             return None
         target.update(changes)
-        obj["settings"] = json.dumps(settings)
+        # v6.2.94: re-GET fresh before POST and merge — clients that
+        # appeared since the first GET must never be dropped, and
+        # clients deleted since then must not resurrect. Fresh list
+        # is the base; only the target entry is replaced.
+        r_fresh = self._request(
+            "GET", "/panel/api/inbounds/get/%s" % inbound_id)
+        try:
+            fresh_obj = r_fresh.json().get("obj", {})
+        except Exception:
+            raise PanelError("inbound update: bad response from panel")
+        fresh_settings = _as_dict(fresh_obj.get("settings"))
+        fresh_clients = fresh_settings.get("clients", []) or []
+        if not any(c.get("email") == email for c in fresh_clients):
+            return None
+        fresh_settings["clients"] = [
+            dict(target) if c.get("email") == email else c
+            for c in fresh_clients]
+        obj = fresh_obj
+        obj["settings"] = json.dumps(fresh_settings)
         r2 = self._request("POST", "/panel/api/inbounds/update/%s" % inbound_id,
                            json=obj,
                            headers={"Content-Type": "application/json"})
@@ -865,6 +911,7 @@ class XuiClient:
         self._drop_inbounds_cache()
         return dict(target)
 
+    @_locked_backend
     def update_merged_client(self, old_email, **changes):
         """Update a merged customer (one or both sides) by editing
         EACH inbound's copy in place — never via
@@ -897,6 +944,7 @@ class XuiClient:
                              "after update")
         return got
 
+    @_locked_backend
     def renew_merged_client(self, email, months):
         """v6.1.5: renew BOTH sides (same new name + expiry, computed
         once so the two records can never diverge). GB unchanged.
@@ -914,6 +962,7 @@ class XuiClient:
                                         expiryTime=new_exp_ms)
         return got, new_name
 
+    @_locked_backend
     def swap_merged_client(self, email):
         """v6.1.5: swap BOTH sides — fresh Outline password + fresh
         VLESS UUID, same name / expiry / GB. v6.2.4: in place via the
@@ -942,16 +991,19 @@ class XuiClient:
             raise PanelError("swap: client not found on panel after swap")
         return got
 
+    @_locked_backend
     def toggle_merged_client(self, email, enable):
         """v6.1.5: enable/disable BOTH sides. v6.2.4: via the safe
         per-inbound update — the old update_client/update_vless_client
         calls replaced the other side's record (UUID/password lost)."""
         return self.update_merged_client(email, enable=bool(enable))
 
+    @_locked_backend
     def set_gb_merged_client(self, email, total_gb_bytes):
         """v6.1.5: set the GB limit on BOTH sides (v6.2.4: safe update)."""
         return self.update_merged_client(email, totalGB=int(total_gb_bytes))
 
+    @_locked_backend
     def edit_merged_client(self, email, gb_bytes=None, new_date=None,
                            new_name=None, new_time=None, new_full_name=None):
         """v6.1.5: edit GB and/or expiry on BOTH sides (a date change
@@ -977,6 +1029,7 @@ class XuiClient:
         got = self.update_merged_client(email, **changes)
         return got, target
 
+    @_locked_backend
     def delete_merged_client(self, email):
         """v6.1.5: delete BOTH sides. The panel's /clients/del/{email}
         removes the email from every inbound, so the second delete may
@@ -1003,6 +1056,7 @@ class XuiClient:
             raise PanelError("delete: client still on panel after delete")
         return True
 
+    @_locked_backend
     def create_merged_client(self, name, total_gb_bytes, expiry_ms,
                              want_outline=True, want_vless=True):
         """v6.2.86: create the wanted side(s) in ONE clients/add
@@ -1089,6 +1143,7 @@ class XuiClient:
                 "expiryTime": expiry_ms, "enable": True,
                 "limitIp": 0, "security": "auto"}
 
+    @_locked_backend
     def create_vless_client(self, name, total_gb_bytes, expiry_ms):
         """Create one UUID on EVERY vless inbound (one add call with all
         ids, then verify per inbound and add individually to any that
@@ -1133,6 +1188,7 @@ class XuiClient:
                              "after add")
         return rec
 
+    @_locked_backend
     def update_vless_client(self, old_email, **changes):
         """Update the client on EVERY vless inbound that has it. Same
         pattern as update_client: the FULL raw record is sent back, only
@@ -1169,6 +1225,7 @@ class XuiClient:
                              "after update")
         return got
 
+    @_locked_backend
     def renew_vless_client(self, email, months):
         """Renew: new expiry = old expiry + 30/60/90 days; the client is
         RENAMED to the new date (same name convention as Outline) on
@@ -1185,6 +1242,7 @@ class XuiClient:
                                        expiryTime=new_exp_ms)
         return rec, new_name
 
+    @_locked_backend
     def swap_vless_client(self, email):
         """Swap: DELETE the old client first, then create a fresh one
         with the SAME name / expiry / GB but a NEW UUID (the UUID is the
@@ -1206,12 +1264,15 @@ class XuiClient:
             rec = self.update_vless_client(email, enable=False)
         return rec
 
+    @_locked_backend
     def toggle_vless_client(self, email, enable):
         return self.update_vless_client(email, enable=bool(enable))
 
+    @_locked_backend
     def set_gb_vless_client(self, email, total_gb_bytes):
         return self.update_vless_client(email, totalGB=int(total_gb_bytes))
 
+    @_locked_backend
     def edit_vless_client(self, email, gb_bytes=None, new_date=None,
                           new_name=None, new_time=None, new_full_name=None):
         """Edit GB limit and/or expiry date (v3 pattern). A date change
@@ -1235,6 +1296,7 @@ class XuiClient:
         rec = self.update_vless_client(email, **changes)
         return rec, target
 
+    @_locked_backend
     def delete_vless_client(self, email):
         """Delete by email (the panel removes it from every inbound),
         then verify it is GONE from the merged VLESS list."""
@@ -1345,6 +1407,7 @@ class XuiClient:
             "password": client.get("password", ""),
         }
 
+    @_locked_backend
     def create_client(self, name, total_gb_bytes, expiry_ms):
         """Create on the detected Outline inbound, then GET it back to
         read the password."""
@@ -1489,6 +1552,7 @@ class XuiClient:
             cid = None
         return str(cid) if cid is not None else None
 
+    @_locked_backend
     def update_client(self, old_email, **changes):
         """Update one client with the bare client object. Mirrors
         tg_xui_rename.py: the FULL raw record from inbound settings is
@@ -1519,6 +1583,7 @@ class XuiClient:
             raise PanelError("update: client not found on panel after update")
         return got
 
+    @_locked_backend
     def renew_client(self, email, months):
         """Renew: new expiry = old expiry + 30/60/90 days; the client is
         RENAMED to the new date (the name encodes the expiry) and the
@@ -1534,6 +1599,7 @@ class XuiClient:
         rec = self.update_client(email, email=new_name, expiryTime=new_exp_ms)
         return rec, new_name
 
+    @_locked_backend
     def swap_client(self, email):
         """Swap: DELETE the old client first, then create a fresh one with
         the SAME name / expiry / GB but a fresh panel-generated password.
@@ -1553,12 +1619,15 @@ class XuiClient:
             rec = self.update_client(email, enable=False)
         return rec
 
+    @_locked_backend
     def toggle_client(self, email, enable):
         return self.update_client(email, enable=bool(enable))
 
+    @_locked_backend
     def set_gb_client(self, email, total_gb_bytes):
         return self.update_client(email, totalGB=int(total_gb_bytes))
 
+    @_locked_backend
     def edit_client(self, email, gb_bytes=None, new_date=None,
                     new_name=None, new_time=None, new_full_name=None):
         """Edit GB limit and/or expiry date (v3). A date change RENAMES
@@ -1583,6 +1652,7 @@ class XuiClient:
         rec = self.update_client(email, **changes)
         return rec, target
 
+    @_locked_backend
     def delete_client(self, email):
         r = self._request("POST", "/panel/api/clients/del/" +
                           urllib.parse.quote(email))
@@ -1816,6 +1886,7 @@ class MarzbanClient:
             return None
         return self.url.rstrip("/") + path
 
+    @_locked_backend
     def create_user(self, name, total_gb_bytes, expire_unix, password=None):
         """Create + PUT explicit password (auto-generated passwords are NOT
         applied to the running Xray core) + GET back for the stored password.
@@ -1844,6 +1915,7 @@ class MarzbanClient:
             raise PanelError("create: user not found on panel after add")
         return got
 
+    @_locked_backend
     def update_user(self, old_username, **fields):
         """Partial update via PUT /api/user/{old_username} (mirrors the
         password-PUT in create_user). Accepts username (rename), expire,
@@ -1861,6 +1933,7 @@ class MarzbanClient:
             raise PanelError("update: user not found on panel after update")
         return got
 
+    @_locked_backend
     def renew_user(self, username, months):
         """Renew: new expiry = old expiry + 30/60/90 days; the user is
         RENAMED to the new date (the name encodes the expiry) and the
@@ -1889,6 +1962,7 @@ class MarzbanClient:
             rec = self.update_user(new_name, status="disabled")
         return rec, new_name
 
+    @_locked_backend
     def swap_user(self, username):
         """Swap: DELETE the old user first, then create a fresh one with
         the SAME name / expiry / GB but a fresh random password (the
@@ -1909,13 +1983,16 @@ class MarzbanClient:
             rec = self.update_user(username, status="disabled")
         return rec
 
+    @_locked_backend
     def toggle_user(self, username, enable):
         return self.update_user(username,
                                 status="active" if enable else "disabled")
 
+    @_locked_backend
     def set_gb_user(self, username, total_gb_bytes):
         return self.update_user(username, data_limit=int(total_gb_bytes))
 
+    @_locked_backend
     def edit_user(self, username, gb_bytes=None, new_date=None,
                   new_name=None, new_time=None, new_full_name=None):
         """Edit GB limit and/or expiry date (v3). A date change RENAMES
@@ -1970,6 +2047,7 @@ class MarzbanClient:
             return rec, username
         return cur, username
 
+    @_locked_backend
     def delete_user(self, username):
         r = self._request("DELETE", "/api/user/" + urllib.parse.quote(username))
         if r.status_code == 404:
