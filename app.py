@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.93"
+APP_VERSION = "6.2.94"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -14269,7 +14269,7 @@ def api_bulk_add_key(server_id):
         created_keys.append({"name": name, "link": link,
                              "protocol": protocol})
     HEALTH_CACHE.pop(server_id, None)
-    _audit("key_created", "Bulk create: %d keys on %s" % (len(created_keys), server["name"]), server_id=server_id)
+    _audit("key_created", "Bulk create: %d keys on %s: %s" % (len(created_keys), server["name"], ", ".join(k["name"] for k in created_keys)), server_id=server_id)
     return jsonify({"ok": True, "created": created_keys,
                     "created_count": len(created_keys),
                     "expiry": exp_date.isoformat(),
@@ -14400,7 +14400,7 @@ def api_bulk_delete_key(server_id):
             failed.append({"name": name, "error": str(exc)[:120]})
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # v6.1.2: keep dashboard sections from resurrecting deleted rows
-    _audit("key_deleted", "Bulk delete on %s: %d deleted, %d failed" % (server["name"], len(deleted), len(failed)), server_id=server_id)
+    _audit("key_deleted", "Bulk delete on %s: %d deleted [%s], %d failed [%s]" % (server["name"], len(deleted), ", ".join(deleted), len(failed), ", ".join(f["name"] for f in failed)), server_id=server_id)
     return jsonify({"ok": True, "deleted": deleted, "failed": failed})
 
 
@@ -14470,7 +14470,7 @@ def api_bulk_renew_key(server_id):
             failed.append({"name": name, "error": str(exc)[:120]})
     HEALTH_CACHE.pop(server_id, None)
     invalidate_overview()  # renewed keys leave the expiring lists
-    _audit("key_renewed", "Bulk renew on %s: %d renewed, %d failed" % (server["name"], len(renewed), len(failed)), server_id=server_id)
+    _audit("key_renewed", "Bulk renew on %s: %d renewed [%s], %d failed [%s]" % (server["name"], len(renewed), ", ".join("%s->%s" % (r["old_name"], r["name"]) for r in renewed), len(failed), ", ".join(f["name"] for f in failed)), server_id=server_id)
     return jsonify({"ok": True, "renewed": renewed, "failed": failed})
 
 
