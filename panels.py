@@ -36,8 +36,14 @@ MM = timezone(timedelta(hours=6, minutes=30))
 GB_BYTES = {
     400: 429496729600,
     500: 536870912000,
-    1000: 1099511627776,
-    1500: 1649267441664,
+    # v6.2.96: every tier is exactly its GB in GiB (GB *
+    # 1073741824) — display divides by 1073741824 everywhere.
+    # 1000 was 1024 GiB and 1500 was 1536 GiB, so those keys
+    # displayed 1024.0 / 1536.0 GB. Keys already issued at the
+    # old values keep displaying that until edited; only
+    # new/edited limits use these.
+    1000: 1073741824000,
+    1500: 1610612736000,
 }
 MONTHS_GB = {1: 400, 2: 1000, 3: 1500}
 
@@ -1027,6 +1033,34 @@ class XuiClient:
         if not changes:
             return cur, email
         got = self.update_merged_client(email, **changes)
+        # v6.2.96: Edit NEVER changes the password / UUID and
+        # never resets used traffic. The in-place per-inbound
+        # update above only touches email/expiryTime/totalGB, so
+        # both credentials ride along in the raw record; verify
+        # that here and repair in place if a panel rewrote one,
+        # instead of silently handing back a changed key.
+        _pw = cur.get("password") or ""
+        _uuid = cur.get("uuid") or ""
+        if has_ol and _pw and (got.get("password") or "") != _pw:
+            ol = self.detect_inbounds()["outline"]
+            if ol is not None:
+                self._update_inbound_client(
+                    ol["id"], target, {"password": _pw})
+            got = self.get_merged_client(target) or got
+            if (got.get("password") or "") != _pw:
+                raise PanelError(
+                    "edit: password changed on panel and could "
+                    "not be restored")
+        if has_vl and _uuid and (got.get("uuid") or "") != _uuid:
+            for inb_id in (got.get("vless") or {}).get(
+                    "inbounds", []):
+                self._update_inbound_client(
+                    inb_id, target, {"id": _uuid})
+            got = self.get_merged_client(target) or got
+            if (got.get("uuid") or "") != _uuid:
+                raise PanelError(
+                    "edit: VLESS UUID changed on panel and could "
+                    "not be restored")
         return got, target
 
     @_locked_backend
@@ -1058,7 +1092,9 @@ class XuiClient:
 
     @_locked_backend
     def create_merged_client(self, name, total_gb_bytes, expiry_ms,
-                             want_outline=True, want_vless=True):
+                             want_outline=True, want_vless=True,
+                             password=None, uuid_value=None,
+                             method=None):
         """v6.2.86: create the wanted side(s) in ONE clients/add
         call with every inboundId at once. The old move flow added
         the Outline side first and the VLESS side second under the
@@ -1090,8 +1126,18 @@ class XuiClient:
         client = {"email": name, "totalGB": total_gb_bytes,
                   "expiryTime": expiry_ms, "enable": True,
                   "limitIp": 0}
+        # v6.2.96: a Change Server carries the SAME password /
+        # UUID to the target — only the domain differs. When the
+        # caller passes the source credentials they go in the add
+        # payload explicitly; the verify below repairs in place
+        # if the panel generated its own anyway, and raises (the
+        # caller rolls the target back) if they still differ.
+        if password:
+            client["password"] = password
+        if method:
+            client["method"] = method
         if vl:
-            client["id"] = str(uuid.uuid4())
+            client["id"] = str(uuid_value or uuid.uuid4())
             client["security"] = "auto"
         r = self._request(
             "POST", "/panel/api/clients/add",
@@ -1114,6 +1160,25 @@ class XuiClient:
         if missing:
             raise PanelError("create merged: %s side missing on "
                              "panel after add" % "/".join(missing))
+        if password and ol and \
+                (rec.get("password") or "") != password:
+            self._update_inbound_client(
+                ol["id"], name, {"password": password})
+            rec = self.get_merged_client(name, refresh=True) or rec
+            if (rec.get("password") or "") != password:
+                raise PanelError(
+                    "create merged: target password does not match "
+                    "the source password")
+        if uuid_value and vl and \
+                (rec.get("uuid") or "") != str(uuid_value):
+            for v in vl:
+                self._update_inbound_client(
+                    v["id"], name, {"id": str(uuid_value)})
+            rec = self.get_merged_client(name, refresh=True) or rec
+            if (rec.get("uuid") or "") != str(uuid_value):
+                raise PanelError(
+                    "create merged: target UUID does not match "
+                    "the source UUID")
         return rec, sides
 
     def get_vless_client(self, email):
@@ -1144,14 +1209,18 @@ class XuiClient:
                 "limitIp": 0, "security": "auto"}
 
     @_locked_backend
-    def create_vless_client(self, name, total_gb_bytes, expiry_ms):
+    def create_vless_client(self, name, total_gb_bytes, expiry_ms,
+                            uuid_value=None):
         """Create one UUID on EVERY vless inbound (one add call with all
         ids, then verify per inbound and add individually to any that
-        missed it). Returns the merged record."""
+        missed it). Returns the merged record. v6.2.96: uuid_value
+        carries the source key's UUID on a Change Server (same key,
+        only the domain differs); the read-back verify below already
+        raises when the stored UUID is not the one sent."""
         vl = self.detect_inbounds()["vless"]
         if not vl:
             raise PanelError("no VLESS inbound on this server")
-        new_uuid = str(uuid.uuid4())
+        new_uuid = str(uuid_value or uuid.uuid4())
         payload = {"client": self._vless_payload(name, new_uuid,
                                                  total_gb_bytes, expiry_ms),
                    "inboundIds": [v["id"] for v in vl]}
@@ -1294,6 +1363,15 @@ class XuiClient:
         if not changes:
             return cur, email
         rec = self.update_vless_client(email, **changes)
+        # v6.2.96: Edit never changes the UUID (see
+        # edit_merged_client) — verify, repair in place, else raise.
+        _uuid = cur.get("uuid") or ""
+        if _uuid and (rec.get("uuid") or "") != _uuid:
+            rec = self.update_vless_client(target, id=_uuid)
+            if (rec.get("uuid") or "") != _uuid:
+                raise PanelError(
+                    "edit vless: UUID changed on panel and could "
+                    "not be restored")
         return rec, target
 
     @_locked_backend
@@ -1408,14 +1486,25 @@ class XuiClient:
         }
 
     @_locked_backend
-    def create_client(self, name, total_gb_bytes, expiry_ms):
+    def create_client(self, name, total_gb_bytes, expiry_ms,
+                      password=None, method=None):
         """Create on the detected Outline inbound, then GET it back to
-        read the password."""
+        read the password. v6.2.96: an explicit password (a Change
+        Server carrying the source key's password — only the domain
+        differs) is sent in the add payload and verified on the
+        read-back; a panel-generated substitute is repaired in
+        place, and a still-mismatched password raises so the caller
+        rolls back instead of handing out a different key."""
         ol = self.detect_inbounds()["outline"]
         if ol is None:
             raise PanelError("no Outline/shadowsocks inbound on this server")
-        payload = {"client": {"email": name, "totalGB": total_gb_bytes,
-                              "expiryTime": expiry_ms, "enable": True},
+        _client = {"email": name, "totalGB": total_gb_bytes,
+                   "expiryTime": expiry_ms, "enable": True}
+        if password:
+            _client["password"] = password
+        if method:
+            _client["method"] = method
+        payload = {"client": _client,
                    "inboundIds": [ol["id"]]}
         r = self._request("POST", "/panel/api/clients/add",
                           json=payload,
@@ -1434,6 +1523,18 @@ class XuiClient:
         settings = _as_dict(obj.get("settings"))
         for c in settings.get("clients", []) or []:
             if c.get("email") == name:
+                if password and (c.get("password") or "") != password:
+                    # The panel generated its own — put the source
+                    # password back in place and re-read.
+                    self._update_inbound_client(
+                        ol["id"], name, {"password": password})
+                    got = self.get_client(name)
+                    if not got or \
+                            (got.get("password") or "") != password:
+                        raise PanelError(
+                            "create: target password does not match "
+                            "the source password")
+                    return got
                 expiry_ms2 = c.get("expiryTime") or 0
                 return {
                     "name": name,
@@ -1650,6 +1751,15 @@ class XuiClient:
         if not changes:
             return cur, email
         rec = self.update_client(email, **changes)
+        # v6.2.96: Edit never changes the password (see
+        # edit_merged_client) — verify, repair in place, else raise.
+        _pw = cur.get("password") or ""
+        if _pw and (rec.get("password") or "") != _pw:
+            rec = self.update_client(target, password=_pw)
+            if (rec.get("password") or "") != _pw:
+                raise PanelError(
+                    "edit: password changed on panel and could "
+                    "not be restored")
         return rec, target
 
     @_locked_backend
@@ -1669,6 +1779,83 @@ class XuiClient:
                              expect_present=False) is not None:
             raise PanelError("delete: client still on panel after delete")
         return True
+
+    @_locked_backend
+    def reset_traffic_client(self, email):
+        """v6.2.96: GB Reset — zero the used-traffic counter only.
+        Limit / expiry / password / name are untouched. The
+        clients-API reset (POST /panel/api/clients/resetTraffic/
+        {email}) zeroes the shared counter across every attached
+        inbound; older panels expose only the per-inbound form
+        (POST /panel/api/inbounds/{id}/resetClientTraffic/{email}),
+        tried as the fallback for every inbound holding the key.
+        The reset can re-enable a depleted client, so a key that
+        was disabled beforehand is disabled again afterwards —
+        Reset changes the counter, nothing else. Verifies used
+        reads back 0; raises otherwise. Returns the merged record."""
+        cur, has_ol, has_vl = self._merged_sides(email)
+        was_enabled = bool(cur.get("enable", True))
+        ok = False
+        r = self._request(
+            "POST", "/panel/api/clients/resetTraffic/" +
+            urllib.parse.quote(email))
+        try:
+            ok = bool(r.json().get("success"))
+        except Exception:
+            ok = False
+        if not ok:
+            inbounds = self.detect_inbounds()
+            ids = []
+            if has_ol and inbounds.get("outline"):
+                ids.append(inbounds["outline"]["id"])
+            if has_vl:
+                ids.extend((cur.get("vless") or {}).get(
+                    "inbounds", []))
+            if not ids:
+                raise PanelError(
+                    "gb reset: no inbound holds %s" % email)
+            for inb_id in ids:
+                r2 = self._request(
+                    "POST",
+                    "/panel/api/inbounds/%s/resetClientTraffic/%s"
+                    % (inb_id, urllib.parse.quote(email)))
+                try:
+                    res2 = r2.json()
+                except Exception:
+                    res2 = {}
+                if not res2.get("success"):
+                    raise PanelError(
+                        "gb reset failed: %s"
+                        % res2.get("msg", r2.text[:200]))
+        self._drop_inbounds_cache()
+        got = verify_with_retry(
+            lambda: self.get_merged_client(email, refresh=True))
+        if not got:
+            raise PanelError(
+                "gb reset: client not found on panel after reset")
+        if (got.get("used") or 0) != 0:
+            raise PanelError(
+                "gb reset: used traffic did not read back 0")
+        if not was_enabled and got.get("enable", True):
+            got = self.toggle_merged_client(email, False)
+        return got
+
+    @_locked_backend
+    def reset_traffic_vless_client(self, email):
+        """v6.2.96: GB Reset for a VLESS key — the traffic counter
+        is shared per email, so this is the same reset as the
+        Outline one; it only refuses when the key has no VLESS
+        side. Returns the VLESS record."""
+        cur = self.get_vless_client(email)
+        if not cur:
+            raise PanelError(
+                "gb reset vless: client not found: %s" % email)
+        self.reset_traffic_client(email)
+        got = self.get_vless_client(email)
+        if not got or (got.get("used") or 0) != 0:
+            raise PanelError(
+                "gb reset vless: used traffic did not read back 0")
+        return got
 
     def build_link(self, client):
         method = client.get("method") or "chacha20-ietf-poly1305"
@@ -2061,48 +2248,73 @@ class MarzbanClient:
 
     @_locked_backend
     def edit_user(self, username, gb_bytes=None, new_date=None,
-                  new_name=None, new_time=None, new_full_name=None):
+                  new_name=None, new_time=None, new_full_name=None,
+                  preserve_used_bytes=None, intended_limit_bytes=None):
         """Edit GB limit and/or expiry date (v3). A date change RENAMES
         the user — Marzban PUT ignores username, so rename = DELETE +
-        RECREATE with the new name (same pattern as renew_user; the fresh
-        user starts with used=0). A GB-only change is a plain PUT and
-        keeps the name, password and used traffic. v6.2.4: a customer
-        NAME change renames too — with the SAME password, so the old
-        link still connects; a date-only rename keeps the old behaviour
-        (fresh password — the panel shows the new link, as before).
+        RECREATE with the new name. A GB-only / time-only change is a
+        plain PUT and keeps the name, password and used traffic.
+
+        v6.2.96 (user rule): Edit NEVER changes the password and
+        NEVER resets used GB — preset or custom, name change or
+        date-only. Every rename recreates with the SAME password
+        explicitly (create_user verifies it). Marzban's modify API
+        has no used_traffic field, so a recreated user would start
+        at used=0; instead the backend limit is set to the
+        REMAINING bytes (intended limit - lifetime used) and the
+        caller records the carried used / intended limit panel-side
+        (key_carried, the same lifetime-display pattern a move
+        uses), so the card still shows used / intended and the
+        backend enforces exactly the remainder. preserve_used_bytes
+        is the key's LIFETIME used (previous carried + live used);
+        intended_limit_bytes is the final intended limit (the new
+        GB, or the original limit when GB is untouched). Both
+        default from the live record. The returned record carries
+        _edit_used_preserved / _edit_intended_limit /
+        _edit_backend_limit so the caller can record the carry;
+        its "limit" is the BACKEND limit and "used" the live used.
         Returns (new_record, new_name)."""
         cur = self.get_user(username)
         if not cur:
             raise PanelError("edit: user not found: %s" % username)
-        _base, _parsed_date = parse_name_date(username)
         target, new_expiry, changed = _edit_target_and_expiry(
             cur, username, new_date, new_name, new_time, new_full_name,
             marzban=True)
-        # v6.2.4: a customer NAME change renames with the SAME password
-        # (the old link still connects); a date-only rename keeps the
-        # old behaviour (fresh password — the panel shows the new link).
-        if new_full_name is not None:
-            base_changed = (parse_name_date(new_full_name)[0] != _base)
-        elif new_name is not None:
-            base_changed = (new_name.strip() != _base)
-        else:
-            base_changed = False
         if target != username:
             new_exp = (new_expiry if new_expiry is not None
                        else (cur["expiry"] or 0))
-            new_limit = (int(gb_bytes) if gb_bytes is not None
-                         else (cur["limit"] or 0))
+            intended = (int(intended_limit_bytes)
+                        if intended_limit_bytes is not None
+                        else int(gb_bytes) if gb_bytes is not None
+                        else (cur["limit"] or 0))
+            used_total = (int(preserve_used_bytes)
+                          if preserve_used_bytes is not None
+                          else int(cur.get("used") or 0))
+            if intended:
+                # Remaining bytes; floor at 1 so an over-limit key
+                # never recreates as UNLIMITED (0 = no cap).
+                backend_limit = max(intended - used_total, 1)
+            else:
+                backend_limit = 0  # unlimited stays unlimited
             was_enabled = bool(cur.get("enable", True))
-            keep_pw = cur.get("password") if base_changed else None
+            keep_pw = cur.get("password") or None
             self.delete_user(username)
             try:
-                rec = self.create_user(target, new_limit, new_exp,
+                rec = self.create_user(target, backend_limit, new_exp,
                                        password=keep_pw)
             except Exception:
                 raise PanelError("edit: old key deleted but recreate failed — "
                                  "recreate %s manually on the panel" % target)
+            if keep_pw and (rec.get("password") or "") != keep_pw:
+                raise PanelError(
+                    "edit: password changed on panel and could "
+                    "not be restored")
             if not was_enabled:
                 rec = self.update_user(target, status="disabled")
+            rec = dict(rec)
+            rec["_edit_used_preserved"] = used_total
+            rec["_edit_intended_limit"] = intended
+            rec["_edit_backend_limit"] = backend_limit
             return rec, target
         put = {}
         if gb_bytes is not None:
@@ -2110,9 +2322,37 @@ class MarzbanClient:
         if changed:
             put["expire"] = new_expiry
         if put:
+            # Plain PUT: used traffic and password stay exactly as
+            # they are (update_user carries the password, v6.2.95).
             rec = self.update_user(username, **put)
             return rec, username
         return cur, username
+
+    @_locked_backend
+    def reset_user_traffic(self, username):
+        """v6.2.96: GB Reset — POST /api/user/{username}/reset zeroes
+        used_traffic only; limit / expiry / password / name are
+        untouched. A disabled user is disabled again afterwards if
+        the reset re-activated it. Verifies used reads back 0."""
+        cur = self.get_user(username)
+        if not cur:
+            raise PanelError("gb reset: user not found: %s" % username)
+        was_enabled = bool(cur.get("enable", True))
+        r = self._request(
+            "POST", "/api/user/" + urllib.parse.quote(username) +
+            "/reset")
+        if r.status_code >= 400:
+            raise PanelError("gb reset failed: %s" % r.text[:200])
+        got = verify_with_retry(lambda: self.get_user(username))
+        if not got:
+            raise PanelError(
+                "gb reset: user not found on panel after reset")
+        if (got.get("used") or 0) != 0:
+            raise PanelError(
+                "gb reset: used traffic did not read back 0")
+        if not was_enabled and got.get("enable", True):
+            got = self.update_user(username, status="disabled")
+        return got
 
     @_locked_backend
     def delete_user(self, username):
