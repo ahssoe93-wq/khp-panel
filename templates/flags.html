@@ -1,7 +1,7 @@
 {# Inline SVG country flags (v3) — drawn shapes, NO emoji font needed.
    Emoji flags (🇸🇬🇹🇭🇯🇵) render as plain "SG"/"TH"/"JP" letters on the
    user's phone, so flags are real graphics now. viewBox 60x40 (3:2).
-   The same three SVGs live in static/app.js flagSVG() — keep them in sync. #}
+   The same SVGs live in static/app.js flagSVG() — keep them in sync. #}
 {% macro flag(country) -%}
 {% set c = (country or '').lower() %}
 {% if c == 'singapore' or c == 'sg' %}
@@ -10,6 +10,8 @@
 <svg class="flag-svg" viewBox="0 0 60 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect width="60" height="40" fill="#ef3340"/><rect y="6.7" width="60" height="6.6" fill="#fff"/><rect y="13.3" width="60" height="13.4" fill="#241d4f"/><rect y="26.7" width="60" height="6.6" fill="#fff"/></svg>
 {% elif c == 'japan' or c == 'jp' %}
 <svg class="flag-svg" viewBox="0 0 60 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect width="60" height="40" fill="#fff"/><circle cx="30" cy="20" r="12" fill="#bc002d"/></svg>
+{% elif c == 'us' or c == 'usa' or c == 'united states' or c == 'united states of america' %}
+<svg class="flag-svg" viewBox="0 0 60 40" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect y="0.00" width="60" height="3.13" fill="#b22234"/><rect y="3.08" width="60" height="3.13" fill="#fff"/><rect y="6.15" width="60" height="3.13" fill="#b22234"/><rect y="9.23" width="60" height="3.13" fill="#fff"/><rect y="12.31" width="60" height="3.13" fill="#b22234"/><rect y="15.38" width="60" height="3.13" fill="#fff"/><rect y="18.46" width="60" height="3.13" fill="#b22234"/><rect y="21.54" width="60" height="3.13" fill="#fff"/><rect y="24.62" width="60" height="3.13" fill="#b22234"/><rect y="27.69" width="60" height="3.13" fill="#fff"/><rect y="30.77" width="60" height="3.13" fill="#b22234"/><rect y="33.85" width="60" height="3.13" fill="#fff"/><rect y="36.92" width="60" height="3.13" fill="#b22234"/><rect width="24" height="21.54" fill="#3c3b6e"/><circle cx="3.0" cy="3.4" r="1.05" fill="#fff"/><circle cx="7.5" cy="3.4" r="1.05" fill="#fff"/><circle cx="12.0" cy="3.4" r="1.05" fill="#fff"/><circle cx="16.5" cy="3.4" r="1.05" fill="#fff"/><circle cx="21.0" cy="3.4" r="1.05" fill="#fff"/><circle cx="3.0" cy="8.0" r="1.05" fill="#fff"/><circle cx="7.5" cy="8.0" r="1.05" fill="#fff"/><circle cx="12.0" cy="8.0" r="1.05" fill="#fff"/><circle cx="16.5" cy="8.0" r="1.05" fill="#fff"/><circle cx="21.0" cy="8.0" r="1.05" fill="#fff"/><circle cx="3.0" cy="12.6" r="1.05" fill="#fff"/><circle cx="7.5" cy="12.6" r="1.05" fill="#fff"/><circle cx="12.0" cy="12.6" r="1.05" fill="#fff"/><circle cx="16.5" cy="12.6" r="1.05" fill="#fff"/><circle cx="21.0" cy="12.6" r="1.05" fill="#fff"/><circle cx="3.0" cy="17.2" r="1.05" fill="#fff"/><circle cx="7.5" cy="17.2" r="1.05" fill="#fff"/><circle cx="12.0" cy="17.2" r="1.05" fill="#fff"/><circle cx="16.5" cy="17.2" r="1.05" fill="#fff"/><circle cx="21.0" cy="17.2" r="1.05" fill="#fff"/></svg>
 {% else %}
 {{ (country or '??')[:2].upper() }}
 {% endif %}
