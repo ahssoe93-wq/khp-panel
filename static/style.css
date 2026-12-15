@@ -1886,12 +1886,13 @@ button, .nav-pill, .sale-badge,
   .findbox.find-key .findbox-head { font-size: 16px; }
 }
 /* v6.2.22 W2: change server + moved keys */
-/* Item 2 — Change Server: full-width BLUE button, ROW 4 under the
-   3-row .actions grid (same blue as the key-name box, #2563EB, white
-   text). Hidden with the grid when the card is collapsed, so the
-   collapsed card still ends after the usage bar + Show strip. */
+/* Item 2 — Change Server: full-width button, ROW 4 under the
+   3-row .actions grid. v6.2.96 (item 9): TEAL #0D9488, white
+   text (was blue). Hidden with the grid when the card is
+   collapsed, so the collapsed card still ends after the usage
+   bar + Show strip. */
 .move-btn { display: block; width: 100%; margin-top: 8px; padding: 10px 6px;
-  font-size: 15px; font-weight: 800; color: #fff; background: #2563EB;
+  font-size: 15px; font-weight: 800; color: #fff; background: #0D9488;
   border: 0; border-radius: 10px; cursor: pointer; }
 .card.client.collapsed .move-btn { display: none; }
 /* The picker drops in under the button: a bordered panel with one
@@ -3033,4 +3034,62 @@ h2.sec-reminder { color: #0b1220; background: #BFFF00; }
   color: #6b7280; }
 .rem-tomorrow { font-size: 13px; color: var(--muted);
   margin: 8px 2px 2px; }
-  border-color: #BFFF00; font-weight: 800; }
+
+/* ---- v6.2.96 frontend ---- */
+/* (12) Gemini dashboard tiles: solid colour, white outline icon,
+   white title, white count pill with a black number. One rule
+   set for owner tiles AND admin TOTAL tiles, every user. The
+   title may wrap (never overflow) so CREDIT KEYS - money + pill
+   fits a ~390px phone. */
+h2.sec.gem-tile { display: flex; align-items: center; gap: 8px;
+  color: #fff; letter-spacing: 0.3px; }
+h2.sec.gem-tile .gem-ico { flex: none; display: inline-flex;
+  width: 22px; height: 22px; color: #fff; }
+h2.sec.gem-tile .gem-ico svg { width: 100%; height: 100%; display: block; }
+h2.sec.gem-tile .gem-title { flex: 1 1 auto; min-width: 0;
+  white-space: normal; overflow: visible; text-overflow: clip;
+  overflow-wrap: break-word; line-height: 1.2; }
+h2.sec.gem-tile .sold-title-wrap { flex: 1 1 auto; min-width: 0; }
+h2.sec.gem-tile .gem-pill { flex: none; margin-left: auto;
+  background: #fff; color: #000; font-size: 13px; font-weight: 800;
+  border-radius: 999px; padding: 2px 10px; line-height: 1.35; }
+h2.sec-credit.gem-tile { background: #7C3AED; }   /* purple */
+h2.sec-check.gem-tile { background: #2563EB; }    /* blue */
+h2.sec-moved.gem-tile { background: #0F766E; }    /* teal */
+h2.sec-exp3.gem-tile { background: #9A3412; }     /* dark orange */
+h2.sec-reminder.gem-tile { background: #16A34A; } /* green */
+h2.sec-lowgb.gem-tile { background: #F97316; }    /* orange */
+h2.sec-expired.gem-tile { background: #DC2626; }  /* red */
+@media (max-width: 560px) {
+  h2.sec.gem-tile { font-size: 15px; padding: 10px; gap: 7px; }
+  h2.sec.gem-tile .gem-ico { width: 20px; height: 20px; }
+  h2.sec-credit.gem-tile { font-size: 14px; }
+}
+/* (6) Moved grace old key: orange Moved badge (tap = jump to the
+   key on its new server) + countdown bar. */
+.pill-moved-grace { background: #F97316; color: #fff; font-size: 12px;
+  font-weight: 800; padding: 3px 9px; border-radius: 12px;
+  white-space: nowrap; cursor: pointer; text-align: center; }
+.client .cc-status .pill-moved-grace,
+.badges .pill-moved-grace, .badges.compact .pill-moved-grace {
+  width: 84px; box-sizing: border-box; flex: none; }
+.card.client.frame-moved-old { border-color: #F97316;
+  box-shadow: 0 0 10px rgba(249, 115, 22, 0.25); }
+.grace-count { grid-column: 1 / -1; display: flex; align-items: center;
+  gap: 8px; margin-top: 6px; font-size: 12px; font-weight: 800;
+  color: #F97316; }
+.grace-bar { flex: 1 1 auto; min-width: 0; height: 5px;
+  border-radius: 999px; background: rgba(249, 115, 22, 0.25);
+  overflow: hidden; }
+.grace-bar > i { display: block; height: 100%; background: #F97316;
+  border-radius: 999px; }
+.grace-count span { flex: none; white-space: nowrap; }
+/* (8) Arrived key: teal frame + teal From <CC> badge. */
+.card.client.frame-from { border-color: #14B8A6;
+  box-shadow: 0 0 10px rgba(20, 184, 166, 0.28); }
+.pill-from { background: #0F766E; color: #fff; font-size: 12px;
+  font-weight: 800; padding: 3px 9px; border-radius: 12px;
+  white-space: nowrap; text-align: center; }
+.client .cc-life .pill-from,
+.badges .pill-from, .badges.compact .pill-from {
+  width: 84px; box-sizing: border-box; flex: none; }
