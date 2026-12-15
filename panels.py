@@ -1886,13 +1886,50 @@ class MarzbanClient:
             return None
         return self.url.rstrip("/") + path
 
+    def _put_password(self, name, user_pw):
+        """PUT the explicit Shadowsocks password so the running Xray
+        core applies it (auto-generated passwords are NOT applied)."""
+        put = {"proxies": {"shadowsocks": {"password": user_pw}},
+               "status": "active"}
+        r = self._request("PUT", "/api/user/" + urllib.parse.quote(name),
+                          json=put)
+        if r.status_code >= 400:
+            raise PanelError("password PUT failed: %s" % r.text[:200])
+
+    def _probe_password(self, user_pw):
+        """v6.2.95: test-connect this server's share address with the
+        given password (ssprobe, same probe Key Doctor uses).
+        Returns True (core accepts), False (auth failed — DB/core
+        password desync), or None (inconclusive: probe unavailable,
+        timeout, connect error — never block a create on that)."""
+        try:
+            import ssprobe
+        except Exception:
+            return None
+        try:
+            res = ssprobe.probe("chacha20-ietf-poly1305", user_pw,
+                                self.share_host, self.share_port,
+                                timeout=10)
+        except Exception:
+            return None
+        if res.get("ok"):
+            return True
+        if res.get("error") == "auth failed":
+            return False
+        return None
+
     @_locked_backend
     def create_user(self, name, total_gb_bytes, expire_unix, password=None):
         """Create + PUT explicit password (auto-generated passwords are NOT
         applied to the running Xray core) + GET back for the stored password.
         v6.2.4: an explicit password may be passed (an Edit rename keeps
         the old password so the old link still connects); otherwise a
-        fresh 16-char password is generated."""
+        fresh 16-char password is generated.
+        v6.2.95 (KaungHtetKhant, 2026-12-15): the stored password is
+        verified against the one sent, and the key is probe-connected
+        before success is reported. On auth failure the explicit
+        password is re-PUT once and re-probed; still failing raises
+        instead of silently handing out a dead key."""
         alphabet = string.ascii_lowercase + string.digits
         user_pw = password or "".join(secrets.choice(alphabet) for _ in range(16))
         payload = {"username": name,
@@ -1904,15 +1941,27 @@ class MarzbanClient:
         if r.status_code >= 400:
             raise PanelError("create failed: %s" % r.text[:200])
         # hard-won lesson: PUT the explicit password so the core applies it
-        put = {"proxies": {"shadowsocks": {"password": user_pw}},
-               "status": "active"}
-        r2 = self._request("PUT", "/api/user/" + urllib.parse.quote(name),
-                           json=put)
-        if r2.status_code >= 400:
-            raise PanelError("create: password PUT failed: %s" % r2.text[:200])
+        self._put_password(name, user_pw)
         got = self.get_user(name)
         if not got:
             raise PanelError("create: user not found on panel after add")
+        if got.get("password") != user_pw:
+            # DB stored something else — re-apply once, then verify.
+            self._put_password(name, user_pw)
+            got = self.get_user(name)
+            if not got or got.get("password") != user_pw:
+                raise PanelError(
+                    "create: stored password does not match sent password")
+        if self._probe_password(user_pw) is False:
+            # Core does not accept the DB password (desync). Re-apply
+            # the explicit password once and re-probe before failing.
+            self._put_password(name, user_pw)
+            time.sleep(1)
+            if self._probe_password(user_pw) is False:
+                raise PanelError(
+                    "create: key does not connect after password re-apply "
+                    "(core password desync) — key NOT handed out")
+            got = self.get_user(name) or got
         return got
 
     @_locked_backend
@@ -1923,6 +1972,18 @@ class MarzbanClient:
         NOTE: the first parameter is named old_username (not username)
         because renew passes username=<new name> as a field — passing
         both positionally and as a keyword raises TypeError."""
+        # v6.2.95: a partial PUT without proxies can leave the core
+        # holding a stale/auto password while the DB shows active.
+        # Always carry the current explicit password in the PUT and
+        # verify it is unchanged afterwards.
+        keep_pw = None
+        if "proxies" not in fields:
+            cur = self.get_user(old_username)
+            if cur and cur.get("password"):
+                keep_pw = cur["password"]
+                fields = dict(fields)
+                fields["proxies"] = {
+                    "shadowsocks": {"password": keep_pw}}
         r = self._request("PUT", "/api/user/" + urllib.parse.quote(old_username),
                           json=fields)
         if r.status_code >= 400:
@@ -1931,6 +1992,12 @@ class MarzbanClient:
         got = verify_with_retry(lambda: self.get_user(new_name))
         if not got:
             raise PanelError("update: user not found on panel after update")
+        if keep_pw and got.get("password") != keep_pw:
+            self._put_password(new_name, keep_pw)
+            got = self.get_user(new_name)
+            if not got or got.get("password") != keep_pw:
+                raise PanelError(
+                    "update: stored password changed unexpectedly")
         return got
 
     @_locked_backend
