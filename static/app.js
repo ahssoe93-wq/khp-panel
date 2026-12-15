@@ -678,7 +678,7 @@ function persistTabCache() {
     sessionStorage.setItem('khp_nav_cache_v3', json);
   } catch (e) { /* ignore */ }
 }
-const COUNTRY_ORDER = ['Singapore', 'Japan', 'Thailand'];
+const COUNTRY_ORDER = ['Singapore', 'Japan', 'Thailand', 'United States'];
 /* Inline SVG country flags (v3) — drawn shapes, NO emoji font needed.
    Emoji flags rendered as plain "SG"/"TH"/"JP" letters on the user's
    phone, so flags are real graphics now. Same three SVGs as in
@@ -712,17 +712,37 @@ function flagSVG(country) {
     return open + '<rect width="60" height="40" fill="#fff"/>' +
       '<circle cx="30" cy="20" r="12" fill="#bc002d"/></svg>';
   }
+  if (c === 'us' || c === 'usa' || c === 'united states' ||
+      c === 'united states of america') {
+    // v6.2.96: US flag — 13 red/white stripes, blue canton with
+    // simplified white stars (dots at flag size). Same drawing as
+    // templates/flags.html — keep them in sync.
+    let stripes = '';
+    for (let i = 0; i < 13; i++) {
+      stripes += '<rect y="' + (i * 40 / 13).toFixed(2) + '" width="60" height="' +
+        (40 / 13 + 0.05).toFixed(2) + '" fill="' + (i % 2 ? '#fff' : '#b22234') + '"/>';
+    }
+    let stars = '';
+    for (let r = 0; r < 4; r++) for (let q = 0; q < 5; q++) {
+      stars += '<circle cx="' + (3 + q * 4.5) + '" cy="' + (3.4 + r * 4.6) +
+        '" r="1.05" fill="#fff"/>';
+    }
+    return open + stripes + '<rect width="24" height="21.54" fill="#3c3b6e"/>' +
+      stars + '</svg>';
+  }
   return (country || '??').slice(0, 2).toUpperCase();
 }
 function flagFor(country) { return flagSVG(country); }
 // Display name for a country value: live DB stores codes (SG/JP/TH).
 function countryName(c) {
-  const m = {sg: 'Singapore', jp: 'Japan', th: 'Thailand'};
+  const m = {sg: 'Singapore', jp: 'Japan', th: 'Thailand', us: 'United States',
+    usa: 'United States', 'united states': 'United States'};
   return m[(c || '').toLowerCase()] || c || 'Other';
 }
 // v6.2.93 (user 2026-12-14): short code only — Thailand->TH.
 function countryCode(c) {
-  const m = {singapore: 'SG', japan: 'JP', thailand: 'TH'};
+  const m = {singapore: 'SG', japan: 'JP', thailand: 'TH',
+    'united states': 'US', usa: 'US', us: 'US'};
   const v = (c || '').trim();
   return m[v.toLowerCase()] || v.toUpperCase();
 }
@@ -5245,15 +5265,34 @@ function toggleGroup(g) {
    remembered on this device, per owner + section. The header badge
    shows the owner's TRUE total (from /api/key-overview by_owner);
    the list itself is capped at 100 rows with a "See all N" button. */
+/* v6.2.96 (item 12): Gemini-style dashboard tiles — white outline
+   SVG icon + white title + white count pill (black number) on a
+   solid colour, for every user (owner tiles + admin TOTAL tiles).
+   Icons are simple stroke drawings, never emoji. */
+function tileIcon(name) {
+  const paths = {
+    card: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18"/><path d="M7 15h4"/>',
+    key: '<circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3"/><path d="M16.5 6.5l3 3"/><path d="M13.8 9.2l2.2 2.2"/>',
+    moved: '<circle cx="7" cy="17" r="3.5"/><path d="M9.5 14.5 14 10"/><path d="M12 4h8v8"/><path d="M20 4l-6.5 6.5"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
+    bell: '<path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/>',
+    cloud: '<path d="M7 18h10a4 4 0 0 0 .8-7.9A6 6 0 0 0 6.2 12 3.5 3.5 0 0 0 7 18z"/><path d="M12 11v4"/><path d="M12 17.8h.01"/>',
+    crossed: '<circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3"/><path d="M16.5 6.5l3 3"/><path d="M4 4l16 16"/>',
+  };
+  return '<span class="gem-ico" aria-hidden="true"><svg viewBox="0 0 24 24" ' +
+    'fill="none" stroke="currentColor" stroke-width="1.9" ' +
+    'stroke-linecap="round" stroke-linejoin="round">' +
+    (paths[name] || paths.key) + '</svg></span>';
+}
 const SEC_META = {
-  exp3: {title: 'Expiring in 3 days', cls: 'sec-exp3', badge: 'badge-exp',
-         listKey: 'expiring',
+  exp3: {title: 'EXPIRING IN 3 DAYS', cls: 'sec-exp3', badge: 'badge-exp',
+         icon: 'clock', listKey: 'expiring',
          empty: 'Nothing expiring in the next 3 days.', row: expiringRowHtml},
-  lowgb: {title: 'Under 10GB left', cls: 'sec-lowgb', badge: 'badge-lowgb',
-          listKey: 'low_gb',
+  lowgb: {title: 'UNDER 10GB LEFT', cls: 'sec-lowgb', badge: 'badge-lowgb',
+          icon: 'cloud', listKey: 'low_gb',
           empty: 'No keys under 10 GB left.', row: lowGbRowHtml},
-  expired: {title: 'Expired key', cls: 'sec-expired', badge: 'badge-expired',
-            listKey: 'expired',
+  expired: {title: 'EXPIRED KEY', cls: 'sec-expired', badge: 'badge-expired',
+            icon: 'crossed', listKey: 'expired',
             empty: 'No expired keys.', row: expiredRowHtml},
 };
 const SEC_WHICH = ['exp3', 'lowgb', 'expired'];
@@ -5362,8 +5401,10 @@ async function ensureFullSecList(owner, which) {
 }
 function secHeaderHtml(owner, which, title, total) {
   const m = SEC_META[which];
-  const badge = (OVERVIEW_LOADED && total)
-    ? '<span class="' + m.badge + '">' + total + '</span>' : '';
+  // v6.2.96: white count pill INSIDE the tile (black number);
+  // '…' while the overview has not landed, never a fake 0.
+  const badge = '<span class="' + m.badge + ' gem-pill">' +
+    (OVERVIEW_LOADED ? (total || 0) : '…') + '</span>';
   // v6.1.13: NO chevron arrow and NO "tap to show" text beside the
   // bar anymore (user: the arrows are annoying/dizzying — everyone
   // already knows to tap the box to expand it). The whole header is
@@ -5374,8 +5415,8 @@ function secHeaderHtml(owner, which, title, total) {
   // count was in the old version.
   return '<div class="sec-head owner-sec" data-owner="' + esc(owner) + '" data-which="' + which +
     '" onclick="toggleOwnerSection(\'' + esc(owner) + '\', \'' + which + '\')">' +
-    '<h2 class="sec ' + m.cls + '">' + title + '</h2>' +
-    badge + '</div>';
+    '<h2 class="sec ' + m.cls + ' gem-tile">' + tileIcon(m.icon) +
+    '<span class="gem-title">' + title + '</span>' + badge + '</h2></div>';
 }
 function secBodyHtml(owner, which, list, total) {
   const m = SEC_META[which];
@@ -5462,12 +5503,15 @@ function reminderBoxHtml(owner) {
   const o = esc(owner).replace(/'/g, "\\'");
   const total = r.total || 0;
   const unsent = reminderUnsent(owner);
-  const badgeCls = unsent > 0 ? 'rem-badge rem-badge-red'
-    : 'rem-badge rem-badge-green';
-  const badgeText = total ? (unsent + '/' + total) : '0';
+  // v6.2.96 (items 12+13): green REMINDER tile; the white pill
+  // counts UNSENT only — sent rows leave the count (the list
+  // below still shows every row with its checkbox).
+  const badgeText = String(unsent);
+  const remTitle = owner === 'total' ? 'TOTAL REMINDER' : 'REMINDER';
   let html = '<div class="sec-head rem-head" onclick="toggleReminderBox(\'' + o + '\')">' +
-    '<h2 class="sec sec-reminder">ဒီနေ့ Reminder ပို့ရန်</h2>' +
-    '<span class="' + badgeCls + '">' + badgeText + '</span></div>';
+    '<h2 class="sec sec-reminder gem-tile">' + tileIcon('bell') +
+    '<span class="gem-title">' + remTitle + '</span>' +
+    '<span class="rem-badge gem-pill">' + badgeText + '</span></h2></div>';
   if (!REM_OPEN[owner]) return html;
   const marked = new Set(r.marked || []);
   const dparts = (r.date || '').split('-');
@@ -6642,7 +6686,7 @@ function totalSectionsHtml() {
     // the slimmed preview — one source for render + bulk actions.
     const list = secRows('total', which);
     const collapsed = secCollapsed('total', which);
-    const h = secHeaderHtml('total', which, 'Total ' + m.title, total);
+    const h = secHeaderHtml('total', which, 'TOTAL ' + m.title, total);
     const rem = which === 'exp3' ? reminderBoxHtml('total') : '';
     if (collapsed) return h + rem;
     return h + '<div class="owner-sec-list" data-owner="total" data-which="' + which + '">' +
@@ -6724,6 +6768,59 @@ function movedTagHtml(c) {
 // immediately LEFT of the orange Show / Hide button. TG blue
 // #229ED9 for BOTH (his pick), never orange. Facebook keys
 // (channel '' / missing) show NO pill.
+/* v6.2.96 (items 6+8): moved-key grace + arrived-key marks.
+   moved_old = the OLD key kept 24h on the source server after a
+   Change Server ({to_server_id,to_country,delete_at,moved_at});
+   from_country (alias moved_from_country) = a key that arrived
+   from another server. */
+function movedOldOf(c) { return (c && c.moved_old) || null; }
+function fromCountryOf(c) {
+  return (c && (c.from_country || c.moved_from_country)) || '';
+}
+function fromBadgeHtml(c) {
+  const cc = countryCode(fromCountryOf(c));
+  return cc ? '<span class="pill-from">From ' + esc(cc) + '</span>' : '';
+}
+function graceTs(v) {
+  // delete_at / moved_at may arrive as epoch seconds, epoch ms,
+  // a numeric string, or an ISO date string — accept all four.
+  if (v == null || v === '') return 0;
+  if (typeof v === 'number') return v > 1e12 ? v / 1000 : v;
+  const num = Number(v);
+  if (!isNaN(num) && num > 0) return num > 1e12 ? num / 1000 : num;
+  const t = Date.parse(v);
+  return isNaN(t) ? 0 : t / 1000;
+}
+function movedGraceBadgeHtml(c) {
+  const m = movedOldOf(c);
+  if (!m) return '';
+  const n = esc(c.name).replace(/'/g, "\\'");
+  const tap = m.to_server_id
+    ? ' role="button" title="Open this key on its new server" ' +
+      'onclick="goSoldKey(' + m.to_server_id + ', \'' + n + '\', event)"'
+    : '';
+  return '<span class="pill-moved-grace"' + tap + '>Moved</span>';
+}
+function graceCountdownHtml(c) {
+  const m = movedOldOf(c);
+  if (!m) return '';
+  const del = graceTs(m.delete_at);
+  if (!del) return '';
+  const now = Date.now() / 1000;
+  const left = del - now;
+  const movedAt = graceTs(m.moved_at);
+  const span = (movedAt && del > movedAt) ? (del - movedAt) : 86400;
+  const pct = Math.max(0, Math.min(100, Math.round(left * 100 / span)));
+  let label;
+  if (left <= 0) label = 'Deleting soon';
+  else {
+    const h = Math.floor(left / 3600);
+    const min = Math.floor((left % 3600) / 60);
+    label = 'Deletes in ' + (h ? h + 'h ' : '') + min + 'm';
+  }
+  return '<div class="grace-count"><div class="grace-bar"><i style="width:' +
+    pct + '%"></i></div><span>' + label + '</span></div>';
+}
 function srcPillHtml(c) {
   if (!c || !c.channel) return '';
   if (c.channel === 'tg') return '<span class="pill-src">TG</span>';
@@ -6838,9 +6935,10 @@ function totalMovedBoxHtml() {
   let html = '<div class="moved-box">' +
     '<div class="sec-head moved-head' + (open ? ' moved-open' : '') +
     '" onclick="toggleMovedBoxKey(\'total\', event)">' +
-    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">TOTAL MOVED KEYS</span></span>' +
+    '<h2 class="sec sec-moved gem-tile">' + tileIcon('moved') +
+    '<span class="sold-title-wrap"><span class="sales-title gem-title">TOTAL MOVED KEYS</span></span>' +
     '<span class="sold-controls">' +
-    '<span class="sold-badges"><span class="badge-moved">' + (loading ? '…' : total) + '</span></span></span></h2></div>';
+    '<span class="sold-badges"><span class="badge-moved gem-pill">' + (loading ? '…' : total) + '</span></span></span></h2></div>';
   if (open) {
     html += loading
       ? '<div class="sold-list moved-list"><div class="sold-empty">Loading…</div></div>'
@@ -6877,9 +6975,10 @@ function movedBoxHtml(owner) {
   let html = '<div class="moved-box">' +
     '<div class="sec-head moved-head' + (open ? ' moved-open' : '') +
     '" onclick="toggleMovedBoxKey(\'' + k + '\', event)">' +
-    '<h2 class="sec sec-moved"><span class="sold-title-wrap"><span class="sales-title">MOVED KEYS</span></span>' +
+    '<h2 class="sec sec-moved gem-tile">' + tileIcon('moved') +
+    '<span class="sold-title-wrap"><span class="sales-title gem-title">MOVED KEYS</span></span>' +
     '<span class="sold-controls">' +
-    '<span class="sold-badges"><span class="badge-moved">' + (loading ? '…' : total) + '</span></span></span></h2></div>';
+    '<span class="sold-badges"><span class="badge-moved gem-pill">' + (loading ? '…' : total) + '</span></span></span></h2></div>';
   if (open) {
     html += loading
       ? '<div class="sold-list moved-list"><div class="sold-empty">Loading…</div></div>'
@@ -6940,21 +7039,28 @@ function creditBoxHtml(owner, total) {
   // shows under its LAST server the moment the feed lands.)
   if (!owner) return '';
   const rows = creditRowsFor(total ? 'total' : owner);
-  const count = rows.length;
+  const count = (total && CREDITS && CREDITS.count != null)
+    ? CREDITS.count : rows.length;
   const owed = rows.reduce((s, r) => s + (r.price_ks || 0), 0);
   const key = total ? 'total' : owner;
   const open = !creditCollapsed(key);
   const k = esc(key).replace(/'/g, "\\'");
-  const title = total ? 'TOTAL CREDIT' : 'CREDIT';
+  // v6.2.96 (item 12): "CREDIT KEYS - <money> KS" in the tile
+  // title itself (admin TOTAL variant keeps the TOTAL prefix);
+  // no WAITING sub-line. Money = /api/credits total_owed for the
+  // TOTAL tile, the owner's own owed sum for an owner tile.
+  const money = (total && CREDITS && CREDITS.total_owed != null)
+    ? CREDITS.total_owed : owed;
+  const title = (total ? 'TOTAL CREDIT KEYS' : 'CREDIT KEYS') +
+    (CREDITS_LOADED ? ' - ' + Number(money || 0).toLocaleString('en-US') + ' KS' : '');
   const loading = !CREDITS_LOADED;
-  const sub = loading ? 'loading…' : (owed > 0 ? fmtKs(owed) + ' waiting' : 'nothing waiting');
   let html = '<div class="credit-box">' +
     '<div class="sec-head credit-head' + (open ? ' credit-open' : '') +
     '" onclick="toggleCreditBoxKey(\'' + k + '\', event)">' +
-    '<h2 class="sec sec-credit"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
-    '<span class="sold-date">' + sub + '</span></span>' +
+    '<h2 class="sec sec-credit gem-tile">' + tileIcon('card') +
+    '<span class="sold-title-wrap"><span class="sales-title gem-title">' + title + '</span></span>' +
     '<span class="sold-controls">' +
-    '<span class="sold-badges"><span class="badge-credit">' + (loading ? '…' : count) + '</span></span></span></h2></div>';
+    '<span class="sold-badges"><span class="badge-credit gem-pill">' + (loading ? '…' : count) + '</span></span></span></h2></div>';
   if (open) {
     html += loading
       ? '<div class="sold-list credit-list"><div class="sold-empty">Loading…</div></div>'
@@ -7016,7 +7122,7 @@ function checkRowsFor(owner) {
 }
 function checkKeysListHtml(rows) {
   if (!rows || !rows.length) {
-    return '<div class="sold-list check-list"><div class="sold-empty">No keys need checking.</div></div>';
+    return '<div class="sold-list check-list"><div class="sold-empty">No keys to check.</div></div>';
   }
   const inner = rows.map(r => {
     const n = esc(r.key).replace(/'/g, "\\'");
@@ -7043,15 +7149,16 @@ function checkKeysBoxHtml(owner, total) {
   const key = total ? 'total' : owner;
   const open = !checkCollapsed(key);
   const k = esc(key).replace(/'/g, "\\'");
-  const title = total ? 'TOTAL CHECK KEYS' : 'CHECK KEYS';
+  // v6.2.96 (item 12): KEYS TO CHECK, no sub-line.
+  const title = total ? 'TOTAL KEYS TO CHECK' : 'KEYS TO CHECK';
   const loading = !CHECK_KEYS_LOADED;
   let html = '<div class="check-box">' +
     '<div class="sec-head check-head' + (open ? ' check-open' : '') +
     '" onclick="toggleCheckBoxKey(\'' + k + '\', event)">' +
-    '<h2 class="sec sec-check"><span class="sold-title-wrap"><span class="sales-title">' + title + '</span>' +
-    '<span class="sold-date">' + (loading ? 'loading…' : 'keys need checking') + '</span></span>' +
+    '<h2 class="sec sec-check gem-tile">' + tileIcon('key') +
+    '<span class="sold-title-wrap"><span class="sales-title gem-title">' + title + '</span></span>' +
     '<span class="sold-controls">' +
-    '<span class="sold-badges"><span class="badge-check">' + (loading ? '…' : rows.length) + '</span></span></span></h2></div>';
+    '<span class="sold-badges"><span class="badge-check gem-pill">' + (loading ? '…' : rows.length) + '</span></span></span></h2></div>';
   if (open) {
     html += loading
       ? '<div class="sold-list check-list"><div class="sold-empty">Loading…</div></div>'
@@ -7280,15 +7387,17 @@ async function doMoveKey(serverId, name, targetId, el) {
   } catch (e) { toast('Move failed: ' + e.message); if (el) el.disabled = false; }
 }
 /* Shared action buttons for a key row on the dashboard (Outline /
-   Renew / Swap / Edit). v6.1.10: the link button is labelled
+   GB Reset / Sub-info / Edit). v6.1.10: the link button is labelled
    "Outline" (was "Copy link") and comes first, matching the
    server-page key card's 3-column grid order. Names are escaped
    for the inline onclick. */
 function keyRowActions(c) {
+  // v6.2.96: a grace old key has NO action buttons.
+  if (movedOldOf(c)) return '';
   const n = esc(c.name).replace(/'/g, "\\'");
   const proto = c.protocol || 'outline';
   return '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button>' +
-    '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
+    '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">GB Reset</button>' +
     '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>';
 }
@@ -7299,16 +7408,20 @@ function expiringRowHtml(c) {
   const proto = c.protocol || 'outline';
   const checked = REN_SEL.has(renSelKey(c.server_id, proto, c.name)) ? ' checked' : '';
   return '<div class="card client' + frameClass(c) + '"><div class="row">' +
+    (movedOldOf(c) ? '' :
     '<input type="checkbox" class="key-check ren-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
-    ' onchange="toggleRenSel(this)">' +
+    ' onchange="toggleRenSel(this)">') +
     '<div class="grow">' +
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • expires ' + esc(c.expiry_h) +
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
-    '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-    newBadgeHtml(c) + '</div></div>' +
-    '<div class="actions">' + keyRowActions(c) + '</div></div>';
+    '<div class="badges">' + (movedOldOf(c)
+      ? movedGraceBadgeHtml(c) + onlinePillHtml(c)
+      : '<span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
+        newBadgeHtml(c) + fromBadgeHtml(c)) + '</div></div>' +
+    graceCountdownHtml(c) +
+    (movedOldOf(c) ? '' : '<div class="actions">' + keyRowActions(c) + '</div>') + '</div>';
 }
 function lowGbRowHtml(c) {
   const proto = c.protocol || 'outline';
@@ -7316,10 +7429,13 @@ function lowGbRowHtml(c) {
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + esc(c.remaining_h) + ' left of ' + esc(c.limit_h) +
     ' • exp ' + esc(c.expiry_h) + '</div></div>' +
-    '<div class="badges"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-    newBadgeHtml(c) + '</div></div>' +
+    '<div class="badges">' + (movedOldOf(c)
+      ? movedGraceBadgeHtml(c) + onlinePillHtml(c)
+      : '<span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
+        newBadgeHtml(c) + fromBadgeHtml(c)) + '</div></div>' +
     '<div class="bar"><i style="width:' + c.pct + '%"></i></div>' +
-    '<div class="actions">' + keyRowActions(c) + '</div></div>';
+    graceCountdownHtml(c) +
+    (movedOldOf(c) ? '' : '<div class="actions">' + keyRowActions(c) + '</div>') + '</div>';
 }
 function expiredRowHtml(c) {
   const reason = c.expired_reason === 'gb'
@@ -7335,22 +7451,26 @@ function expiredRowHtml(c) {
   // next Delete tap retries exactly the survivors.
   const delFail = EXP_DEL_FAILED[expSelKey(c.server_id, proto, c.name)];
   return '<div class="card client' + frameClass(c) + (delFail ? ' exp-del-failed' : '') + '"><div class="row">' +
+    (movedOldOf(c) ? '' :
     '<input type="checkbox" class="key-check exp-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
-    ' onchange="toggleExpSel(this)">' +
+    ' onchange="toggleExpSel(this)">') +
     // v6.2.15 (item 8): the expired key's NAME is tappable — it jumps
     // straight to that key (server page ?key= search highlight, same as
     // the sold-box buyer rows). The checkbox and buttons are untouched.
     '<div class="grow"><div class="name" style="cursor:pointer" title="Open this key" onclick="goSoldKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', event)"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + reason + '</div>' +
     (delFail ? '<div class="exp-del-fail">Delete failed: ' + esc(delFail) + ' — still selected, try again</div>' : '') + '</div>' +
-    '<span class="status expired">Expired</span></div>' +
+    (movedOldOf(c) ? '<div class="badges">' + movedGraceBadgeHtml(c) + onlinePillHtml(c) + '</div>'
+      : '<span class="status expired">Expired</span>' + fromBadgeHtml(c)) + '</div>' +
+    graceCountdownHtml(c) +
+    (movedOldOf(c) ? '' :
     '<div class="actions">' +
     '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Outline</button>' +
-    '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', \'' + proto + '\')">Renew</button>' +
+    '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">GB Reset</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>' +
     '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Delete</button>' +
-    '</div></div>';
+    '</div>') + '</div>';
 }
 /* v6.1.2: bulk delete in EXPIRED sections (Total Expired, MY
    SERVERS' Expired, each channel's Expired, each reseller's own
@@ -7670,11 +7790,13 @@ function renderSearchResults() {
       // Compact sizing (see style.css .badges.compact) keeps the stack
       // inside the row height the name + 2-line meta already sets, so
       // the card does NOT grow.
-      '<div class="badges compact"><span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-      onlinePillHtml(c) + newBadgeHtml(c) +
+      '<div class="badges compact">' + (movedOldOf(c)
+        ? movedGraceBadgeHtml(c) + onlinePillHtml(c) + '</div></div>' + graceCountdownHtml(c) + '</div>'
+        : '<span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
+      onlinePillHtml(c) + newBadgeHtml(c) + fromBadgeHtml(c) +
       // v6.2.8: the protocol pill is a solid box too — Outline blue,
       // VLESS purple (pill-proto-outline / pill-proto-vless).
-      '<button class="pill-proto ' + (proto === 'vless' ? 'pill-proto-vless' : 'pill-proto-outline') + '" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>';
+      '<button class="pill-proto ' + (proto === 'vless' ? 'pill-proto-vless' : 'pill-proto-outline') + '" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>');
     }).join('') +
     // v6.2.85: cached hits are on screen while the live pass
     // finishes — say so, never present a partial list as final.
@@ -7839,8 +7961,8 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
       if (c) {
         if (patch.name) c.name = patch.name;
         if (patch.expiry != null) { c.expiry = patch.expiry; c.expiry_h = patch.expiry_h || c.expiry_h; }
-        if (patch.limit != null) { c.limit = patch.limit; c.limit_h = fmtGB(patch.limit); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
-        if (patch.used != null) { c.used = patch.used; c.used_h = fmtGB(patch.used); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
+        if (patch.limit != null) { c.limit = patch.limit; c.limit_h = fmtGB1(patch.limit); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
+        if (patch.used != null) { c.used = patch.used; c.used_h = fmtGB1(patch.used); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
         if (patch.enable != null) c.enable = patch.enable;
         if (patch.status) c.status = patch.status;
         if (patch.created_at != null) c.created_at = patch.created_at;
@@ -7865,8 +7987,8 @@ function applyKeyPatch(serverId, oldName, patch, skipRender) {
       if (c) {
         if (patch.name) c.name = patch.name;
         if (patch.expiry != null) { c.expiry = patch.expiry; c.expiry_h = patch.expiry_h || c.expiry_h; }
-        if (patch.limit != null) { c.limit = patch.limit; c.limit_h = fmtGB(patch.limit); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
-        if (patch.used != null) { c.used = patch.used; c.used_h = fmtGB(patch.used); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
+        if (patch.limit != null) { c.limit = patch.limit; c.limit_h = fmtGB1(patch.limit); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
+        if (patch.used != null) { c.used = patch.used; c.used_h = fmtGB1(patch.used); c.pct = c.limit ? Math.min(100, Math.round(c.used * 100 / c.limit)) : 0; }
         if (patch.enable != null) c.enable = patch.enable;
         if (patch.status) c.status = patch.status;
         // v6.2.18 (item 1): a renewal lights the New badge at once.
@@ -8576,7 +8698,7 @@ async function submitBulkCreate() {
     CLIENTS_MUTATION_SEQ++; // v6.2.85
     j.created.slice().reverse().forEach(k => {
       const c = {name: k.name, server_id: SERVER_ID, status: 'active', enable: true,
-        used: 0, used_h: '0 GB', limit: j.limit, limit_h: fmtGB(j.limit),
+        used: 0, used_h: '0.0 GB', limit: j.limit, limit_h: fmtGB1(j.limit),
         expiry: 0, expiry_h: j.expiry_h, pct: 0, created_at: now,
         is_new: true, protocol: k.protocol};
       if (typeof ALL_CLIENTS !== 'undefined') ALL_CLIENTS.unshift(c);
@@ -8723,7 +8845,11 @@ function isExpiredKey(c) {
 }
 function frameClass(c) {
   const now = Date.now() / 1000;
+  // v6.2.96: grace old key = orange frame; arrived key = teal
+  // frame (red expired still wins over teal).
+  if (movedOldOf(c)) return ' frame-moved-old';
   if (isExpiredKey(c)) return ' frame-expired';
+  if (fromCountryOf(c)) return ' frame-from';
   if (c.expiry && c.expiry - now <= 3 * 86400) return ' frame-expiring';
   return '';
 }
@@ -8744,7 +8870,7 @@ function clientCardHtml(c) {
     // XHTTP links; actions run on BOTH sides of a dual customer.
     // v6.1.10: link buttons are labelled Outline / Vless-WS /
     // Vless-XHTTP (user's exact words) and sit in the 3-column
-    // .actions grid: row 1 links, row 2 Renew/Swap/Disable,
+    // .actions grid: row 1 links, row 2 GB Reset/Swap/Disable,
     // row 3 Edit/Delete. Behaviour unchanged.
     // v6.1.12: Vless-XHTTP renamed Vless-X (user: the long label
     // truncated to "Vless-XH…" in narrow cards) — same button,
@@ -8757,7 +8883,7 @@ function clientCardHtml(c) {
     // same 15px bold muted grey as the GB line (never white).
     // The actions grid is FIXED 2 rows x 3, same for every
     // protocol: row 1 Outline | Vless | Sub-info, row 2
-    // Renew | Edit | Disable. Delete is OUT of the grid:
+    // GB Reset | Edit | Disable. Delete is OUT of the grid:
     // full-width solid red under Change Server (two-tap
     // armOrRun confirm kept). The Vless button is ALWAYS
     // present — handleVlessBtn() reads the WS + XHTTP links
@@ -8778,13 +8904,25 @@ function clientCardHtml(c) {
     const cardOpen = '<div class="card client' + frameClass(c) + (collapsed ? ' collapsed' : '') + (isSearchHit ? ' search-highlight' : '') + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) + '" data-proto="' + proto + '">';
     // v6.2.49 (item 3): the GB cell shows used/total ONLY — the
     // v6.2.29 GB tap-cycle is removed (see bindClientListTap).
-    const gbHtml = '<span class="used-big">' + esc(c.used_h || '') + '</span> ' +
-      '<span class="muted">/ ' + esc(c.limit_h || '') + '</span>';
+    // v6.2.96 (item 3): one-decimal GB (1500.0 GB) — backend
+    // _h strings win; fmtGB1 (bytes / 1073741824) is the fallback.
+    const gbHtml = '<span class="used-big">' + esc(c.used_h || fmtGB1(c.used || 0)) + '</span> ' +
+      '<span class="muted">/ ' + esc(c.limit_h || fmtGB1(c.limit || 0)) + '</span>';
+    // v6.2.96 (items 6+8): grace old key vs arrived key header.
+    const grace = movedOldOf(c);
+    const statusHtml = grace ? movedGraceBadgeHtml(c)
+      : '<span class="status ' + c.status + '">' + statusText(c.status) + '</span>';
+    const lifeHtml = grace ? ''
+      : lifecycleBadgeHtml(c) +
+        (fromCountryOf(c) ? fromBadgeHtml(c) : movedTagHtml(c));
+    const checkHtml = grace ? ''
+      : '<input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">';
+    const srcHtml = grace ? '' : srcPillHtml(c);
     // v6.2.49 (item 5): the yellow warning strip — name date vs
     // expiry, term vs tier, missing expiry / GB (see
     // key_warnings server-side). Full-width, between the exp
     // row and the usage bar, exactly like the sample.
-    const warnHtml = (c.warnings && c.warnings.length)
+    const warnHtml = (!grace && c.warnings && c.warnings.length)
       ? '<div class="cc-warn">' +
         c.warnings.map(w => esc(w)).join(' • ') + '</div>' : '';
     // v6.2.25 (item a) — collapsed card v2 (smallest box, per the
@@ -8796,16 +8934,16 @@ function clientCardHtml(c) {
     if (collapsed) {
       return cardOpen +
       '<div class="cc-grid">' +
-      '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
+      '<div class="cc-name">' + checkHtml +
       '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
-      '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
+      '<div class="cc-status">' + statusHtml + '</div>' +
       '<div class="cc-gb">' + gbHtml + '</div>' +
       '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
       '<div class="cc-exp muted small">exp ' + esc(c.expiry_h) + '</div>' +
-      '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
-      warnHtml +
+      '<div class="cc-life">' + lifeHtml + '</div>' +
+      warnHtml + graceCountdownHtml(c) +
       '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
-      '<div class="cc-show">' + srcPillHtml(c) + '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
+      '<div class="cc-show">' + srcHtml + '<button class="btn ghost sm show-strip" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▼ Show</button></div>' +
       '</div></div>';
     }
     // v6.2.26 (item 14): OPEN card header — the same compact
@@ -8814,27 +8952,31 @@ function clientCardHtml(c) {
     // 15px bold muted grey, exactly the GB line's size and colour.
     return cardOpen +
     '<div class="cc-grid open-grid">' +
-    '<div class="cc-name"><input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">' +
+    '<div class="cc-name">' + checkHtml +
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
-    '<div class="cc-status"><span class="status ' + c.status + '">' + statusText(c.status) + '</span></div>' +
+    '<div class="cc-status">' + statusHtml + '</div>' +
     '<div class="cc-gb">' + gbHtml + '</div>' +
     '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
     '<div class="cc-exp exp-big">exp ' + esc(c.expiry_h) + '</div>' +
-    '<div class="cc-life">' + lifecycleBadgeHtml(c) + movedTagHtml(c) + '</div>' +
-    warnHtml +
+    '<div class="cc-life">' + lifeHtml + '</div>' +
+    warnHtml + graceCountdownHtml(c) +
     '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
-    '<div class="cc-hide">' + srcPillHtml(c) + '<button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
+    '<div class="cc-hide">' + srcHtml + '<button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
     '</div>' +
+    // v6.2.96 (item 6): expanded grace card ends here — Hide is
+    // its only button (no Outline/Vless/Sub-info/GB Reset/Edit/
+    // Disable/Change/Delete).
+    (grace ? '</div>' :
     // v6.2.26 (item 13): FIXED 2-row grid — same order for every
     // protocol. Row 1: Outline | Vless | Sub-info. Row 2:
-    // Renew | Edit | Disable. The Vless row (Vless-W / Vless-X
+    // GB Reset | Edit | Disable. The Vless row (Vless-W / Vless-X
     // copy buttons) drops in under the grid when handleVlessBtn
     // finds two links; it starts empty and hidden.
     '<div class="actions">' +
     '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button>' +
     '<button class="btn ghost sm" onclick="event.stopPropagation();handleVlessBtn(' + c.server_id + ', \'' + n + '\', this)">Vless</button>' +
     '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
-    '<button class="btn ghost sm" onclick="openRenewModal(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Renew</button>' +
+    '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">GB Reset</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', null, \'\', \'' + proto + '\')">Edit</button>' +
     '<button class="btn ghost sm" onclick="toggleKey(' + c.server_id + ', \'' + n + '\', ' + (!c.enable) + ', this, \'' + proto + '\')">' + toggleLabel + '</button>' +
     '</div>' +
@@ -8849,7 +8991,7 @@ function clientCardHtml(c) {
     // deleteKey() via armOrRun (first tap arms: "Sure?", 4s
     // window; second tap deletes) — unchanged, no window.confirm().
     '<button class="btn delete-btn" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
-    '<div class="move-picker" onclick="event.stopPropagation()"></div></div>';
+    '<div class="move-picker" onclick="event.stopPropagation()"></div></div>');
 }
 function renderClients() {
   const el = document.getElementById('client-list');
@@ -9080,6 +9222,46 @@ async function deleteKey(serverId, name, btn, proto) {
     } catch (e) { toast('Delete failed: ' + e.message); }
   });
 }
+/* v6.2.96 (item 4): GB Reset — takes Renew's spot on every key
+   card (same ghost sm style, no gold). Confirm dialog first,
+   then the proto-aware gb-reset endpoint; the card's used GB
+   drops to 0 at once (applyKeyPatch) and a quiet sync follows. */
+function confirmGbReset(serverId, name, btn, proto) {
+  const n = esc(name).replace(/'/g, "\\'");
+  openActionModal('GB Reset — ' + name,
+    '<p class="muted">Reset used GB to 0? The key, its expiry ' +
+    'and its GB limit stay the same.</p>' +
+    '<div style="height:12px"></div>' +
+    '<div class="row"><button class="btn" style="flex:1" onclick="submitGbReset(' +
+    serverId + ', \'' + n + '\', this, \'' + (proto || 'outline') +
+    '\')">Reset GB</button>' +
+    '<button class="btn ghost" style="flex:1" onclick="closeActionModal()">Cancel</button></div>');
+}
+async function submitGbReset(serverId, name, btn, proto) {
+  clearQuietSync();
+  if (btn) btn.disabled = true;
+  try {
+    const base = proto === 'vless'
+      ? '/api/server/' + serverId + '/vless-clients/' + encodeURIComponent(name)
+      : '/api/server/' + serverId + '/clients/' + encodeURIComponent(name);
+    const j = await api(base + '/gb-reset',
+      {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    if (j && j.ok === false) throw new Error(j.error || 'failed');
+    closeActionModal();
+    toast('GB reset — ' + name + ' used 0.0 GB');
+    const rec = findClientRecord(serverId, name);
+    const patch = {used: 0};
+    // A GB-exhausted key is Active again once used is 0 (unless
+    // disabled or date-expired — those keep their status).
+    if (rec && rec.enable !== false && rec.status !== 'disabled' &&
+        (!rec.expiry || rec.expiry > Date.now() / 1000)) patch.status = 'active';
+    applyKeyPatch(serverId, name, patch);
+    scheduleQuietSync(serverId);
+  } catch (e) {
+    toast('GB Reset failed: ' + e.message);
+    if (btn) btn.disabled = false;
+  }
+}
 /* v6.2.4: Sub-info — the dialog that replaced the Swap button on
    every key card (dashboard rows + server-page cards). It shows the
    subscription info the card already holds: customer name, status,
@@ -9302,8 +9484,10 @@ function baseNameOf(name) {
   // suffix (a dateless name is its own base name).
   return (name || '').replace(/__\d{1,2}[_-]\d{1,2}[-_]\d{4}$/, '');
 }
+let EDIT_PRESET_TAPPED = false; // v6.2.96: user tapped a preset in Edit = extension
 function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   calClose();
+  EDIT_PRESET_TAPPED = false;
   let gbVal = gbPrefill, dateVal = datePrefill;
   // v6.2.5: the Edit box holds the FULL key name (item 7) — it
   // needs the record, so look it up whenever it is around.
@@ -9326,6 +9510,7 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
     // edited state — so every field here is editable.
     '<label>Preset</label>' +
     '<div class="seg" id="edit-months"></div>' +
+    '<div class="muted small" style="margin:4px 0 10px">Preset term counts from today (the edit day).</div>' +
     '<label>Actual price (Ks)</label>' +
     '<input id="edit-price" type="number" min="1" step="1" placeholder="Preset price">' +
     '<label>GB limit</label>' +
@@ -9388,7 +9573,18 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
       PRESET_STATE['edit-months'].months = null;
       PRESET_STATE['edit-months'].gb = null;
     }
-    em.addEventListener('click', () => prefillEditPrice());
+    em.addEventListener('click', (ev) => {
+      // v6.2.96: tapping a preset tier (even the same tier) is an
+      // EXTENSION from the edit day; merely opening Edit with the
+      // current tier pre-selected is not. GB follows the tier.
+      if (ev.target && ev.target.closest && ev.target.closest('button')) {
+        EDIT_PRESET_TAPPED = true;
+        const t = selectedTier('edit-months');
+        const gbEl = document.getElementById('edit-gb');
+        if (t && gbEl && t.gb) gbEl.value = t.gb;
+      }
+      prefillEditPrice();
+    });
   }
   // Actual price: the recorded price wins; else the tier price.
   // A recorded price that IS the pre-selected tier's price is a
@@ -9479,6 +9675,13 @@ async function submitEdit(serverId, name, btn, proto) {
   // refreshes the sale/credit record under the EDITOR.
   const tier = selectedTier('edit-months');
   if (tier) body.months = tier.months;
+  // v6.2.96: explicit preset extension (term from edit day, sale
+  // on edit day). A custom expiry date / typed full name wins
+  // instead (custom added-days bucketing on the server).
+  if (tier && EDIT_PRESET_TAPPED && !body.expiry_date && !body.full_name) {
+    body.extend_months = tier.months;
+    if (tier.gb) body.gb = tier.gb;
+  }
   const priceRaw = (document.getElementById('edit-price').value || '').trim();
   if (priceRaw !== '') {
     const price = parseInt(priceRaw, 10);
@@ -9816,7 +10019,7 @@ async function submitAddKey() {
       CLIENTS_MUTATION_SEQ++; // v6.2.85
       ALL_CLIENTS.unshift({
         name: j.name, server_id: SERVER_ID, status: 'active', enable: true,
-        used: 0, used_h: '0 GB', limit: j.limit, limit_h: fmtGB(j.limit),
+        used: 0, used_h: '0.0 GB', limit: j.limit, limit_h: fmtGB1(j.limit),
         expiry: j.expiry_ts, expiry_h: j.expiry_h, pct: 0,
         created_at: j.created_at || Math.floor(Date.now() / 1000),
         is_new: true, protocol: proto,
