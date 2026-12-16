@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.99"
+APP_VERSION = "6.3.00"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2589,6 +2589,77 @@ def real_created_map(server_id):
         "AND (source IS NULL OR source != 'stamp')",
         (server_id,)).fetchall()
     return {r["name"]: r["created_at"] for r in rows}
+
+
+def original_created_candidates():
+    """v6.3.00: name -> (audit_created, move_orig_created,
+    panel_add_created) — the EVIDENCE for a key's TRUE creation
+    time, bulk-loaded once per scan. A move/swap arrival row's
+    created_at is the arrival/replacement time, NOT the creation
+    (AungMyoMyint__7_1_2027: created Dec 7, moved Dec 12, expiry
+    Jan 7 = 31d, but the move row dated it Dec 12 and KEYS TO
+    CHECK read a 26d term and false-flagged it). The audit
+    key_created stamp, panel_moves.orig_created_at and an
+    'add'/'credit' panel row all record the real issue time."""
+    db = get_db()
+    out = {}
+    for r in db.execute(
+            "SELECT target AS name, MAX(created_at) AS ts "
+            "FROM audit_log WHERE action='key_created' "
+            "AND target IS NOT NULL AND target != '' "
+            "GROUP BY target"):
+        out.setdefault(r["name"], [0, 0, 0])[0] = r["ts"] or 0
+    for r in db.execute(
+            "SELECT key_name AS name, MIN(orig_created_at) AS ts "
+            "FROM panel_moves WHERE orig_created_at > 0 "
+            "GROUP BY key_name"):
+        out.setdefault(r["name"], [0, 0, 0])[1] = r["ts"] or 0
+    for r in db.execute(
+            "SELECT name, MIN(created_at) AS ts FROM panel_keys "
+            "WHERE created_at > 0 AND (source IS NULL "
+            "OR source IN ('add', 'credit')) GROUP BY name"):
+        out.setdefault(r["name"], [0, 0, 0])[2] = r["ts"] or 0
+    return {k: tuple(v) for k, v in out.items()}
+
+
+def resolve_original_created(name, current, candidates):
+    """v6.3.00: the true creation time from the evidence, or 0
+    when there is none. `current` is the date the caller would
+    otherwise use (a move/swap row date, a native stamp); the
+    evidence wins when it is earlier. Recreation guard: a
+    key_created audit NEWER than the earliest move/panel evidence
+    by over a day starts a new incarnation of the name (deleted
+    and re-issued), so that audit date is the creation — the old
+    incarnation's evidence must not stretch the term."""
+    audit, orig, panel_add = candidates.get(name, (0, 0, 0))
+    current = int(current or 0)
+    earliest = min([v for v in (orig, panel_add) if v], default=0)
+    if (audit and earliest and audit > earliest + 86400
+            and (not current or audit <= current + 86400)):
+        return audit
+    best = min([v for v in (audit, orig, panel_add) if v],
+               default=0)
+    if best and (not current or best <= current):
+        return best
+    return 0
+
+
+def warnings_created(name, current, source, candidates, native=0):
+    """v6.3.00: the creation time KEYS TO CHECK may judge a term
+    from. Evidence of the true issue time first (see
+    resolve_original_created); then a genuine 'add'/'credit' row
+    date, or a native backend date for a key with no panel row
+    (Marzban records its own creation). A move/swap arrival date
+    and a first-sight stamp are NEVER a creation time — with no
+    evidence the answer is 0 = unknown, and unknown is never
+    flagged."""
+    resolved = resolve_original_created(
+        name, current or native, candidates)
+    if resolved:
+        return resolved
+    if source in (None, "", "add", "credit"):
+        return int(current or native or 0)
+    return 0
 
 
 def swap_names(server_id):
@@ -9995,6 +10066,9 @@ def api_clients(server_id):
     # times).
     _presets = get_user_presets(server.get("owner") or "admin")
     _real_created = real_created_map(server_id)
+    # v6.3.00: warnings judge the term from the TRUE issue time —
+    # a move/swap row date is the arrival, not the creation.
+    _orig_candidates = original_created_candidates()
     # v6.2.53 (item 1): the Edit dialog's pre-fill — the recorded
     # actual price per key, and whether the key is a pending credit.
     # One query each, for this server only. The credit state reads
@@ -10034,8 +10108,11 @@ def api_clients(server_id):
             _proto, _gb = _sold_proto_gb(server["type"], _ca)
             _pc["warnings"] = check_key_issues(
                 c["name"],
-                _real_created.get(c["name"])
-                or c.get("created_at") or 0,
+                warnings_created(
+                    c["name"], _real_created.get(c["name"]) or 0,
+                    (meta.get(c["name"]) or (0, "", 0))[1],
+                    _orig_candidates,
+                    native=c.get("created_at") or 0),
                 c.get("expiry") or 0, _ca.get("used") or 0,
                 _ca.get("limit") or 0, _proto, _gb,
                 server.get("owner") or "admin", _presets)
@@ -11068,15 +11145,29 @@ def api_move_key(server_id, name):
         # v6.2.96: everything rides along — recorded price, the
         # original created/renewed stamps.
         _src_row = get_db().execute(
-            "SELECT created_at, COALESCE(renewed_at, 0) AS renewed_at, "
+            "SELECT created_at, source, "
+            "COALESCE(renewed_at, 0) AS renewed_at, "
             "COALESCE(actual_price_ks, 0) AS actual_price_ks "
             "FROM panel_keys WHERE server_id=? AND name=?",
             (server_id, name)).fetchone()
         _moved_price = int(_src_row["actual_price_ks"]) \
             if _src_row else 0
-        _moved_created = int(_src_row["created_at"]) \
-            if _src_row and _src_row["created_at"] else int(
-                cur.get("created_at") or time.time())
+        # v6.3.00: the TRUE issue time rides along, never the
+        # arrival date of an earlier move. A key created Dec 7
+        # and moved Dec 12 (before v6.2.96 carried the stamp)
+        # carries a Dec 12 move-row date; moving it again must
+        # restore Dec 7 from the audit / first-move evidence,
+        # not propagate Dec 12 (KEYS TO CHECK then read a 26d
+        # term on a 31d key).
+        _moved_created = warnings_created(
+            name,
+            int(_src_row["created_at"])
+            if _src_row and _src_row["created_at"] else 0,
+            (_src_row["source"] if _src_row else ""),
+            original_created_candidates(),
+            native=cur.get("created_at") or 0) or int(
+                (_src_row["created_at"] if _src_row else 0)
+                or cur.get("created_at") or time.time())
         _moved_renewed = int(_src_row["renewed_at"]) \
             if _src_row else 0
         _src_password = cur.get("password") or None
@@ -11270,7 +11361,11 @@ def api_move_key(server_id, name):
         move_credit_row(db, server_id, target_id, name)
     _proto = ("both" if len(carry) > 1 else carry[0]) if carry \
         else (cur.get("protocol") or "outline")
-    note_move(name, source, target, me, orig_created, orig_months,
+    # v6.3.00: orig_created_at records the true issue time even
+    # on a second move (months stays None there, so the sale
+    # re-add — which requires both — never double-counts).
+    note_move(name, source, target, me,
+              orig_created or _moved_created, orig_months,
               _carried_total, _orig_limit, proto=_proto)
     # v6.2.96 (item 7): bought + changed the SAME day — today's
     # staged sale moves under the TARGET server/country. A later
@@ -13574,6 +13669,9 @@ def _compute_overview_payload():
     today = today_mm_date()
     me = current_user()["username"]
     sold_maps = {s["id"]: sold_created_map(s["id"]) for s in servers}
+    # v6.3.00: true-issue-time evidence for KEYS TO CHECK (a move
+    # arrival / first-sight stamp is never a creation time).
+    _orig_candidates = original_created_candidates()
     swap_maps = {s["id"]: swap_names(s["id"]) for s in servers}
     # v6.2.22 (W2): moves are never sales either (see move_names),
     # and moves OUT of a server carry the original sale's
@@ -14200,9 +14298,28 @@ def _compute_overview_payload():
                 if _ck in _check_seen:
                     continue
                 _check_seen.add(_ck)
-                _c_created = (sold_map.get(c["name"])
-                              or c.get("created_at")
-                              or seen.get(c["name"]) or 0)
+                # v6.3.00: judge the term from the TRUE issue
+                # time. The old fallback chain dated a moved key
+                # from its arrival (native created_at on the
+                # target / first-sight stamp there), so a 31d key
+                # moved on day 5 read as a 26d term and false-
+                # flagged. Evidence first; a move/swap row with
+                # no evidence is unknown = never flagged. The
+                # first-sight stamp is never a creation time.
+                _c_meta = None
+                for _sid in same_backend_ids:
+                    _c_meta = meta_maps.get(_sid, {}).get(c["name"])
+                    if _c_meta:
+                        break
+                _c_source = (_c_meta or (0, "", 0))[1]
+                if not _c_source and (
+                        c["name"] in moves or c["name"] in swaps
+                        or c["name"] in latest_move_maps[full["id"]]):
+                    _c_source = "move"
+                _c_created = warnings_created(
+                    c["name"], sold_map.get(c["name"]) or 0,
+                    _c_source, _orig_candidates,
+                    native=c.get("created_at") or 0)
                 # v6.2.57 (item 4): a moved key is judged on its
                 # LIFETIME usage (carried + live, original limit),
                 # so its remaining-GB tier matches the tier it was
