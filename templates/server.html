@@ -3,12 +3,10 @@
 {% set nav='servers' %}
 {% block title %}{{ server.name }} — KHP Panel{% endblock %}
 {% block content %}
-{# v6.2.26 (item 4): the MAIN Back button — a proper solid BLUE
-   "‹ Back to Home" button only (no more text link at the top). Tapping
-   it lands on the ORIGINAL dashboard top with ALL sections forced
-   closed (mainBackFromServer); the bottom "‹ Back to servers"
-   button below keeps its own destination (the country group). #}
-<p class="back-link"><button type="button" class="btn main-back-btn" onclick="mainBackFromServer()">‹ Back to Home</button></p>
+{# v6.3.04 (item 2): ANY back steps C -> B — this top button,
+   the bottom "‹ Back to servers" and the phone back all land
+   on the exact list he came from; the next back is B -> A. #}
+<p class="back-link"><button type="button" class="btn main-back-btn" onclick="mainBackFromServer()">‹ Back</button></p>
 <div class="card">
   <div class="row">
     <div class="flag">{{ flag(server.country) }}</div>
@@ -53,12 +51,8 @@
    silentReloadServer / refreshServerKeys still stamp the key
    count into it; the count itself shows in #page-info. #}
 <span id="count-all" hidden></span>
-{# v6.2.25 (items c+d): "‹ Back to servers" (C -> B only, never
-   straight to A — the return-memory landing in app.js does the
-   work) beside "↻ Refresh" (same real re-fetch as double-tap).
-   v6.2.26 (item 10): backToServersFromServer clears the expanded
-   key cards first, then the same SPA trip to the dashboard; the
-   top Main Back button above goes to A instead (all closed). #}
+{# v6.3.04 (item 2): "‹ Back to servers" — same C -> B step as
+   the top back button and the phone back. #}
 <div class="back-refresh-row">
   <a class="btn back-btn" href="/dashboard" onclick="return backToServersFromServer(event)">‹ Back to servers</a>
   <button type="button" class="btn refresh-btn" id="refresh-keys-btn" onclick="refreshServerKeys(this)">↻ Refresh</button>
