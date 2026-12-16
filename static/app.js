@@ -1420,7 +1420,10 @@ function applyMyChannelLabel() {
   // THEIR panel only; the admin header is untouched (admins have
   // no channel label — the endpoint only ever returns their own,
   // and the admin never sets one).
-  if (!IS_ADMIN && MY_LABELS.channel) h1.textContent = MY_LABELS.channel;
+  // v6.2.99: WWW viewing SBH — header is SBH's name, not WWW's;
+  // back on his own dashboard his own title returns.
+  if (VIEW_AS) h1.textContent = 'SBH - NET SHIELD';
+  else if (!IS_ADMIN && MY_LABELS.channel) h1.textContent = MY_LABELS.channel;
   else if (CANONICAL_DISPLAY) h1.textContent = CANONICAL_DISPLAY;
   try { fitHeaderTitle(); } catch (e) { /* header fit is best-effort */ }
 }
@@ -2936,7 +2939,7 @@ function resetDashboardStateForViewSwitch() {
   CHECK_KEYS_LOADED = false;
   SALES = []; SALES_LOADED = false;
   PINS = []; PIN_SET = new Set();
-  REM_OPEN = {};
+  REM_OPEN = {}; REM_PAST_OPEN = {};
   try { MOVED_DAY_OPEN = null; MOVED_DAY_CACHE = {}; } catch (e) {}
   try { LAST_SEARCH = []; } catch (e) {}
   lastServersHtml = null;
@@ -2958,6 +2961,7 @@ function toggleSbhView(ev) {
   VIEW_AS = VIEW_AS ? null : 'sbh04';
   resetDashboardStateForViewSwitch();
   updateSbhBanner();
+  try { applyMyChannelLabel(); } catch (e) {}
   try { window.scrollTo(0, 0); } catch (e) {}
   loadDashboard(true);
   return false;
@@ -5605,6 +5609,7 @@ function secBodyHtml(owner, which, list, total) {
    green once all sent; tomorrow preview = today+3 count.
    Sent marks persist server-side per user+scope+name+date. */
 let REM_OPEN = {}; // owner|'total' -> true when expanded
+let REM_PAST_OPEN = {}; // owner+'|'+date -> true (past-5-days groups)
 function reminderData(owner) {
   const b = owner === 'total' ? OV_TOTAL : OV_BY_OWNER[owner];
   return (b && b.reminder) || null;
@@ -5643,6 +5648,39 @@ async function toggleReminderMark(owner, name, expiryDate, checked, el) {
     toast('မှတ်လို့ မရဘူး — ထပ်နှိပ်ကြည့်ပါ');
   }
 }
+function reminderRowHtml(owner, x, marked) {
+  // v6.2.99: two lines — name + expiry day (line 1), server
+  // name (line 2); tapping the server name jumps to the key.
+  // The checkbox alone toggles the sent-mark (label tap no
+  // longer toggles it, so the server tap cannot mark sent).
+  const o = esc(owner).replace(/'/g, "\\'");
+  const done = marked.has(x.name);
+  const n = esc(x.name).replace(/'/g, "\\'");
+  const dp = (x.expiry_date || '').split('-');
+  const dlabel = dp.length === 3
+    ? parseInt(dp[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037' : '';
+  const srv = x.server_id
+    ? '<span class="rem-server tappable" onclick="goSoldKey(' +
+      x.server_id + ', \'' + n + '\', event)">' +
+      esc(x.server_name || '') + '</span>'
+    : '<span class="rem-server">' + esc(x.server_name || '') + '</span>';
+  return '<div class="rem-row' + (done ? ' rem-done' : '') + '">' +
+    '<input type="checkbox" class="rem-check"' +
+    (VIEW_AS ? ' disabled' : '') +
+    (done ? ' checked' : '') +
+    ' onchange="toggleReminderMark(\'' + o + '\', \'' + n +
+    '\', \'' + esc(x.expiry_date || '') +
+    '\', this.checked, this)">' +
+    '<span class="rem-main"><span class="rem-line1">' +
+    '<span class="rem-name">' + esc(x.name) + '</span>' +
+    '<span class="rem-date">' + esc(dlabel) + '</span></span>' +
+    srv + '</span></div>';
+}
+function toggleReminderPast(owner, date) {
+  const k = owner + '|' + date;
+  REM_PAST_OPEN[k] = !REM_PAST_OPEN[k];
+  renderServers();
+}
 function reminderBoxHtml(owner) {
   const r = reminderData(owner);
   if (!OVERVIEW_LOADED || !r) return '';
@@ -5662,30 +5700,42 @@ function reminderBoxHtml(owner) {
   const marked = new Set(r.marked || []);
   const dparts = (r.date || '').split('-');
   const dlabel = dparts.length === 3
-    ? parseInt(dparts[2], 10) + ' ရက်နေ့' : '';
+    ? parseInt(dparts[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037' : '';
   html += '<div class="rem-list">' +
     '<div class="rem-sub">' + esc(dlabel) +
-    ' သက်တမ်းကုန်မယ့်လူ ' + total + ' ယောက်</div>';
+    ' \u101e\u1000\u103a\u1010\u1019\u103a\u1038\u1000\u102f\u1014\u103a\u1019\u101a\u103a\u1037\u101c\u1030 ' + total + ' \u101a\u1031\u102c\u1000\u103a</div>';
   if (!total) {
-    html += '<div class="empty">ဒီနေ့ Reminder ပို့ရန် မရှိဘူး</div>';
+    html += '<div class="empty">\u1012\u102e\u1014\u1031\u1037 Reminder \u1015\u102d\u102f\u1037\u101b\u1014\u103a \u1019\u101b\u103e\u102d\u1018\u1030\u1038</div>';
   } else {
-    html += (r.rows || []).map(x => {
-      const done = marked.has(x.name);
-      const n = esc(x.name).replace(/'/g, "\\'");
-      return '<label class="rem-row' + (done ? ' rem-done' : '') + '">' +
-        '<input type="checkbox" class="rem-check"' +
-        (VIEW_AS ? ' disabled' : '') +
-        (done ? ' checked' : '') +
-        ' onchange="toggleReminderMark(\'' + o + '\', \'' + n +
-        '\', \'' + esc(x.expiry_date || r.date || '') +
-        '\', this.checked, this)">' +
-        '<span class="rem-name">' + esc(x.name) + '</span>' +
-        '<span class="rem-date">' + esc(dlabel) + '</span></label>';
-    }).join('');
+    html += (r.rows || []).map(x =>
+      reminderRowHtml(owner, x, marked)).join('');
   }
-  html += '<div class="rem-tomorrow">မနက်ဖြန် Reminder ' +
-    (r.tomorrow || 0) + ' ယောက်</div></div>';
-  return html;
+  html += '<div class="rem-tomorrow">\u1019\u1014\u1000\u103a\u1016\u103c\u1014\u103a Reminder ' +
+    (r.tomorrow || 0) + ' \u101a\u1031\u102c\u1000\u103a</div>';
+  // v6.2.99 (item 5): previous 5 days' reminder groups below,
+  // Dec 16 / Dec 15 style rows with counts; tap expands the
+  // same two-line rows (expired keys included while on server).
+  const past = r.past || [];
+  if (past.length) {
+    html += '<div class="sold-divider"></div>' +
+      '<div class="sold-label">Last 5 days</div>' +
+      past.map(g => {
+        const open = !!REM_PAST_OPEN[owner + '|' + g.date];
+        const gmarked = new Set(g.marked || []);
+        return '<div class="sold-row sold-day tappable' +
+          (open ? ' is-open' : '') +
+          '" onclick="toggleReminderPast(\'' + o + '\', \'' +
+          esc(g.date) + '\')">' +
+          '<span class="sold-name">' + fmtSoldDate(g.date) + '</span>' +
+          '<span class="sold-count">' + (g.total || 0) +
+          ' key' + (g.total === 1 ? '' : 's') + '</span>' +
+          '<span class="sold-chev">' + (open ? '\u2304' : '\u203a') +
+          '</span></div>' +
+          (open ? (g.rows || []).map(x =>
+            reminderRowHtml(owner, x, gmarked)).join('') : '');
+      }).join('');
+  }
+  return html + '</div>';
 }
 /* v6.2.3: TODAY'S SALES — reseller-only box directly ABOVE the
    EXPIRING IN 3 DAYS bar. Works like the TOTAL bars: tapping the bar
@@ -7534,12 +7584,18 @@ function checkKeysListHtml(rows) {
   if (!rows || !rows.length) {
     return '<div class="sold-list check-list"><div class="sold-empty">No keys to check.</div></div>';
   }
-  const inner = rows.map(r => {
+  // v6.2.99: two lines, numbered — '1. FullName' (dates
+  // visible, wraps, never truncates), line 2
+  // 'Owner - Server - reason'. Tap opens the key.
+  const inner = rows.map((r, i) => {
     const n = esc(r.key).replace(/'/g, "\\'");
     return '<div class="sold-row check-row tappable" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
+      '<span class="check-num">' + (i + 1) + '.</span>' +
       '<span class="check-main"><span class="sold-name">' + esc(r.name) + '</span>' +
-      '<span class="check-issues">' + r.issues.map(w => esc(w)).join(' • ') + '</span></span>' +
-      '<span class="check-server">' + esc(ownerShort(r.owner)) + ' - ' + esc(r.server) + '</span></div>';
+      '<span class="check-issues">' + esc(ownerShort(r.owner)) +
+      ' - ' + esc(r.server) + ' - ' +
+      r.issues.map(w => esc(w)).join(' \u2022 ') +
+      '</span></span></div>';
   }).join('');
   return '<div class="sold-list check-list">' + inner +
     '<div class="check-hint">Tap a row to open the key on its server page.</div></div>';
