@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.02"
+APP_VERSION = "6.3.03"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4313,6 +4313,27 @@ def warnings_owner_for_key(name, entry, issuer=None,
     if _mk_www:
         return "mk10"
     return "admin"
+
+def dashboard_list_owner(name, entry, list_owner, issuer=None,
+                         backend_owners=None, credit_owner=None):
+    """v6.3.03: TRUE owner for the dashboard lists (REMINDER /
+    EXPIRING / UNDER 10GB / EXPIRED) — ONE bucket only, no
+    legacy all-visible copies (SBH-tag keys were showing in
+    WWW's REMINDER on shared SBH-JP-PREMIUM / TH45-OUTLINE).
+    _list_key_owner already resolves issuer -> credit -> tag ->
+    sales proof -> assigned; only its 'unassigned' (genuinely
+    uncertain shared key) falls back to the tag-rule owner
+    (untagged shared = admin, MK/WWW backend untagged = mk10).
+    The Khin trio stays out of every list. Server-page legacy
+    visibility is untouched — this is dashboard lists only."""
+    if name in KHIN_TRIO:
+        return None
+    if list_owner and list_owner != "unassigned":
+        return list_owner
+    return warnings_owner_for_key(
+        name, entry, issuer=issuer,
+        backend_owners=backend_owners, credit_owner=credit_owner)
+
 
 def months_for_duration(created, expiry):
     """Whole months between creation and expiry, rounded half-up on
@@ -14179,18 +14200,29 @@ def _compute_overview_payload():
             _rcreated = created_maps[_row_entry["id"]]
             _rmeta = meta_maps[_row_entry["id"]]
             _rchannels = channel_maps[_row_entry["id"]]
-            # v6.2.77: on a legacy backend the dashboard lists
-            # are all-visible — the row goes to every backend
-            # owner's bucket (plus the bucket owner, who may
-            # have no entry here), each copy pointing at that
-            # owner's entry. The merged total keeps ONE row.
-            _is_legacy = _backend_key_str(_bk) in _legacy_bks
-            if _is_legacy:
-                _list_owners = sorted(
-                    (set(_backend_owners.get(_bk, ()))
-                     | {_owner}) - {"unassigned"}) or [_owner]
-            else:
-                _list_owners = [_owner]
+            # v6.3.03: dashboard lists are TRUE-OWNER ONLY —
+            # REMINDER / EXPIRING / UNDER 10GB / EXPIRED go to
+            # the one true owner's bucket (issuer -> credit ->
+            # tag rule; untagged shared = admin; MK/WWW backend
+            # untagged = mk10), never legacy all-visible copies
+            # to every backend owner (SBH-tag keys in WWW's
+            # REMINDER). Server-page legacy visibility is
+            # unchanged. The merged total keeps ONE row.
+            _true_owner = dashboard_list_owner(
+                c["name"], full, _owner,
+                issuer=issuer_for_backend(
+                    c["name"], all_backend_ids.get(_bk, ()),
+                    _list_issuer_map),
+                backend_owners=_backend_owners.get(_bk),
+                credit_owner=_credit_map.get(
+                    (_backend_key_str(_bk), c["name"])))
+            _list_owners = [_true_owner] if _true_owner else []
+            if _true_owner:
+                _row_entry = _backend_owner_entry.get(
+                    (_bk, _true_owner)) or _row_entry
+                _rcreated = created_maps[_row_entry["id"]]
+                _rmeta = meta_maps[_row_entry["id"]]
+                _rchannels = channel_maps[_row_entry["id"]]
 
             def _append_list(which, nkey, extra):
                 for _lo in _list_owners:
@@ -14213,10 +14245,7 @@ def _compute_overview_payload():
                     _lpc["server_name"] = _le["name"]
                     _lpc.update(extra)
                     _lb[which].append(_lpc)
-                    if _lo == _owner or (
-                            _owner == "unassigned"
-                            and _lo == _list_owners[0]):
-                        _total_rows[which].append(_lpc)
+                    _total_rows[which].append(_lpc)
 
             # v6.2.99: reminder collection runs BEFORE the
             # expired continue — past-5-days groups keep
@@ -14241,21 +14270,23 @@ def _compute_overview_payload():
                                 _past_day, []).append(_rrow)
                         else:
                             _rbk["rows"].append(_rrow)
-                    _trow = {"name": c["name"], "expiry": exp,
-                             "expiry_date": _exp_iso,
-                             "server_name": _row_entry["name"],
-                             "server_id": _row_entry["id"]}
-                    if _past_day:
-                        _rem_total["past"].setdefault(
-                            _past_day, []).append(_trow)
-                    else:
-                        _rem_total["rows"].append(_trow)
+                    if _list_owners:
+                        _trow = {"name": c["name"], "expiry": exp,
+                                 "expiry_date": _exp_iso,
+                                 "server_name": _row_entry["name"],
+                                 "server_id": _row_entry["id"]}
+                        if _past_day:
+                            _rem_total["past"].setdefault(
+                                _past_day, []).append(_trow)
+                        else:
+                            _rem_total["rows"].append(_trow)
                 elif _exp_iso == _rem_tomorrow and now < exp:
                     for _lo in _list_owners:
                         _rem_by_owner.setdefault(
                             _lo, {"rows": [], "tomorrow": 0,
                                   "past": {}})["tomorrow"] += 1
-                    _rem_total["tomorrow"] += 1
+                    if _list_owners:
+                        _rem_total["tomorrow"] += 1
             is_expired = bool((exp and exp <= now) or
                               (limit and used >= limit))
             if is_expired:
