@@ -2012,13 +2012,16 @@ html[data-theme="light"] .credit-num { color: #0b1220; }
 .credit-main .sold-name { white-space: normal; overflow: visible;
   text-overflow: clip; word-break: break-word;
   overflow-wrap: anywhere; line-height: 1.35; }
-.credit-sub { font-size: 13px; font-weight: 700; color: var(--muted);
+/* v6.3.03 (item 3): approved sample colours exactly —
+   server-months-money cyan #00C8FF, date yellow #FFDC00,
+   Paid lime #BEFF00. */
+.credit-sub { font-size: 13px; font-weight: 700; color: #00C8FF;
   word-break: break-word; line-height: 1.35; }
-.credit-when { font-size: 12px; font-weight: 600; color: var(--muted);
+.credit-when { font-size: 12px; font-weight: 600; color: #FFDC00;
   word-break: break-word; line-height: 1.35; }
 .credit-paid-row { display: flex; justify-content: flex-end;
   margin-top: 6px; }
-.credit-paid { flex: none; background: #BFFF00; color: #111827; border-color: #BFFF00; }
+.credit-paid { flex: none; background: #BEFF00; color: #111827; border-color: #BEFF00; }
 /* v6.2.90: credit ✕ button removed (mis-tap risk next to Paid); auto-reconcile stays. */
 /* v6.2.49 (item 5) — CHECK KEYS bar: solid BLUE #60A5FA with dark
    text (NOT red — EXPIRED KEYS is already red), same bar shape.
@@ -2039,7 +2042,15 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
 .check-num { flex: none; width: 30px; text-align: right; color: #fff;
   font-size: 15px; font-weight: 800; line-height: 1.35; }
 html[data-theme="light"] .check-num { color: #0b1220; }
-.check-issues { font-size: 13px; font-weight: 700; color: #FACC15; }
+.check-issues { font-size: 13px; font-weight: 700; color: #FFDC00;
+  word-break: break-word; line-height: 1.35; }
+/* v6.3.03 (item 4): approved sample colours exactly — owner
+   orange #FF9600, server cyan #00DCFF, GB/days yellow
+   #FFDC00, standard pink/red #FF5A5A. */
+.check-owner { color: #FF9600; }
+.check-server-name { color: #00DCFF; }
+.check-gb { color: #FFDC00; }
+.check-std { color: #FF5A5A; }
 .check-server { flex: none; font-size: 12px; font-weight: 800; color: var(--muted);
   background: var(--surface2); border-radius: 8px; padding: 2px 8px; white-space: nowrap; }
 .check-hint { font-size: 13px; color: var(--muted); padding: 8px 2px 2px; }
@@ -3149,8 +3160,10 @@ h2.sec-expired.gem-tile { background: var(--tile-expired); }
   box-shadow: 0 4px 14px rgba(0, 0, 0, .45);
   -webkit-tap-highlight-color: transparent; }
 .dash-refresh-glyph { display: block; line-height: 1; }
+/* v6.3.03 (item 2): still when idle; ONE rotation only when
+   tapped (never spins by itself / endlessly). */
 .dash-float-refresh.spinning .dash-refresh-glyph {
-  animation: dash-refresh-spin .8s linear infinite; }
+  animation: dash-refresh-spin .8s linear 1; }
 @keyframes dash-refresh-spin { to { transform: rotate(360deg); } }
 body.msg-open .dash-float-refresh { display: none; }
 /* (11) SBH dashboard view banner (www93 only): SBH blue, white
