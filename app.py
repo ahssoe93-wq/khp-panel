@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.00"
+APP_VERSION = "6.3.01"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4276,6 +4276,41 @@ def check_key_issues(name, created, expiry, used, limit, protocol, gb,
     return key_warnings(name, created, expiry, used, limit, protocol,
                         gb, owner, presets)
 
+
+def warnings_owner_for_key(name, entry, issuer=None,
+                           backend_owners=None, credit_owner=None):
+    """v6.3.01: TRUE owner for KEYS TO CHECK judging + bucketing.
+
+    The entry owner is NOT the key owner on a shared/legacy
+    backend (AungKhantKyaw__8_2_2027 on WWW's TH45-OUTLINE
+    entry 58: untagged 1500GB/93d = admin's 3M preset exact,
+    but judged with WWW presets it read as a 6M tier and
+    false-flagged). Order: recorded issuer wins; pending-credit
+    owner next (recorded proof); then the TAG RULE — SBH
+    anywhere -> sbh04, WWW prefix / W/www suffix -> www93
+    (bare trailing w is not a tag), X- prefix -> xxx09;
+    untagged on a single-owner backend -> that owner;
+    untagged on MK/WWW's shared backend (server 51/66, where
+    WWW tags www/ww) -> mk10; untagged on any other shared
+    backend -> admin (KHP)."""
+    if issuer:
+        return issuer
+    if credit_owner:
+        return credit_owner
+    owners = set(backend_owners or ())
+    _mk_www = owners == {"mk10", "www93"}
+    _tag = tag_owner_for_name(name, th_xi=_is_th_xi_entry(entry))
+    if _tag is not None:
+        return _tag
+    if _mk_www and re.search(r"ww$", name or "", re.IGNORECASE):
+        return "www93"
+    if len(owners) <= 1:
+        if owners:
+            return next(iter(owners))
+        return (entry or {}).get("owner") or "admin"
+    if _mk_www:
+        return "mk10"
+    return "admin"
 
 def months_for_duration(created, expiry):
     """Whole months between creation and expiry, rounded half-up on
@@ -10064,7 +10099,20 @@ def api_clients(server_id):
     # check must not see it (see real_created_map). The Newest sort
     # above still uses the full created map (stamps are real sort
     # times).
-    _presets = get_user_presets(server.get("owner") or "admin")
+    # v6.3.01: warnings judge by the TRUE owner's presets (tag
+    # rule on shared/legacy backends), never the entry owner's —
+    # an untagged admin key on WWW's TH45 entry was judged with
+    # WWW tiers and false-flagged. Issuer/credit maps are built
+    # here and reused by the list filter below.
+    _issuers = panel_issuers("add")
+    for _k, _v in panel_issuers("move").items():
+        _issuers.setdefault(_k, _v)
+    for _k, _v in panel_issuers("moved_grace").items():
+        _issuers.setdefault(_k, _v)
+    _all_backend_ids = backend_entry_ids()
+    _backend_owners = backend_owners_map()
+    _credit_map = credit_owner_map()
+    _presets_by_owner = {}
     _real_created = real_created_map(server_id)
     # v6.3.00: warnings judge the term from the TRUE issue time —
     # a move/swap row date is the arrival, not the creation.
@@ -10106,6 +10154,20 @@ def api_clients(server_id):
             _pc["warnings"] = []
         else:
             _proto, _gb = _sold_proto_gb(server["type"], _ca)
+            _w_owner = warnings_owner_for_key(
+                c["name"], server,
+                issuer=issuer_for_backend(
+                    c["name"],
+                    _all_backend_ids.get(backend_key(server), ()),
+                    _issuers),
+                backend_owners=_backend_owners.get(
+                    backend_key(server)),
+                credit_owner=_credit_map.get(
+                    (_backend_key_str(backend_key(server)),
+                     c["name"])))
+            if _w_owner not in _presets_by_owner:
+                _presets_by_owner[_w_owner] = get_user_presets(
+                    _w_owner)
             _pc["warnings"] = check_key_issues(
                 c["name"],
                 warnings_created(
@@ -10115,7 +10177,7 @@ def api_clients(server_id):
                     native=c.get("created_at") or 0),
                 c.get("expiry") or 0, _ca.get("used") or 0,
                 _ca.get("limit") or 0, _proto, _gb,
-                server.get("owner") or "admin", _presets)
+                _w_owner, _presets_by_owner[_w_owner])
         _clients_out.append(_pc)
     # v6.2.62 (item 1): the server page lists ONLY this entry's
     # owner's keys — the Dec 7 two-part attribution (see
@@ -10130,18 +10192,10 @@ def api_clients(server_id):
     # rule. The TOTAL count (all owners' keys on this backend) is
     # still returned, and each listed client carries its owner.
     _entry_owner = server.get("owner") or "admin"
-    _issuers = panel_issuers("add")
-    for _k, _v in panel_issuers("move").items():
-        _issuers.setdefault(_k, _v)
-    # v6.2.96: a grace key keeps its issuer, so it stays in its
-    # owner's list on the source entry during the 24h.
-    for _k, _v in panel_issuers("moved_grace").items():
-        _issuers.setdefault(_k, _v)
-    _all_backend_ids = backend_entry_ids()
-    _backend_owners = backend_owners_map()
+    # _issuers / _all_backend_ids / _backend_owners / _credit_map
+    # were built above for the warnings pass (v6.3.01).
     _unassigned_map = unassigned_state_map()
     _proof_map = sales_record_proof_map()
-    _credit_map = credit_owner_map()
     _total_clients = len(_clients_out)
     _owned_out = []
     # v6.2.77: a LEGACY backend (shared-sold before
@@ -14330,11 +14384,24 @@ def _compute_overview_payload():
                         latest_move_maps[full["id"]].get(c["name"]),
                         carried_maps.get(full["id"])))
                 _c_proto, _c_gb = _sold_proto_gb(full["type"], _ca)
-                _c_owner = _list_key_owner(
-                    c["name"], full, _list_issuer_map,
-                    all_backend_ids,
-                    _backend_owners, _unassigned_map, _proof_map,
-                    _credit_map)
+                # v6.3.01: TRUE owner by issuer -> credit -> TAG
+                # RULE -> untagged rule (shared untagged = admin,
+                # MK/WWW backend untagged = mk10), judged with
+                # that owner's presets and bucketed ONLY there.
+                # The old _list_key_owner left shared untagged
+                # keys 'unassigned' and legacy copies put the row
+                # in every backend owner's list (WWW saw admin's
+                # AungKhantKyaw 1500GB/93d as a WWW 6M error).
+                _c_owner = warnings_owner_for_key(
+                    c["name"], full,
+                    issuer=issuer_for_backend(
+                        c["name"], same_backend_ids,
+                        _list_issuer_map),
+                    backend_owners=_backend_owners.get(
+                        backend_key(full)),
+                    credit_owner=_credit_map.get(
+                        (_backend_key_str(backend_key(full)),
+                         c["name"])))
                 _c_entry = _backend_owner_entry.get(
                     (backend_key(full), _c_owner)) or full
                 _c_presets = _check_presets.get(_c_owner)
@@ -14346,19 +14413,12 @@ def _compute_overview_payload():
                     _ca.get("used") or 0, _ca.get("limit") or 0,
                     _c_proto, _c_gb, _c_owner, _c_presets)
                 if _issues:
-                    # v6.2.77: legacy backend CHECK rows are
-                    # all-visible too — one copy per backend
-                    # owner (plus the bucket owner), each
-                    # pointing at that owner's entry. Issues
-                    # are judged once, as before.
+                    # v6.3.01: ONE row, in the TRUE owner's bucket
+                    # only — no legacy all-visible copies, so a
+                    # reseller's KEYS TO CHECK count holds only
+                    # their own keys and TOTAL never duplicates.
                     _cbk = backend_key(full)
-                    if _backend_key_str(_cbk) in _legacy_bks:
-                        _check_owners = sorted(
-                            (set(_backend_owners.get(_cbk, ()))
-                             | {_c_owner})
-                            - {"unassigned"}) or [_c_owner]
-                    else:
-                        _check_owners = [_c_owner]
+                    _check_owners = [_c_owner]
                     for _co in _check_owners:
                         _ce = _backend_owner_entry.get(
                             (_cbk, _co)) or full
