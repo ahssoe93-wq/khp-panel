@@ -2033,7 +2033,12 @@ h2.sec-check { color: #0b1220; background: #60A5FA;
 .check-list { border-color: #60A5FA; }
 .check-row { display: flex; align-items: flex-start; gap: 8px; }
 .check-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.check-main .sold-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.check-main .sold-name { white-space: normal; overflow: visible;
+  text-overflow: clip; word-break: break-word; overflow-wrap: anywhere;
+  line-height: 1.35; }
+.check-num { flex: none; width: 30px; text-align: right; color: #fff;
+  font-size: 15px; font-weight: 800; line-height: 1.35; }
+html[data-theme="light"] .check-num { color: #0b1220; }
 .check-issues { font-size: 13px; font-weight: 700; color: #FACC15; }
 .check-server { flex: none; font-size: 12px; font-weight: 800; color: var(--muted);
   background: var(--surface2); border-radius: 8px; padding: 2px 8px; white-space: nowrap; }
@@ -3048,14 +3053,21 @@ h2.sec-reminder { color: #0b1220; background: #BFFF00; }
 .rem-badge-green { background: #16a34a; color: #fff; }
 .rem-list { margin: 8px 0; }
 .rem-sub { font-size: 13px; color: var(--muted); margin: 2px 2px 8px; }
-.rem-row { display: flex; align-items: center; gap: 10px;
+.rem-row { display: flex; align-items: flex-start; gap: 10px;
   background: #fff; color: #0b1220; border-radius: 10px;
   padding: 10px 12px; margin: 0 0 6px; cursor: pointer;
   box-sizing: border-box; width: 100%;
   -webkit-tap-highlight-color: transparent; }
 .rem-check { width: 20px; height: 20px; flex: none; margin: 0; }
+.rem-main { flex: 1 1 auto; min-width: 0; display: flex;
+  flex-direction: column; gap: 1px; }
+.rem-line1 { display: flex; align-items: flex-start; gap: 8px; }
 .rem-name { flex: 1 1 auto; min-width: 0; font-weight: 700;
-  font-size: 15px; word-break: break-all; }
+  font-size: 15px; word-break: break-all; line-height: 1.35; }
+.rem-server { font-size: 13px; font-weight: 700; color: #2563eb;
+  line-height: 1.35; word-break: break-word; }
+.rem-server.tappable { cursor: pointer;
+  -webkit-tap-highlight-color: transparent; }
 .rem-date { flex: none; color: #dc2626; font-weight: 800;
   font-size: 13px; }
 .rem-row.rem-done .rem-name { text-decoration: line-through;
@@ -3188,8 +3200,9 @@ html[data-theme="light"] .moved-day-num { color: #0b1220; }
 .moved-day-main .sold-name { white-space: normal; overflow: visible;
   text-overflow: clip; word-break: break-word;
   overflow-wrap: anywhere; line-height: 1.35; }
-.moved-day-route { font-size: 13px; font-weight: 700;
-  word-break: break-word; line-height: 1.35; }
+.moved-day-route { font-size: 11.5px; font-weight: 700;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  letter-spacing: -0.2px; line-height: 1.35; }
 .moved-from-srv { color: #F97316; }
 .moved-route-arrow { color: var(--muted); }
 .moved-to-srv { color: #22C55E; }
