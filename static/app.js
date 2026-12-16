@@ -6950,20 +6950,91 @@ function fromBadgeInfoText(serverName, cc, movedAt) {
   const origin = serverName || cc || '';
   return 'From ' + origin + (when ? ' \u2022 ' + when : '');
 }
+/* v6.2.98 (item 2): From-badge popup old-key status + tap-anywhere.
+   While the old key still lives on the origin server, tapping
+   ANYWHERE on the popup (title, body, backdrop) except the Close
+   button jumps to that old key (goSoldKey on from_old_server_id);
+   Close only closes. Once deleted, no tap jumps. The tap target
+   + countdown timer are cleared whenever the shared action modal
+   opens for anything else or closes (open/closeActionModal). */
+let FROM_INFO_TAP = null;
+let FROM_INFO_TIMER = null;
+function clearFromInfoState() {
+  FROM_INFO_TAP = null;
+  if (FROM_INFO_TIMER) { clearInterval(FROM_INFO_TIMER); FROM_INFO_TIMER = null; }
+  try {
+    const m = document.getElementById('action-modal');
+    if (m) m.onclick = null;
+  } catch (e) { /* no modal host (tests) */ }
+}
+function fromInfoPopupTap(ev) {
+  if (!FROM_INFO_TAP) return;
+  const t = ev && ev.target;
+  // Close is the ONE exception: it only closes, never jumps.
+  if (t && t.closest && t.closest('.from-info-close')) return;
+  const tap = FROM_INFO_TAP;
+  clearFromInfoState();
+  closeActionModal();
+  goSoldKey(tap.serverId, tap.keyName, ev);
+}
+function fromOldCountdownText(deleteAt, nowSec) {
+  // "Old key deletes in 23h 5m" — live from from_old_delete_at.
+  const left = Math.max(0, Math.floor(deleteAt - nowSec));
+  const h = Math.floor(left / 3600);
+  const min = Math.floor((left % 3600) / 60);
+  return 'Old key deletes in ' + h + 'h ' + min + 'm';
+}
 function showFromBadge(el) {
   const ds = (el && el.dataset) || {};
   const serverName = ds.fromServer || '';
   const cc = ds.fromCountry || '';
   const when = fmtMovedDateTime(ds.movedAt || '');
-  const text = fromBadgeInfoText(serverName, cc, ds.movedAt || '');
+  const keyName = ds.keyName || '';
+  const oldServerId = ds.fromOldServerId || '';
+  const deleteAt = graceTs(ds.fromOldDeleteAt || '');
+  const deletedAt = graceTs(ds.fromOldDeletedAt || '');
+  const nowSec = Date.now() / 1000;
+  // Status line under the moved date/time: deleted (red) wins;
+  // otherwise a future delete_at counts down live (orange).
+  let statusHtml = '', statusText = '';
+  if (deletedAt) {
+    statusText = 'Old key deleted';
+    statusHtml = '<div class="from-info-status from-info-deleted">' +
+      'Old key deleted</div>' +
+      '<div class="from-info-deleted-when">' +
+      esc(fmtMovedDateTime(deletedAt)) + '</div>';
+  } else if (deleteAt && deleteAt > nowSec) {
+    statusText = fromOldCountdownText(deleteAt, nowSec);
+    statusHtml = '<div class="from-info-status from-info-pending" ' +
+      'id="from-info-countdown">' + esc(statusText) + '</div>';
+  }
+  const text = fromBadgeInfoText(serverName, cc, ds.movedAt || '') +
+    (statusText ? ' • ' + statusText : '');
+  const tappable = !deletedAt && !!oldServerId && !!keyName;
   try {
     if (document.getElementById('action-modal')) {
       openActionModal('Moved from',
+        '<div class="from-info' + (tappable ? ' from-info-tappable' : '') + '">' +
         '<div class="from-info-server">' +
         esc(serverName || cc) + '</div>' +
         (when ? '<div class="from-info-when">' + esc(when) + '</div>' : '') +
+        statusHtml +
         '<div style="height:14px"></div>' +
-        '<button class="btn ghost block" onclick="closeActionModal()">Close</button>');
+        '<button class="btn ghost block from-info-close" ' +
+        'onclick="event.stopPropagation();closeActionModal()">Close</button></div>');
+      if (tappable) {
+        FROM_INFO_TAP = {serverId: oldServerId, keyName: keyName};
+        document.getElementById('action-modal').onclick = fromInfoPopupTap;
+      }
+      if (!deletedAt && deleteAt && deleteAt > nowSec) {
+        // Live countdown: re-render the line while the popup is
+        // open; clearFromInfoState stops it on close / re-open.
+        FROM_INFO_TIMER = setInterval(() => {
+          const cd = document.getElementById('from-info-countdown');
+          if (!cd) { clearFromInfoState(); return; }
+          cd.textContent = fromOldCountdownText(deleteAt, Date.now() / 1000);
+        }, 20000);
+      }
       return text;
     }
   } catch (e) { /* fall through to the toast */ }
@@ -6978,11 +7049,19 @@ function fromBadgeHtml(c) {
   // (from_server_name) + moved date/time (moved_at); absent
   // fields fall back to the country only. Data rides data-*
   // attributes (esc()d), never inline JS strings.
+  // v6.2.98 (item 2): + key name and the old key's origin server
+  // / pending delete_at / deleted_at for the popup status line
+  // and its tap-anywhere jump to the old key.
+  const attr = v => esc(v == null ? '' : v);
   return '<span class="pill-from" role="button" ' +
     'title="Tap to see where this key came from" ' +
     'data-from-server="' + esc(serverName) + '" ' +
     'data-from-country="' + esc(cc) + '" ' +
-    'data-moved-at="' + esc(c.moved_at == null ? '' : c.moved_at) + '" ' +
+    'data-moved-at="' + attr(c.moved_at) + '" ' +
+    'data-key-name="' + attr(c.name) + '" ' +
+    'data-from-old-server-id="' + attr(c.from_old_server_id) + '" ' +
+    'data-from-old-delete-at="' + attr(c.from_old_delete_at) + '" ' +
+    'data-from-old-deleted-at="' + attr(c.from_old_deleted_at) + '" ' +
     'onclick="event.stopPropagation();showFromBadge(this)">From' +
     (cc ? ' ' + esc(cc) : '') + '</span>';
 }
@@ -7073,39 +7152,42 @@ function viewMovedDate(owner, iso, ev) {
   MOVED_DATE[owner] = iso;
   renderServers();
 }
-function movedRowHtml(m, i) {
-  // Tappable like a sold-box buyer row: jumps to the key on its
-  // CURRENT (target) server. Line 1 the name, line 2 the arrow +
-  // who moved it + when ("SG → JP • moved by STH • Today").
-  const n = esc(m.name).replace(/'/g, "\\'");
-  const todayIso = (MOVES && MOVES.date) || '';
-  const when = m.date === todayIso ? 'Today' : fmtSoldDate(m.date);
-  return '<div class="sold-row moved-row tappable" onclick="goSoldKey(' + m.server_id + ', \'' + n + '\', event)">' +
-    '<span class="sold-num">' + (i + 1) + '.</span>' +
-    '<span class="moved-main"><span class="sold-name">' + esc(m.name) + '</span>' +
-    '<span class="moved-sub">' + esc(m.from_country) + ' → ' + esc(m.to_country) +
-    ' • moved by ' + esc(m.moved_by_display || m.moved_by) + ' • ' + when + '</span></span>' +
-    '<span class="sold-chev">›</span></div>';
+function movedRowHtml(m, i, fallbackWhen) {
+  // v6.2.98 (item 3): today's moved rows use the EXACT same
+  // renderer/markup as the last-30-days day lists
+  // (movedDayKeyRowHtml) — one format everywhere.
+  return movedDayKeyRowHtml(m, i, fallbackWhen);
 }
 function movedDayCacheKey(ctxKey, dayIso) { return ctxKey + '|' + dayIso; }
-function movedDayKeyRowHtml(k, i) {
-  // v6.2.97 (item 12): '1. Name' (white number, aligned column),
-  // origin server orange -> target server green, date+time.
-  // Tap jumps to the key on its target server (goSoldKey).
-  const n = esc(k.name).replace(/'/g, "\\'");
-  const tap = k.to_server_id
-    ? ' onclick="goSoldKey(' + k.to_server_id + ', \'' + n + '\', event)"'
+function movedDayKeyRowHtml(k, i, fallbackWhen) {
+  // v6.2.97 (item 12) + v6.2.98 (item 3): the ONE moved-row
+  // format for today AND day lists — line 1 '1. Name' (white
+  // aligned number, full name wraps), line 2 origin server
+  // ORANGE -> target server GREEN (exact server names; country
+  // code only when a name is absent), line 3 moved date+time
+  // (fmtMovedDateTime(moved_at); fallback Today / the day's
+  // date). Tap jumps to the key on its target server.
+  const n = esc(k.name || '').replace(/'/g, "\\'");
+  const targetId = k.to_server_id || k.server_id || '';
+  const tap = targetId
+    ? ' onclick="goSoldKey(' + (k.to_server_id || k.server_id) +
+      ', \'' + n + '\', event)"'
     : '';
-  return '<div class="moved-day-key tappable"' + tap + '>' +
+  const fromName = k.from_server || countryCode(k.from_country || '');
+  const toName = k.to_server || countryCode(k.to_country || '');
+  const todayIso = (MOVES && MOVES.date) || '';
+  const when = fmtMovedDateTime(k.moved_at) ||
+    (k.date ? (k.date === todayIso ? 'Today' : fmtSoldDate(k.date))
+      : (fallbackWhen || ''));
+  return '<div class="moved-day-key' + (targetId ? ' tappable' : '') + '"' + tap + '>' +
     '<span class="moved-day-num">' + (i + 1) + '.</span>' +
     '<span class="moved-day-main">' +
-    '<span class="sold-name">' + esc(k.name) + '</span>' +
+    '<span class="sold-name">' + esc(k.name || '') + '</span>' +
     '<span class="moved-day-route">' +
-    '<span class="moved-from-srv">' + esc(k.from_server || '') + '</span>' +
+    '<span class="moved-from-srv">' + esc(fromName) + '</span>' +
     ' <span class="moved-route-arrow">\u2192</span> ' +
-    '<span class="moved-to-srv">' + esc(k.to_server || '') + '</span></span>' +
-    '<span class="moved-day-when">' +
-    esc(fmtMovedDateTime(k.moved_at)) + '</span>' +
+    '<span class="moved-to-srv">' + esc(toName) + '</span></span>' +
+    '<span class="moved-day-when">' + esc(when) + '</span>' +
     '</span><span class="sold-chev">\u203a</span></div>';
 }
 function movedDayKeysHtml(ctxKey, dayIso) {
@@ -7123,8 +7205,11 @@ function movedDayKeysHtml(ctxKey, dayIso) {
     return '<div class="moved-day-keys"><div class="moved-day-empty">' +
       'No moved keys on ' + esc(fmtSoldDate(dayIso)) + '.</div></div>';
   }
+  const todayIso = (MOVES && MOVES.date) || '';
+  const fallbackWhen = dayIso === todayIso ? 'Today' : fmtSoldDate(dayIso);
   return '<div class="moved-day-keys">' +
-    keys.map(movedDayKeyRowHtml).join('') + '</div>';
+    keys.map((k, idx) => movedDayKeyRowHtml(k, idx, fallbackWhen)).join('') +
+    '</div>';
 }
 async function fetchMovedDay(ctxKey, ctxOwner, dayIso) {
   const ck = movedDayCacheKey(ctxKey, dayIso);
@@ -7177,7 +7262,8 @@ function movedListHtml(day, hist, viewIso, isToday, ctxKey, ctxOwner) {
   } else {
     inner = '<div class="sold-label">' + (isToday ? "Today's moved keys"
         : fmtSoldDate(viewIso) + ' moved keys') + '</div>' +
-      rows.map(movedRowHtml).join('') +
+      rows.map((r, idx) => movedRowHtml(r, idx,
+        isToday ? 'Today' : fmtSoldDate(viewIso))).join('') +
       ((day.total || 0) > rows.length
         ? '<div class="sold-more">+ ' + ((day.total || 0) - rows.length) + ' more moved keys ' +
           (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
@@ -7304,23 +7390,51 @@ function creditRowsFor(owner) {
   if (owner === 'total') return rows;
   return rows.filter(r => r.owner === owner);
 }
+function creditIssuedText(r) {
+  // "16 Dec 2026, 9:15 AM" from created_at epoch; fallback the
+  // created_date day ("16 Dec 2026") when no epoch arrived.
+  const dt = fmtMovedDateTime(r && r.created_at);
+  if (dt) return dt;
+  const iso = (r && r.created_date) || '';
+  const p = String(iso).slice(0, 10).split('-');
+  if (p.length === 3 && +p[1] >= 1 && +p[1] <= 12) {
+    return (+p[2]) + ' ' + MONTHS_SHORT[+p[1] - 1] + ' ' + p[0];
+  }
+  return iso ? String(iso) : '';
+}
 function creditListHtml(rows) {
   if (!rows.length) {
     return '<div class="sold-list credit-list"><div class="sold-empty">No pending credit — nothing owed.</div></div>';
   }
-  const inner = rows.map(r => {
-    const n = esc(r.name).replace(/'/g, "\\'");
-    const wait = r.days_waiting === 0 ? 'issued today'
+  // v6.2.98 (item 4): numbered card, 3 lines — '1. FullName'
+  // (wraps, never truncates), 'SERVER - 1M - 5,000 Ks', issued
+  // date+time + waiting ('16 Dec 2026, 9:15 AM - today' /
+  // '15 Dec 2026, 3:30 PM - 1 day waiting'). Paid sits at the
+  // BOTTOM of the card (bottom-right row, lime). CRITICAL: ONLY
+  // the Paid button marks paid — the card itself has NO onclick
+  // at all (no goSoldKey jump, no paid on a card tap).
+  const inner = rows.map((r, i) => {
+    const n = esc(r.name || '').replace(/'/g, "\\'");
+    const wait = r.days_waiting == null ? ''
+      : r.days_waiting === 0 ? 'today'
       : r.days_waiting === 1 ? '1 day waiting'
       : r.days_waiting + ' days waiting';
-    return '<div class="sold-row credit-row tappable" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
-      '<span class="credit-main"><span class="sold-name">' + esc(r.name) + '</span>' +
-      '<span class="credit-sub">' + esc(r.server_name) + ' • ' + r.months + 'M • issued ' +
-      esc(fmtSoldDate(r.created_date)) + ' • ' + wait + '</span></span>' +
-      '<span class="credit-amt">' + fmtKs(r.price_ks) + '</span>' +
+    const issued = creditIssuedText(r);
+    const whenLine = issued && wait ? issued + ' - ' + wait
+      : (issued || wait);
+    return '<div class="sold-row credit-row">' +
+      '<span class="credit-num">' + (i + 1) + '.</span>' +
+      '<span class="credit-main">' +
+      '<span class="sold-name">' + esc(r.name || '') + '</span>' +
+      '<span class="credit-sub">' + esc(r.server_name || '') + ' - ' +
+      r.months + 'M - ' + fmtKs(r.price_ks) + '</span>' +
+      (whenLine
+        ? '<span class="credit-when">' + esc(whenLine) + '</span>' : '') +
       (VIEW_AS ? '' :
+      '<span class="credit-paid-row">' +
       '<button type="button" class="btn sm credit-paid" onclick="event.stopPropagation();markCreditPaid(' +
-      r.server_id + ', \'' + n + '\', this)">Paid</button>') + '</div>';
+      r.server_id + ', \'' + n + '\', this)">Paid</button></span>') +
+      '</span></div>';
   }).join('');
   return '<div class="sold-list credit-list">' + inner + '</div>';
 }
@@ -9755,6 +9869,9 @@ async function toggleKey(serverId, name, enable, btn, proto) {
 }
 /* ---- shared Renew / Edit-GB modal (base.html #action-modal) ---- */
 function openActionModal(title, bodyHtml) {
+  // v6.2.98 (item 2): a fresh modal never inherits the From
+  // popup's tap-anywhere jump or countdown timer.
+  clearFromInfoState();
   document.getElementById('action-title').textContent = title;
   document.getElementById('action-body').innerHTML = bodyHtml;
   document.getElementById('action-body').style.display = '';
@@ -9762,6 +9879,7 @@ function openActionModal(title, bodyHtml) {
   document.getElementById('action-modal').classList.add('open');
 }
 function closeActionModal() {
+  clearFromInfoState();
   document.getElementById('action-modal').classList.remove('open');
 }
 function showActionResult(name, link, note, link2, gb) {
