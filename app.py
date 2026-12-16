@@ -807,6 +807,8 @@ def _ensure_v6296_tables(db):
                       to_server_id INTEGER NOT NULL,
                       from_country TEXT NOT NULL DEFAULT '',
                       to_country TEXT NOT NULL DEFAULT '',
+                      from_server_name TEXT NOT NULL DEFAULT '',
+                      to_server_name TEXT NOT NULL DEFAULT '',
                       moved_at INTEGER NOT NULL,
                       delete_at INTEGER NOT NULL,
                       grace_done INTEGER NOT NULL DEFAULT 0,
@@ -837,6 +839,24 @@ def _ensure_v6296_tables(db):
                       PRIMARY KEY (server_id, name))""")
 
 
+def _ensure_v6297_columns(db):
+    """v6.2.97 columns (migration-safe, SQLite 3.31): panel_moves
+    gains proto (the moved key's protocol, for /api/moved-keys)
+    and moved_grace gains the exact origin/target server display
+    names (item 4's from-badge on the grace card). Existing rows
+    keep '' — old moves report best-available, new moves record
+    the exact values. No-op when a table does not exist yet (a
+    fresh DB gets the columns from its CREATE TABLE)."""
+    for table, col in (("panel_moves", "proto"),
+                       ("moved_grace", "from_server_name"),
+                       ("moved_grace", "to_server_name")):
+        cols = [r[1] for r in
+                db.execute("PRAGMA table_info(%s)" % table)]
+        if cols and col not in cols:
+            db.execute("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL "
+                       "DEFAULT ''" % (table, col))
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -851,6 +871,7 @@ def ensure_schema():
         db = sqlite3.connect(DB_PATH)
         try:
             _ensure_v6296_tables(db)
+            _ensure_v6297_columns(db)
             db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
                               server_id INTEGER NOT NULL,
                               name TEXT NOT NULL,
@@ -941,7 +962,8 @@ def ensure_schema():
                               orig_created_at INTEGER,
                               months INTEGER,
                               carried_used_bytes INTEGER NOT NULL DEFAULT 0,
-                              orig_limit_bytes INTEGER NOT NULL DEFAULT 0)""")
+                              orig_limit_bytes INTEGER NOT NULL DEFAULT 0,
+                              proto TEXT NOT NULL DEFAULT '')""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_moves_to "
                        "ON panel_moves(to_server_id, key_name, moved_at)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_moves_from "
@@ -1617,7 +1639,8 @@ def init_db():
                       orig_created_at INTEGER,
                       months INTEGER,
                       carried_used_bytes INTEGER NOT NULL DEFAULT 0,
-                      orig_limit_bytes INTEGER NOT NULL DEFAULT 0)""")
+                      orig_limit_bytes INTEGER NOT NULL DEFAULT 0,
+                      proto TEXT NOT NULL DEFAULT '')""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_moves_to "
                "ON panel_moves(to_server_id, key_name, moved_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_moves_from "
@@ -1770,6 +1793,7 @@ def init_db():
                       created_at INTEGER NOT NULL,
                       updated_at INTEGER NOT NULL)""")
     _ensure_v6296_tables(db)
+    _ensure_v6297_columns(db)
     _seed_telegram_mapping(db)
     db.commit()
     migrate_legacy_admin(db)
@@ -2023,7 +2047,7 @@ def note_key_deleted(server_id, name, remove_sale=False):
     # hand), drops its carried-usage record, and — only when the
     # sale itself is being removed — its extension-sale rows.
     try:
-        db.execute("UPDATE moved_grace SET grace_done=1 "
+        db.execute("DELETE FROM moved_grace "
                    "WHERE from_server_id=? AND key_name=?",
                    (server_id, name))
         db.execute("DELETE FROM key_carried "
@@ -2301,6 +2325,11 @@ def _with_carried(c, move_row):
     ca["used"] = (c.get("used") or 0) + carried
     if orig:
         ca["limit"] = orig
+        # v6.2.97: lifetime used at/past the intended limit reads
+        # over-limit even though the live counter (post-rename /
+        # post-move) is still under the remaining backend limit.
+        if ca["used"] >= orig and ca.get("status") == "active":
+            ca["status"] = "over-limit"
     return ca
 
 
@@ -2480,7 +2509,7 @@ def sold_created_map(server_id):
 # ---------------------------------------------------------------- v6.2.22 (W2, items 2+4): moved keys
 def note_move(key_name, from_server, to_server, moved_by,
               orig_created_at=None, months=None,
-              carried_used_bytes=0, orig_limit_bytes=0):
+              carried_used_bytes=0, orig_limit_bytes=0, proto=""):
     """One panel_moves row per move. from_server / to_server are
     server DB rows (dicts); the move time is now. History is kept
     forever — moving the same key again adds another row, and the
@@ -2495,15 +2524,16 @@ def note_move(key_name, from_server, to_server, moved_by,
         "INSERT INTO panel_moves(key_name, from_server_id, "
         "to_server_id, from_country, to_country, from_server_name, "
         "to_server_name, moved_by, moved_at, orig_created_at, months, "
-        "carried_used_bytes, orig_limit_bytes) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "carried_used_bytes, orig_limit_bytes, proto) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (key_name, from_server["id"], to_server["id"],
          from_server.get("country") or "",
          to_server.get("country") or "",
          from_server.get("name") or "",
          to_server.get("name") or "",
          moved_by, int(time.time()), orig_created_at, months,
-         int(carried_used_bytes or 0), int(orig_limit_bytes or 0)))
+         int(carried_used_bytes or 0), int(orig_limit_bytes or 0),
+         proto or ""))
     db.commit()
 
 
@@ -2629,6 +2659,26 @@ def grace_fingerprint(password, uuid_value):
     cleanup deletes only while the live key still matches."""
     raw = "%s|%s" % (password or "", uuid_value or "")
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+GRACE_CAP_BYTES = 20 * 1073741824  # v6.2.97 item 8: 20.0 GB
+
+
+def grace_cap_plan(lifetime_used_bytes, carried_before_bytes=0):
+    """v6.2.97 (item 8): the OLD grace key's GB cap at move time.
+    The grace key keeps a 20 GB TOTAL lifetime limit: intended =
+    max(20 GiB, lifetime used) — a key already past 20 GB gets
+    limit = its used (no more traffic, never instantly negative),
+    a key under 20 GB may use up to 20 GB in total during grace.
+    Returns (intended_limit, backend_limit): the backend limit
+    subtracts the carried-before part (the live counter counts
+    against it) and floors at 1 byte so it can never read as
+    unlimited. The new target key keeps its full GB untouched."""
+    lifetime = max(int(lifetime_used_bytes or 0), 0)
+    carried_before = max(int(carried_before_bytes or 0), 0)
+    intended = max(GRACE_CAP_BYTES, lifetime)
+    backend = max(intended - carried_before, 1)
+    return intended, backend
 
 
 def move_sale_server_id(orig_created_at, moved_at, from_server_id,
@@ -2757,6 +2807,47 @@ def clear_carried(server_id, name):
     db.commit()
 
 
+def record_edit_carried(server_id, new_name, rec, gb_changed):
+    """v6.2.97 (item 3): persist an Edit's carried-usage outcome
+    (the _edit_* annotations panels.py stamps on the result).
+    A rename (3X-UI stats orphaned / Marzban recreated) or a GB
+    change records lifetime used + intended limit — a GB-only
+    edit must NEVER clear the carried record, its intended limit
+    simply follows the new GB. Recording on every rename also
+    supersedes a stale move-row orig limit when the GB changed
+    with zero used. The one clear case: renamed to unlimited
+    with zero used — nothing to carry, and a stale move record
+    must not resurrect a limit. A time/price-only edit leaves
+    the existing record exactly as it was."""
+    if not rec or rec.get("_edit_used_preserved") is None:
+        return
+    if not (rec.get("_edit_renamed") or gb_changed):
+        return
+    preserved = int(rec.get("_edit_used_preserved") or 0)
+    intended = int(rec.get("_edit_intended_limit") or 0)
+    if preserved or intended:
+        record_key_carried(server_id, new_name, preserved, intended)
+    else:
+        clear_carried(server_id, new_name)
+
+
+def gb_change_backend(server_id, name, intended_bytes):
+    """v6.2.97 (item 3): a GB-only limit change (the /gb
+    endpoints) with a carried record: the backend limit is the
+    new intended limit minus carried-before, and the record's
+    intended limit follows — the carried used is never cleared
+    or handed back twice. Returns (backend_bytes,
+    carried_before, had_carried)."""
+    prev = effective_carried(
+        server_id, name, latest_move_for_server(server_id).get(name),
+        key_carried_map(server_id)) or {}
+    carried_before = int(prev.get("carried_used_bytes") or 0)
+    had = bool(carried_before or prev.get("orig_limit_bytes"))
+    backend = max(int(intended_bytes) - carried_before, 1) \
+        if intended_bytes else 0
+    return backend, carried_before, had
+
+
 def move_credit_row(db, from_server_id, to_server_id, name):
     """v6.2.96 (item 11): a credit key changed to another server —
     its panel_credits row MOVES to the target (same name, owner,
@@ -2804,7 +2895,8 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
     + changed same day, else on its original day/server), audit.
     A down backend leaves the row pending for the next load; a
     key already gone, or a different key reusing the name, is
-    marked done and never deleted. Returns deleted names."""
+    its grace row removed and never deleted. Returns
+    deleted names."""
     now = int(now or time.time())
     db = get_db()
     try:
@@ -2826,8 +2918,8 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
         row = dict(r)
         srv = get_server(row["from_server_id"])
         if not srv:
-            db.execute("UPDATE moved_grace SET grace_done=1 "
-                       "WHERE id=?", (row["id"],))
+            db.execute("DELETE FROM moved_grace WHERE id=?",
+                       (row["id"],))
             db.commit()
             continue
         try:
@@ -2839,10 +2931,13 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
         except Exception:  # noqa: BLE001 - backend down: retry later
             continue
         if not cur:
-            db.execute("UPDATE moved_grace SET grace_done=1 "
-                       "WHERE id=?", (row["id"],))
+            db.execute("DELETE FROM moved_grace WHERE id=?",
+                       (row["id"],))
             db.execute("DELETE FROM panel_keys WHERE server_id=? "
                        "AND name=? AND source='moved_grace'",
+                       (row["from_server_id"], row["key_name"]))
+            db.execute("DELETE FROM key_carried WHERE server_id=? "
+                       "AND name=?",
                        (row["from_server_id"], row["key_name"]))
             db.commit()
             continue
@@ -2852,8 +2947,8 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
                 fp != row["key_fingerprint"]:
             # A different key reused the name (swap / recreate) —
             # it is not the moved old key; never delete it.
-            db.execute("UPDATE moved_grace SET grace_done=1 "
-                       "WHERE id=?", (row["id"],))
+            db.execute("DELETE FROM moved_grace WHERE id=?",
+                       (row["id"],))
             db.commit()
             _audit("key_moved_grace_skipped",
                    "Moved old key %s on %s is no longer the same "
@@ -2870,10 +2965,13 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
                 client.delete_user(row["key_name"])
         except Exception:  # noqa: BLE001 - retry on next load
             continue
-        db.execute("UPDATE moved_grace SET grace_done=1 WHERE id=?",
+        db.execute("DELETE FROM moved_grace WHERE id=?",
                    (row["id"],))
         db.execute("DELETE FROM panel_keys WHERE server_id=? "
                    "AND name=? AND source='moved_grace'",
+                   (row["from_server_id"], row["key_name"]))
+        db.execute("DELETE FROM key_carried WHERE server_id=? "
+                   "AND name=?",
                    (row["from_server_id"], row["key_name"]))
         db.commit()
         _audit("key_moved_grace_deleted",
@@ -2919,6 +3017,87 @@ def _maybe_cleanup_moved_grace_async():
             _GRACE_CLEANUP_LOCK.release()
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+# ---------------------------------------------------------------- v6.2.97 (item 7): grace expiry thread
+# The moved old key must die at 24h even if NOBODY opens the
+# panel. One daemon thread per worker loops every ~60s; an flock
+# on a lock file beside the DB elects ONE worker per round to run
+# the cleanup (gunicorn runs 4 workers; the opportunistic cleanup
+# above stays as the in-request fast path). If the lock holder
+# dies, another worker wins the next round — the lock is taken
+# per round, never held for the process lifetime. A down backend
+# leaves its grace row pending (see _cleanup_moved_grace) and the
+# next round retries; the thread itself never crashes the app.
+GRACE_THREAD_INTERVAL = 60
+_GRACE_THREAD_STARTED = [False]
+_GRACE_THREAD_LOCK = threading.Lock()
+
+
+def _grace_cleanup_round():
+    """One background grace-cleanup round. Returns the deleted
+    names, or None when another worker holds this round's flock.
+    Drains in batches of 50 (cap 20 batches) so a backlog after
+    downtime clears in one round; a round that deletes nothing
+    (every due backend down) stops at once and retries next
+    round. Runs inside an app context (get_db / audit)."""
+    import fcntl
+    lock_path = DB_PATH + ".grace.lock"
+    try:
+        fh = open(lock_path, "a+")
+    except OSError:
+        fh = None
+    if fh is not None:
+        try:
+            fcntl.flock(fh.fileno(),
+                        fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return None  # another worker owns this round
+    try:
+        deleted = []
+        with app.app_context():
+            for _ in range(20):
+                batch = _cleanup_moved_grace(limit=50)
+                deleted.extend(batch)
+                if len(batch) < 50:
+                    break
+        return deleted
+    finally:
+        if fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fh.close()
+
+
+def _grace_cleanup_loop():
+    # First round after one interval: a just-started worker must
+    # not race the opportunistic cleanup on the first page load,
+    # and short-lived test processes exit before touching a
+    # backend. Overdue rows still die within ~60s of startup.
+    while True:
+        time.sleep(GRACE_THREAD_INTERVAL)
+        try:
+            _grace_cleanup_round()
+        except Exception:  # noqa: BLE001 - retry next round
+            pass
+
+
+def start_grace_cleanup_thread():
+    """Start the grace-expiry daemon once per process (reloader /
+    double-import safe). KHP_DISABLE_GRACE_THREAD=1 opts out
+    (tests). Returns True when this call started it."""
+    if os.environ.get("KHP_DISABLE_GRACE_THREAD") == "1":
+        return False
+    with _GRACE_THREAD_LOCK:
+        if _GRACE_THREAD_STARTED[0]:
+            return False
+        _GRACE_THREAD_STARTED[0] = True
+    threading.Thread(target=_grace_cleanup_loop, daemon=True,
+                     name="moved-grace-cleanup").start()
+    return True
 
 
 def _move_row_public(r, display_names):
@@ -7739,9 +7918,15 @@ def current_user():
     over the (empty) session, so _owned_server, _audit, the issuer
     in note_key_created and sale staging all see the TRUE actor."""
     try:
+        as_user = getattr(g, "as_user", None)
         bot = getattr(g, "bot_actor", None)
     except RuntimeError:
-        bot = None
+        as_user = bot = None
+    if as_user:
+        # v6.2.97 (item 11): WWW viewing SBH's dashboard read-only
+        # (?as=sbh04 on a supported GET) — every owner-scoped read
+        # below resolves to sbh04 for this request only.
+        return dict(as_user)
     if bot:
         return {"username": bot["username"], "role": bot["role"],
                 "display_name": bot["display_name"]}
@@ -7755,6 +7940,88 @@ def owner_key():
     Admin, the reseller username otherwise."""
     u = current_user()
     return "admin" if u["role"] == "admin" else u["username"]
+
+
+# v6.2.97 (item 11): WWW -> SBH dashboard view. Session user
+# www93 ONLY may read sbh04's dashboard data with ?as=sbh04 on
+# the supported GET endpoints below (read-only: any write with
+# as= is 403, sbh04 with as=www93 is 403, the admin is unchanged
+# — as= is ignored for the admin's own full view). The override
+# is request-scoped via g.as_user; current_user()/owner_key()/
+# list_servers()/_owned_server() then scope every read to sbh04.
+AS_VIEW_PAIR = ("www93", "sbh04")
+AS_SUPPORTED_GET = (
+    re.compile(r"^/api/servers$"),
+    re.compile(r"^/api/health$"),
+    re.compile(r"^/api/today-sales$"),
+    re.compile(r"^/api/key-overview$"),
+    re.compile(r"^/api/key-overview/lists$"),
+    re.compile(r"^/api/moves$"),
+    re.compile(r"^/api/moved-keys$"),
+    re.compile(r"^/api/credits$"),
+    re.compile(r"^/api/check-keys$"),
+    re.compile(r"^/api/expiring$"),
+    re.compile(r"^/api/search$"),
+    re.compile(r"^/api/presets$"),
+    re.compile(r"^/api/server/\d+/clients$"),
+    re.compile(r"^/api/server/\d+/vless-clients$"),
+)
+
+
+def _as_supported_path(path):
+    return any(rx.match(path or "") for rx in AS_SUPPORTED_GET)
+
+
+def _apply_as_owner():
+    """Resolve ?as= for a supported GET endpoint. Returns None to
+    proceed (no as=, admin unchanged, own-name as=, or the
+    www93->sbh04 override installed on g), else a 403 response.
+    Session-only: a bot/API-token actor can never use as=."""
+    as_owner = (request.args.get("as") or "").strip()
+    if not as_owner:
+        return None
+    if request.method != "GET":
+        return jsonify({"ok": False,
+                        "error": "as view is read-only"}), 403
+    if not session.get("logged_in"):
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    me = session.get("username") or "admin"
+    if session.get("role") == "admin":
+        return None  # admin unchanged: full view either way
+    if as_owner == me:
+        return None
+    if (me, as_owner) != AS_VIEW_PAIR:
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    row = get_db().execute(
+        "SELECT username, role, display_name FROM users "
+        "WHERE username=?", (as_owner,)).fetchone()
+    if not row:
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    g.as_user = {"username": row["username"], "role": row["role"],
+                 "display_name": row["display_name"]
+                 or row["username"]}
+    return None
+
+
+@app.before_request
+def _as_param_guard():
+    """v6.2.97 (item 11): ?as= anywhere else is refused up front —
+    any write with as= (403, even for the admin), and a GET with
+    as= on an endpoint that does not support the view (403 rather
+    than silently serving the caller's own data as if it were
+    sbh04's). Page routes pass through (the dashboard page itself
+    may carry ?as=sbh04; its APIs enforce the rule)."""
+    if "as" not in request.args:
+        return None
+    if not request.path.startswith("/api/"):
+        return None
+    if request.method != "GET":
+        return jsonify({"ok": False,
+                        "error": "as view is read-only"}), 403
+    if not _as_supported_path(request.path):
+        return jsonify({"ok": False,
+                        "error": "as view not supported here"}), 403
+    return None
 
 
 def login_required(fn):
@@ -9007,6 +9274,11 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
         "protocol": c.get("protocol", "outline"),
         "protocols": c.get("protocols",
                            [c.get("protocol", "outline")]),
+        # v6.2.97 (item 4): arrived-key origin for the from-badge —
+        # exact origin server display name + move time (epoch
+        # seconds) when this key arrived by a move, else null.
+        "from_server_name": None,
+        "moved_at": None,
     }
     # v6.2.53 (item 1): the Edit dialog's pre-fill — the recorded
     # actual price (0 = none recorded) and whether the key is a
@@ -9038,7 +9310,9 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
         d["moved_from_country"] = d["moved_from"]
         d["moved_to"] = (moved.get("to_country") or "").upper()
         d["moved_from_server"] = moved.get("from_server_name") or ""
-        d["moved_at"] = moved.get("moved_at") or 0
+        d["from_server_name"] = moved.get("from_server_name") or None
+        d["moved_at"] = int(moved["moved_at"]) \
+            if moved.get("moved_at") else None
     # v6.2.96: the OLD key left on the source server for its 24h
     # grace — the card shows the Moved badge + Online/Offline +
     # Show/Hide only, and tapping Moved jumps to the target key.
@@ -9049,6 +9323,10 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
                            or "").upper(),
             "from_country": (moved_old.get("from_country")
                              or "").upper(),
+            "from_server_name":
+                moved_old.get("from_server_name") or None,
+            "to_server_name":
+                moved_old.get("to_server_name") or None,
             "delete_at": moved_old.get("delete_at") or 0,
             "moved_at": moved_old.get("moved_at") or 0,
         }
@@ -9194,6 +9472,9 @@ def _warm_search_cache(server, clients, online=None):
 @app.route("/api/servers")
 @login_required
 def api_servers():
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     _maybe_cleanup_moved_grace_async()  # v6.2.96 grace expiry
     # v6.1: the dashboard needs the role to pick owner-grouping (admin)
     # vs country-grouping (reseller).
@@ -9206,6 +9487,9 @@ def api_servers():
 @app.route("/api/today-sales")
 @key_api_auth
 def api_today_sales():
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     # v6.2.2: today's picks — a reseller sees only their own; the
     # admin sees every owner's (the frontend needs the full set so
     # SALE badges render on reseller rows in the OTHERS' view too).
@@ -9400,6 +9684,9 @@ def _health_for_servers(servers):
 @app.route("/api/health")
 @key_api_auth
 def api_health():
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     # v4: check the 12 servers in PARALLEL, not one by one — a cold
     # check used to take the sum of 12 panel round-trips. The full
     # server rows are read in this thread first (get_db needs the Flask
@@ -9431,6 +9718,9 @@ def api_health():
 @app.route("/api/server/<int:server_id>/clients")
 @key_api_auth
 def api_clients(server_id):
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     server, err = _owned_server(server_id)
     if err:
         return err
@@ -9638,6 +9928,11 @@ def api_link(server_id, name):
             c = client.get_user(name)
         if not c:
             return jsonify({"ok": False, "error": "client not found"}), 404
+        _prev = effective_carried(
+            server_id, name,
+            latest_move_for_server(server_id).get(name),
+            key_carried_map(server_id)) or {}
+        c = _annotate_intended(c, _prev.get("orig_limit_bytes"))
         link = client.build_link(c)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
@@ -10325,10 +10620,27 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
             "extension_sale_recorded": _ext_recorded}
 
 
+def _annotate_intended(rec, intended_limit):
+    """Copy a client record (and its merged sides) stamped with
+    the INTENDED limit, so link fragments name the key's real GB
+    even when the backend limit is only the remaining GB."""
+    if not rec or not intended_limit:
+        return rec
+    rec = dict(rec, _intended_limit=int(intended_limit))
+    for side in ("outline", "vless"):
+        if isinstance(rec.get(side), dict):
+            rec[side] = dict(rec[side],
+                             _intended_limit=int(intended_limit))
+    return rec
+
+
 def _merged_links(client, rec):
     """v6.1.5: (link, links) for a merged 3X-UI record — the Outline
     ss:// link first; the VLESS links dict when a VLESS side exists
     (else None). A VLESS-only record's link is its WS primary link."""
+    rec = _annotate_intended(
+        rec, rec.get("_intended_limit")
+        or rec.get("_edit_intended_limit"))
     links = None
     if rec.get("vless"):
         try:
@@ -10665,6 +10977,7 @@ def api_move_key(server_id, name):
                                      "after create")
                 if not was_enabled:
                     rec = tclient.toggle_merged_client(name, False)
+                rec = _annotate_intended(rec, _orig_limit)
                 link, links = _merged_links(tclient, rec)
             else:
                 tclient.create_user(name, remaining, expiry,
@@ -10676,6 +10989,7 @@ def api_move_key(server_id, name):
                                      "after create")
                 if not was_enabled:
                     rec = tclient.update_user(name, status="disabled")
+                rec = _annotate_intended(rec, _orig_limit)
                 link = tclient.build_link(rec)
                 links = None
         except Exception as exc:  # noqa: BLE001 - roll back, source untouched
@@ -10704,6 +11018,34 @@ def api_move_key(server_id, name):
     # fingerprint, and the opportunistic cleanup deletes it then.
     _moved_at = int(time.time())
     _delete_at = grace_delete_at(_moved_at)
+    # v6.2.97 (item 8): cap the OLD grace key at 20 GB total
+    # lifetime (limit = max(20 GiB, lifetime used) — see
+    # grace_cap_plan) while it stays usable for its 24h. The
+    # target key above already holds the full remaining GB.
+    # Best-effort with audit: the move itself has succeeded, so a
+    # cap failure never fails the response — it is logged and
+    # reported in the payload instead.
+    _grace_carried_before = int(
+        (_prev_move or {}).get("carried_used_bytes") or 0)
+    _grace_intended, _grace_backend = grace_cap_plan(
+        _carried_total, _grace_carried_before)
+    _grace_cap_ok = True
+    try:
+        if source["type"] == "xui":
+            sclient.set_gb_merged_client(name, _grace_backend)
+        else:
+            sclient.set_gb_user(name, _grace_backend)
+    except Exception as exc:  # noqa: BLE001 - audit + report
+        _grace_cap_ok = False
+        _audit("key_moved_grace_cap_failed",
+               "Moved old key %s on %s: 20GB grace cap failed: %s"
+               % (name, source["name"], str(exc)[:200]),
+               target=name, server_id=server_id, username="panel")
+    if _grace_cap_ok:
+        # Display follows the cap: lifetime used / 20.0 GB (or
+        # used / used when already past 20 GB).
+        record_key_carried(server_id, name, _grace_carried_before,
+                           _grace_intended)
     db = get_db()
     _grace_row = db.execute(
         "SELECT 1 FROM panel_keys WHERE server_id=? AND name=?",
@@ -10723,11 +11065,12 @@ def api_move_key(server_id, name):
              _moved_price, _moved_renewed))
     db.execute(
         "INSERT INTO moved_grace(key_name, from_server_id, "
-        "to_server_id, from_country, to_country, moved_at, "
-        "delete_at, grace_done, key_fingerprint) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        "to_server_id, from_country, to_country, from_server_name, "
+        "to_server_name, moved_at, delete_at, grace_done, "
+        "key_fingerprint) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
         (name, server_id, target_id,
          source.get("country") or "", target.get("country") or "",
+         source.get("name") or "", target.get("name") or "",
          _moved_at, _delete_at,
          grace_fingerprint(_src_password, _src_uuid)))
     db.commit()
@@ -10744,8 +11087,10 @@ def api_move_key(server_id, name):
     # target — CREDIT shows the target, Paid books there.
     if _credit_row:
         move_credit_row(db, server_id, target_id, name)
+    _proto = ("both" if len(carry) > 1 else carry[0]) if carry \
+        else (cur.get("protocol") or "outline")
     note_move(name, source, target, me, orig_created, orig_months,
-              _carried_total, _orig_limit)
+              _carried_total, _orig_limit, proto=_proto)
     # v6.2.96 (item 7): bought + changed the SAME day — today's
     # staged sale moves under the TARGET server/country. A later
     # change leaves the original sale exactly where it was.
@@ -10788,8 +11133,13 @@ def api_move_key(server_id, name):
             "moved_old": {"to_server_id": target_id,
                           "to_country":
                               (target.get("country") or "").upper(),
+                          "from_server_name": source.get("name"),
+                          "to_server_name": target.get("name"),
                           "delete_at": _delete_at,
                           "moved_at": _moved_at},
+            "grace_limit_bytes": _grace_intended,
+            "grace_backend_limit_bytes": _grace_backend,
+            "grace_cap_ok": _grace_cap_ok,
             "created_at": _moved_created}
     if links:
         resp["links"] = links
@@ -10809,6 +11159,9 @@ def api_moves():
     Counts stay SEPARATE from sold totals — this endpoint reads
     only panel_moves, never panel_keys 'add' rows, and no sold
     path reads panel_moves as sales."""
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     u = current_user()
     today = today_mm_date()
     raw_date = (request.args.get("date") or "").strip()
@@ -10874,6 +11227,74 @@ def api_moves():
                 "moves_history": _moves_history_payload(orows, today)}
         payload["moves_by_owner"] = by_owner
     return jsonify(payload)
+
+
+@app.route("/api/moved-keys")
+@key_api_auth
+def api_moved_keys():
+    """v6.2.97 (item 12): one day's moved keys for the MOVED KEYS
+    list tap. GET /api/moved-keys?day=YYYY-MM-DD (Yangon day,
+    default today; ?date= accepted as an alias) ->
+    {ok, day, keys: [{name, from_server, to_server, moved_at,
+    to_server_id, proto}]} newest first. Same source and scoping
+    as /api/moves (panel_moves, moved_by == caller, admin all,
+    keys deleted from their target filtered out) so the list and
+    the 30-day counts always agree. from/to are the exact server
+    display names recorded at move time (falling back to the
+    current server row's name, else null — the frontend shows
+    '-'); proto is recorded on new moves, null on old ones.
+    Supports ?as=sbh04 for www93 (item 11)."""
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
+    u = current_user()
+    raw_day = (request.args.get("day")
+               or request.args.get("date") or "").strip()
+    try:
+        day = (datetime.strptime(raw_day, "%Y-%m-%d").date()
+               if raw_day else today_mm_date())
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "day must be YYYY-MM-DD"}), 400
+    db = get_db()
+    if u["role"] == "admin":
+        rows = [dict(r) for r in db.execute(
+            "SELECT * FROM panel_moves ORDER BY moved_at DESC, "
+            "id DESC").fetchall()]
+    else:
+        rows = [dict(r) for r in db.execute(
+            "SELECT * FROM panel_moves WHERE moved_by=? "
+            "ORDER BY moved_at DESC, id DESC",
+            (u["username"],)).fetchall()]
+    live = {(r["server_id"], r["name"]) for r in db.execute(
+        "SELECT server_id, name FROM panel_keys").fetchall()}
+    server_names = {r["id"]: r["name"] for r in db.execute(
+        "SELECT id, name FROM servers").fetchall()}
+    owner = (request.args.get("owner") or "").strip()
+    keys = []
+    for r in rows:
+        if owner and owner != "total" and r.get("moved_by") != owner:
+            continue
+        if (r["to_server_id"], r["key_name"]) not in live:
+            continue
+        if datetime.fromtimestamp(
+                r["moved_at"], MM).date() != day:
+            continue
+        keys.append({
+            "name": r["key_name"],
+            "from_server": (r.get("from_server_name")
+                            or server_names.get(r["from_server_id"])
+                            or None),
+            "to_server": (r.get("to_server_name")
+                          or server_names.get(r["to_server_id"])
+                          or None),
+            "moved_at": int(r["moved_at"]),
+            "to_server_id": r["to_server_id"],
+            "proto": r.get("proto") or None,
+            "moved_by": r.get("moved_by"),
+        })
+    return jsonify({"ok": True, "day": day.isoformat(),
+                    "keys": keys})
 
 
 # ---------------------------------------------------------------- v6.2.49 (item 4): credit keys
@@ -10946,6 +11367,9 @@ def api_credits():
     issue), the issue date and the days waiting — the CREDIT bar and
     its list read this, NOT the sold totals (a credit key is not a
     sale until it is paid)."""
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     u = current_user()
     today = today_mm_date()
     db = get_db()
@@ -11284,6 +11708,9 @@ def api_check_keys():
     the loading state) instead of blanking or showing a fake 0.
     Same shapes as the /api/key-overview fields, so the frontend
     applies them with one shared applyCheckKeys."""
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     ent = _overview_cache_entry()
     if not ent:
         return jsonify({"ok": True, "loading": True,
@@ -11337,15 +11764,20 @@ def api_gb_key(server_id, name):
     if gb not in GB_BYTES:
         return jsonify({"ok": False,
                         "error": "gb must be one of 400, 500, 1000, 1500"}), 400
+    _backend, _carried_before, _had_carried = gb_change_backend(
+        server_id, name, GB_BYTES[gb])
     try:
         client = make_client(server)
         if server["type"] == "xui":
             # v6.1.5: sets the GB limit on BOTH sides of a dual customer.
-            rec = client.set_gb_merged_client(name, GB_BYTES[gb])
+            rec = client.set_gb_merged_client(name, _backend)
         else:
-            rec = client.set_gb_user(name, GB_BYTES[gb])
+            rec = client.set_gb_user(name, _backend)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    if _had_carried:
+        record_key_carried(server_id, name, _carried_before,
+                           GB_BYTES[gb])
     HEALTH_CACHE.pop(server_id, None)
     _audit("key_gb_changed", "Key %s GB limit set to %d GB" % (name, gb), target=name, server_id=server_id)
     return jsonify({"ok": True, "name": name, "gb": gb,
@@ -11532,29 +11964,33 @@ def api_edit_key(server_id, name):
             data, months_param, new_date, new_full_name,
             _old_terms, name, server["type"])
         gb_bytes = int(gb * 1073741824) if gb is not None else None
+        # v6.2.96/97: Edit preserves password + used GB on BOTH
+        # backends. Previous carried (move / earlier Edit rename)
+        # + live used = lifetime used; intended limit = new GB,
+        # else the original intended limit. 3X-UI renames orphan
+        # the email-keyed stats exactly like a Marzban recreate,
+        # so both paths carry the same way (panels.py computes
+        # the remaining backend limit from these inputs).
+        _prev_carried = effective_carried(
+            server_id, name,
+            latest_move_for_server(server_id).get(name),
+            key_carried_map(server_id)) or {}
+        _carried_before = int(
+            _prev_carried.get("carried_used_bytes") or 0)
+        _used_total = _carried_before + int(
+            (_old_rec or {}).get("used") or 0)
+        _intended = gb_bytes if gb_bytes is not None else int(
+            _prev_carried.get("orig_limit_bytes") or 0) or None
         if server["type"] == "xui":
             # v6.1.5: edits BOTH sides of a dual customer (a date
             # change renames both records to the same new date).
-            rec, new_name = client.edit_merged_client(name, gb_bytes,
-                                                      new_date,
-                                                      new_name_base,
-                                                      new_time,
-                                                      new_full_name)
+            rec, new_name = client.edit_merged_client(
+                name, gb_bytes, new_date, new_name_base, new_time,
+                new_full_name,
+                carried_before_bytes=_carried_before,
+                intended_limit_bytes=_intended)
             link, links = _merged_links(client, rec)
         else:
-            # v6.2.96: Marzban Edit preserves password + used GB.
-            # Lifetime used = previous carried + live used;
-            # intended limit = new GB, else the original limit.
-            _prev_carried = effective_carried(
-                server_id, name,
-                latest_move_for_server(server_id).get(name),
-                key_carried_map(server_id)) or {}
-            _used_total = int(
-                _prev_carried.get("carried_used_bytes") or 0) + int(
-                (_old_rec or {}).get("used") or 0)
-            _intended = gb_bytes if gb_bytes is not None else int(
-                _prev_carried.get("orig_limit_bytes")
-                or (_old_rec or {}).get("limit") or 0)
             rec, new_name = client.edit_user(
                 name, gb_bytes, new_date, new_name_base, new_time,
                 new_full_name, preserve_used_bytes=_used_total,
@@ -11572,27 +12008,10 @@ def api_edit_key(server_id, name):
     if new_name != name:
         note_key_renamed(server_id, name, new_name,
                          carry_first_seen=not _terms_changed)
-    # v6.2.96: a Marzban rename recreated the user with the
-    # remaining-GB backend limit — record the lifetime carry so
-    # the card shows used / intended, never a reset.
-    if server["type"] == "marzban" and \
-            rec.get("_edit_used_preserved") is not None:
-        if rec["_edit_used_preserved"] or \
-                rec.get("_edit_backend_limit") != \
-                rec.get("_edit_intended_limit"):
-            record_key_carried(
-                server_id, new_name,
-                rec["_edit_used_preserved"],
-                rec["_edit_intended_limit"])
-    elif server["type"] == "marzban" and gb is not None:
-        # Plain-PUT GB change: used stays native; a carried
-        # record's intended limit follows the new GB.
-        _kc = key_carried_map(server_id).get(new_name)
-        if _kc:
-            record_key_carried(
-                server_id, new_name,
-                _kc.get("carried_used_bytes") or 0,
-                int(gb * 1073741824))
+    # v6.2.97 (item 3): record the lifetime carry (rename or GB
+    # change, either backend) so the card shows used / intended,
+    # never a reset. A GB-only edit keeps the carried record.
+    record_edit_carried(server_id, new_name, rec, gb is not None)
     # v6.2.18 (item 1): an Edit that EXTENDS the expiry is a renewal
     # too — stamp it so the New badge lights for 24h. A GB-only or
     # name-only edit is not a renewal.
@@ -11620,13 +12039,6 @@ def api_edit_key(server_id, name):
         channel_param=channel,
         extension_months=_extension_months,
         old_months=(_old_terms or {}).get("months"))
-    # v6.2.57 (item 4): a GB edit changes the key's terms — the
-    # carried lifetime display no longer applies, so the latest
-    # move record's carried values are cleared (the key keeps its
-    # live usage only from here). A date/name-only edit leaves
-    # the carried usage alone.
-    if gb is not None and server["type"] == "xui":
-        clear_carried(server_id, new_name)
     # v6.2.59 (item 2): an edit can move a sale between owners
     # (issuer) — the overview caches are patched in place instead of
     # cleared, so the next fetch shows the edit at once instead of
@@ -11657,6 +12069,34 @@ def api_edit_key(server_id, name):
     return jsonify(resp)
 
 
+def _name_from_fragment(frag):
+    """Real key name from a link fragment. v6.2.97 fragments read
+    Name_200GB_D_M_YYYY (item 10) — strip the GB segment and
+    restore the Name__D_M_YYYY convention. Older fragments (the
+    full real name, or 3X-UI's Outline-<name>-<GB>GB) pass
+    through as before."""
+    if not frag:
+        return None
+    m = re.match(r"^Outline-(.+)-\d+GB", frag)
+    if m:
+        return m.group(1)
+    if "__" in frag:
+        return frag  # old-style fragment: the real name verbatim
+    m = re.match(r"^(.+?)_\d+GB_(\d{1,2})_(\d{1,2})_(\d{4})$",
+                 frag)
+    if m:
+        return "%s__%s_%s_%s" % (m.group(1), m.group(2),
+                                 m.group(3), m.group(4))
+    m = re.match(r"^(.+?)_\d+GB$", frag)
+    if m:
+        return m.group(1)
+    m = re.match(r"^(.+?)_(\d{1,2})_(\d{1,2})_(\d{4})$", frag)
+    if m:
+        return "%s__%s_%s_%s" % (m.group(1), m.group(2),
+                                 m.group(3), m.group(4))
+    return frag
+
+
 def _parse_ss_link(q):
     """Parse a pasted ss:// key link -> (name, password); either may be None.
     Handles both fragment styles: this panel's own `#<name>` and the
@@ -11680,8 +12120,7 @@ def _parse_ss_link(q):
     name = None
     if "#" in s:
         frag = urllib.parse.unquote(s.split("#", 1)[1].strip())
-        m = re.match(r"^Outline-(.+)-\d+GB", frag)
-        name = m.group(1) if m else (frag or None)
+        name = _name_from_fragment(frag)
     return name, password
 
 
@@ -11697,7 +12136,7 @@ def _parse_vless_link(q):
     name = None
     if "#" in s:
         frag = urllib.parse.unquote(s.split("#", 1)[1].strip())
-        name = frag or None
+        name = _name_from_fragment(frag)
     return name, uid or None
 
 
@@ -11844,6 +12283,9 @@ def _dedupe_backend_rows(pairs, actor):
 @app.route("/api/search")
 @key_api_auth
 def api_search():
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     q_raw = (request.args.get("q") or "").strip()
     if len(q_raw) < 2:
         return jsonify({"ok": True, "results": []})
@@ -12027,6 +12469,9 @@ def api_match_link(server_id):
 @app.route("/api/expiring")
 @key_api_auth
 def api_expiring():
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     days = int(request.args.get("days") or 7)
     now = time.time()
     # v6: the cache is per owner — a reseller must never see another
@@ -12042,6 +12487,8 @@ def api_expiring():
     servers = [get_server(s["id"]) for s in list_servers()]
     created_maps = {s["id"]: created_map(s["id"]) for s in servers}
     meta_maps = {s["id"]: key_meta_map(s["id"]) for s in servers}
+    move_maps = {s["id"]: latest_move_for_server(s["id"])
+                 for s in servers}
     _grace_names = grace_backend_names()
 
     def scan(full):
@@ -12057,8 +12504,10 @@ def api_expiring():
                 continue
             exp = c.get("expiry") or 0
             if exp and now <= exp <= soon:
-                pc = public_client(full["id"], c, created.get(c["name"]),
-                                   _is_new_for(meta, c, now))
+                pc = public_client(
+                    full["id"], c, created.get(c["name"]),
+                    _is_new_for(meta, c, now),
+                    moved=move_maps[full["id"]].get(c["name"]))
                 pc["server_name"] = full["name"]
                 pc["days_left"] = max(0, int((exp - now) // 86400))
                 out.append((full, pc))
@@ -12508,6 +12957,9 @@ def api_key_overview():
     contract above), one day on ?day=, or a no-scan staleness probe
     on ?check=1. The 60s cache + stale-on-failure rules from v6.2.12
     are unchanged; the scan itself lives in _compute_overview_payload."""
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     _maybe_cleanup_moved_grace_async()  # v6.2.96 grace expiry
     if request.args.get("check") == "1":
         ent = _overview_cache_entry()
@@ -12701,6 +13153,9 @@ def api_key_overview_lists():
     dashboard load re-scans nothing; on a partial scan the last
     good full payload is served when it is within
     STALE_MAX_OVERVIEW, mirroring the main route's stale rule."""
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     which = request.args.get("which") or ""
     if which not in ("expiring", "low_gb", "expired"):
         return jsonify({"ok": False, "error": "bad which"}), 400
@@ -13358,6 +13813,9 @@ def _compute_overview_payload():
                         _is_new_for(
                             meta_maps.get(_le["id"], {}), _ca,
                             now),
+                        moved=(latest_move_maps.get(
+                            _le["id"], {}).get(c["name"])
+                            or _moves_here.get(c["name"])),
                         channel=channel_maps.get(
                             _le["id"], {}).get(c["name"]))
                     _lpc["server_name"] = _le["name"]
@@ -13420,6 +13878,9 @@ def _compute_overview_payload():
                             _row_entry["id"], _ca,
                             _rcreated.get(c["name"]),
                             _is_new_for(_rmeta, _ca, now),
+                            moved=(latest_move_maps.get(
+                                _row_entry["id"], {}).get(c["name"])
+                                or _moves_here.get(c["name"])),
                             channel=_rchannels.get(c["name"]))
                         _pc["server_name"] = _row_entry["name"]
                         over90_keys.append(_pc)
@@ -13538,6 +13999,15 @@ def _compute_overview_payload():
                                 "country": (
                                     _ce.get("country") or ""),
                                 "owner": _co,
+                                "from_server_name": (
+                                    (latest_move_maps.get(
+                                        _ce["id"], {}).get(c["name"])
+                                     or {}).get("from_server_name")
+                                    or None),
+                                "moved_at": (
+                                    (latest_move_maps.get(
+                                        _ce["id"], {}).get(c["name"])
+                                     or {}).get("moved_at") or None),
                                 "issues": _issues})
             for c in clients:
                 if (backend_key(full), c["name"]) in \
@@ -14775,6 +15245,9 @@ def api_delete_server(server_id):
 @app.route("/api/server/<int:server_id>/vless-clients")
 @key_api_auth
 def api_vless_clients(server_id):
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     server, err = _owned_server(server_id)
     if err:
         return err
@@ -14793,11 +15266,22 @@ def api_vless_clients(server_id):
     created = created_map(server_id)
     meta = key_meta_map(server_id)
     _now = int(time.time())
+    _moves = latest_move_for_server(server_id)
+    _carried = key_carried_map(server_id)
+    _grace = grace_map_for_server(server)
     return jsonify({"ok": True, "server": server["name"],
-                    "clients": [public_client(server_id, c,
-                                              created.get(c["name"]),
-                                              _is_new_for(meta, c, _now))
-                                for c in clients]})
+                    "clients": [
+                        public_client(
+                            server_id,
+                            _with_carried(
+                                c, effective_carried(
+                                    server_id, c["name"],
+                                    _moves.get(c["name"]), _carried)),
+                            created.get(c["name"]),
+                            _is_new_for(meta, c, _now),
+                            moved=_moves.get(c["name"]),
+                            moved_old=_grace.get(c["name"]))
+                        for c in clients]})
 
 
 @app.route("/api/server/<int:server_id>/vless-link/<path:name>")
@@ -14813,6 +15297,11 @@ def api_vless_link(server_id, name):
         c = client.get_vless_client(name)
         if not c:
             return jsonify({"ok": False, "error": "client not found"}), 404
+        _prev = effective_carried(
+            server_id, name,
+            latest_move_for_server(server_id).get(name),
+            key_carried_map(server_id)) or {}
+        c = _annotate_intended(c, _prev.get("orig_limit_bytes"))
         links = client.build_vless_links(c)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
@@ -15362,8 +15851,18 @@ def api_export_server(server_id):
         clients = server_all_clients(server)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    _moves = latest_move_for_server(server_id)
+    _carried = key_carried_map(server_id)
     rows = []
     for c in clients:
+        # v6.2.97: lifetime figures + intended-GB link fragments
+        # for moved / Edit-renamed keys (backend limit alone is
+        # only the remainder).
+        _prev = effective_carried(server_id, c["name"],
+                                  _moves.get(c["name"]),
+                                  _carried) or {}
+        c = _annotate_intended(c, _prev.get("orig_limit_bytes"))
+        _ca = _with_carried(c, _prev)
         link, vlink = "", ""
         try:
             if c.get("protocol") == "vless":
@@ -15383,8 +15882,8 @@ def api_export_server(server_id):
             vlink,
             (datetime.fromtimestamp(exp, MM).strftime("%Y-%m-%d")
              if exp else "never"),
-            str(int((c.get("limit") or 0) // 1073741824)),
-            "%.2f" % ((c.get("used") or 0) / 1073741824),
+            str(int((_ca.get("limit") or 0) // 1073741824)),
+            "%.2f" % ((_ca.get("used") or 0) / 1073741824),
             c.get("status") or "",
         ])
     buf = io.StringIO()
@@ -15529,12 +16028,19 @@ def api_gb_vless_key(server_id, name):
     if gb not in GB_BYTES:
         return jsonify({"ok": False,
                         "error": "gb must be one of 400, 500, 1000, 1500"}), 400
+    _backend, _carried_before, _had_carried = gb_change_backend(
+        server_id, name, GB_BYTES[gb])
     try:
         client = make_client(server)
-        rec = client.set_gb_vless_client(name, GB_BYTES[gb])
+        rec = client.set_gb_vless_client(name, _backend)
+        if _had_carried:
+            rec = dict(rec, _intended_limit=GB_BYTES[gb])
         links = client.build_vless_links(rec)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    if _had_carried:
+        record_key_carried(server_id, name, _carried_before,
+                           GB_BYTES[gb])
     HEALTH_CACHE.pop(server_id, None)
     resp = _vless_action_response(name, rec, links)
     resp["gb"] = gb
@@ -15697,9 +16203,20 @@ def api_edit_vless_key(server_id, name):
             data, months_param, new_date, new_full_name,
             _old_terms, name, server["type"])
         gb_bytes = int(gb * 1073741824) if gb is not None else None
-        rec, new_name = client.edit_vless_client(name, gb_bytes, new_date,
-                                                 new_name_base, new_time,
-                                                 new_full_name)
+        # v6.2.97 (item 3): carried-usage inputs, same as the
+        # Outline edit — a VLESS rename orphans clientStats too.
+        _prev_carried = effective_carried(
+            server_id, name,
+            latest_move_for_server(server_id).get(name),
+            key_carried_map(server_id)) or {}
+        _carried_before = int(
+            _prev_carried.get("carried_used_bytes") or 0)
+        _intended = gb_bytes if gb_bytes is not None else int(
+            _prev_carried.get("orig_limit_bytes") or 0) or None
+        rec, new_name = client.edit_vless_client(
+            name, gb_bytes, new_date, new_name_base, new_time,
+            new_full_name, carried_before_bytes=_carried_before,
+            intended_limit_bytes=_intended)
         links = client.build_vless_links(rec)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
@@ -15712,14 +16229,20 @@ def api_edit_vless_key(server_id, name):
     if new_name != name:
         note_key_renamed(server_id, name, new_name,
                          carry_first_seen=not _terms_changed)
+    # v6.2.97 (item 3): lifetime carry record (see Outline edit).
+    record_edit_carried(server_id, new_name, rec, gb is not None)
     if _extension_months:
         note_key_renewed(server_id, new_name)
     # v6.2.53 (item 2): refresh the panel record to the FINAL edited
     # state under the EDITOR (see _apply_edit_terms). v6.2.58
     # (item 3, rule 5): a no-change edit refreshes nothing except a
     # dont_count toggle — the issuer and price stay as recorded.
-    _final_gb = gb if gb is not None else int(
-        (rec.get("limit") or 0) // 1073741824)
+    if gb is not None:
+        _final_gb = gb
+    elif rec.get("_edit_intended_limit"):
+        _final_gb = int(rec["_edit_intended_limit"] // 1073741824)
+    else:
+        _final_gb = int((rec.get("limit") or 0) // 1073741824)
     _edit_terms = _apply_edit_terms(
         server_id, name, new_name, "vless",
         months_param, actual_price, credit,
@@ -15729,10 +16252,6 @@ def api_edit_vless_key(server_id, name):
         channel_param=channel,
         extension_months=_extension_months,
         old_months=(_old_terms or {}).get("months"))
-    # v6.2.57 (item 4): a GB edit clears the carried lifetime
-    # display (see the Outline edit above).
-    if gb is not None:
-        clear_carried(server_id, new_name)
     # v6.2.59 (item 2): an edit can move a sale between owners
     # (issuer) — the overview caches are patched in place instead of
     # cleared, so the next fetch shows the edit at once instead of
@@ -15773,6 +16292,9 @@ def api_my_presets():
     """The logged-in user's own presets (both protocols) — what the
     Add Key / Bulk Create forms render. A user only ever sees their
     own tiers."""
+    _as_err = _apply_as_owner()  # v6.2.97 item 11
+    if _as_err:
+        return _as_err
     return jsonify({"ok": True,
                     "presets": get_user_presets(current_user()["username"])})
 
@@ -19104,6 +19626,12 @@ def api_panel_update():
                     "domains": domains,
                     "from_version": APP_VERSION,
                     "log": "panel-update.log"})
+
+
+# v6.2.97 (item 7): moved-grace expiry runs from app startup —
+# gunicorn imports this module in every worker; the per-round
+# flock inside the loop elects one worker to delete due keys.
+start_grace_cleanup_thread()
 
 
 if __name__ == "__main__":
