@@ -2337,9 +2337,9 @@ html[data-theme="light"] .check-num { color: #0b1220; }
    light theme too, no light override needed. Replaces the v6.2.26
    gold bar. */
 .khp-notice { display: flex; align-items: flex-start; gap: 12px;
-  background: #FFFFFF; color: #0F172A; border: 1px solid #8B5CF6;
+  background: #FFFFFF; color: #000000; border: 1px solid #8B5CF6;
   border-left: 6px solid #8B5CF6; border-radius: 12px;
-  padding: 16px 14px; font-size: 17px; font-weight: 700;
+  padding: 16px 14px; font-size: 17px; font-weight: 800;
   margin-bottom: 12px; line-height: 1.4; }
 .khp-notice-badge { flex: none; width: 28px; height: 28px;
   border-radius: 50%; background: #8B5CF6; color: #FFFFFF;
@@ -2347,8 +2347,8 @@ html[data-theme="light"] .check-num { color: #0b1220; }
   font-size: 18px; font-weight: 800; line-height: 1; }
 .khp-notice-body { flex: 1 1 auto; min-width: 0; }
 .khp-notice-label { color: #8B5CF6; font-weight: 800; }
-.khp-notice-line2 { display: block; color: #64748B;
-  font-size: 14px; font-weight: 600; margin-top: 4px; }
+.khp-notice-line2 { display: block; color: #000000;
+  font-size: 17px; font-weight: 800; margin-top: 4px; }
 /* v6.2.26 (W5, item 18): a second notice stacks right under the
    first — same white card, same margins. */
 /* (q) the amber 90% warning strip — right under the Down Servers
