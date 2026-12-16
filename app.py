@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.03"
+APP_VERSION = "6.3.04"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4258,7 +4258,7 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
                 _low = _std - 3 if _exact else _std
                 if _days < _low or _days > _std + 5:
                     issues.append(
-                        "GB %s / %dd \u2014 standard %dd (%dM tier)"
+                        "GB %s / %dd \u2014 std %dd (%dM tier)"
                         % (int(_gb) if float(_gb).is_integer()
                            else round(_gb, 1),
                            _days, _std, int(_tier["months"])))
