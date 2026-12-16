@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.97"
+APP_VERSION = "6.2.98"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -812,11 +812,14 @@ def _ensure_v6296_tables(db):
                       moved_at INTEGER NOT NULL,
                       delete_at INTEGER NOT NULL,
                       grace_done INTEGER NOT NULL DEFAULT 0,
+                      deleted_at INTEGER NOT NULL DEFAULT 0,
                       key_fingerprint TEXT NOT NULL DEFAULT '')""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_grace_due "
                "ON moved_grace(grace_done, delete_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_grace_from "
                "ON moved_grace(from_server_id, key_name)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_grace_to "
+               "ON moved_grace(to_server_id, key_name)")
     db.execute("""CREATE TABLE IF NOT EXISTS extension_sales (
                       id INTEGER PRIMARY KEY AUTOINCREMENT,
                       sale_date TEXT NOT NULL,
@@ -857,6 +860,27 @@ def _ensure_v6297_columns(db):
                        "DEFAULT ''" % (table, col))
 
 
+def _ensure_v6298_columns(db):
+    """v6.2.98 columns (migration-safe, SQLite 3.31): moved_grace
+    gains deleted_at (epoch when the moved OLD key was actually
+    deleted / proved gone; 0 = not deleted or unknown — pre-v6.2.98
+    rows) and panel_moves gains old_deleted_at (the same stamp on
+    the move record, so the From badge can show it after the grace
+    row is done). Idempotent; no-op when a table does not exist yet
+    (a fresh DB gets the columns from its CREATE TABLE)."""
+    for table, col in (("moved_grace", "deleted_at"),
+                       ("panel_moves", "old_deleted_at")):
+        cols = [r[1] for r in
+                db.execute("PRAGMA table_info(%s)" % table)]
+        if cols and col not in cols:
+            db.execute("ALTER TABLE %s ADD COLUMN %s INTEGER NOT NULL "
+                       "DEFAULT 0" % (table, col))
+    # The client payload looks grace rows up by destination.
+    if [r[1] for r in db.execute("PRAGMA table_info(moved_grace)")]:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_grace_to "
+                   "ON moved_grace(to_server_id, key_name)")
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -872,6 +896,7 @@ def ensure_schema():
         try:
             _ensure_v6296_tables(db)
             _ensure_v6297_columns(db)
+            _ensure_v6298_columns(db)
             db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
                               server_id INTEGER NOT NULL,
                               name TEXT NOT NULL,
@@ -963,7 +988,8 @@ def ensure_schema():
                               months INTEGER,
                               carried_used_bytes INTEGER NOT NULL DEFAULT 0,
                               orig_limit_bytes INTEGER NOT NULL DEFAULT 0,
-                              proto TEXT NOT NULL DEFAULT '')""")
+                              proto TEXT NOT NULL DEFAULT '',
+                              old_deleted_at INTEGER NOT NULL DEFAULT 0)""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_moves_to "
                        "ON panel_moves(to_server_id, key_name, moved_at)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_moves_from "
@@ -1640,7 +1666,8 @@ def init_db():
                       months INTEGER,
                       carried_used_bytes INTEGER NOT NULL DEFAULT 0,
                       orig_limit_bytes INTEGER NOT NULL DEFAULT 0,
-                      proto TEXT NOT NULL DEFAULT '')""")
+                      proto TEXT NOT NULL DEFAULT '',
+                      old_deleted_at INTEGER NOT NULL DEFAULT 0)""")
     db.execute("CREATE INDEX IF NOT EXISTS idx_moves_to "
                "ON panel_moves(to_server_id, key_name, moved_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_moves_from "
@@ -1794,6 +1821,7 @@ def init_db():
                       updated_at INTEGER NOT NULL)""")
     _ensure_v6296_tables(db)
     _ensure_v6297_columns(db)
+    _ensure_v6298_columns(db)
     _seed_telegram_mapping(db)
     db.commit()
     migrate_legacy_admin(db)
@@ -2020,6 +2048,91 @@ def note_key_edited(server_id, name, issuer, actual_price_ks):
     db.commit()
 
 
+def _record_grace_old_deleted(db, grace, now=None):
+    """v6.2.98: the moved OLD key is gone (cleanup deleted it,
+    manual delete, already gone, or replaced by a different key) —
+    stamp WHEN on the grace row (grace_done=1 + deleted_at=now;
+    the row is KEPT, every grace reader filters grace_done=0) and
+    on the matching panel_moves row (old_deleted_at), so the
+    destination card's From badge can show the old key's deletion
+    time. Match: from_server_id + key_name (+ to_server_id when
+    known), the move closest in time to the grace row's moved_at
+    (note_move stamps its own now, a second or so after the grace
+    row, so an exact moved_at match is not guaranteed); a renamed
+    grace key no longer matches by name, so fall back to
+    from+to within 5 minutes. A stamp already recorded is never
+    overwritten. Caller commits. Returns the stamp used."""
+    now = int(now or time.time())
+    grace = dict(grace)
+    try:
+        db.execute(
+            "UPDATE moved_grace SET grace_done=1, "
+            "deleted_at=CASE WHEN COALESCE(deleted_at, 0)=0 "
+            "THEN ? ELSE deleted_at END WHERE id=?",
+            (now, grace.get("id")))
+    except sqlite3.Error:
+        try:
+            db.execute("UPDATE moved_grace SET grace_done=1 "
+                       "WHERE id=?", (grace.get("id"),))
+        except sqlite3.Error:
+            pass
+    try:
+        gmoved = int(grace.get("moved_at") or 0)
+        tiers = [
+            ("SELECT id, moved_at, COALESCE(old_deleted_at, 0) "
+             "AS old_deleted_at FROM panel_moves "
+             "WHERE from_server_id=? AND key_name=? "
+             "AND to_server_id=?",
+             (grace.get("from_server_id"), grace.get("key_name"),
+              grace.get("to_server_id"))),
+            ("SELECT id, moved_at, COALESCE(old_deleted_at, 0) "
+             "AS old_deleted_at FROM panel_moves "
+             "WHERE from_server_id=? AND key_name=?",
+             (grace.get("from_server_id"), grace.get("key_name"))),
+        ]
+        picked = None
+        for sql, args in tiers:
+            rows = [dict(r) for r in db.execute(sql, args)]
+            if not rows:
+                continue
+            if gmoved:
+                rows.sort(key=lambda r: (
+                    1 if r["old_deleted_at"] else 0,
+                    abs(int(r["moved_at"] or 0) - gmoved),
+                    -int(r["moved_at"] or 0)))
+            else:
+                rows.sort(key=lambda r: (
+                    1 if r["old_deleted_at"] else 0,
+                    -int(r["moved_at"] or 0), -r["id"]))
+            picked = rows[0]
+            break
+        if picked is None and gmoved:
+            # Renamed grace key: name no longer matches the move
+            # record — from+to+time is the only link left.
+            rows = [dict(r) for r in db.execute(
+                "SELECT id, moved_at, "
+                "COALESCE(old_deleted_at, 0) AS old_deleted_at "
+                "FROM panel_moves WHERE from_server_id=? "
+                "AND to_server_id=? "
+                "AND COALESCE(old_deleted_at, 0)=0",
+                (grace.get("from_server_id"),
+                 grace.get("to_server_id")))]
+            rows = [r for r in rows
+                    if abs(int(r["moved_at"] or 0) - gmoved) <= 300]
+            if rows:
+                rows.sort(key=lambda r: abs(
+                    int(r["moved_at"] or 0) - gmoved))
+                picked = rows[0]
+        if picked is not None and not picked["old_deleted_at"]:
+            db.execute(
+                "UPDATE panel_moves SET old_deleted_at=? "
+                "WHERE id=? AND COALESCE(old_deleted_at, 0)=0",
+                (now, picked["id"]))
+    except sqlite3.Error:
+        pass
+    return now
+
+
 def note_key_deleted(server_id, name, remove_sale=False):
     db = get_db()
     db.execute("DELETE FROM panel_keys WHERE server_id=? AND name=?",
@@ -2046,10 +2159,43 @@ def note_key_deleted(server_id, name, remove_sale=False):
     # it (the cleanup must never chase a name that was deleted by
     # hand), drops its carried-usage record, and — only when the
     # sale itself is being removed — its extension-sale rows.
+    # v6.2.98: a pending grace row whose OLD key this delete just
+    # removed is stamped grace_done=1 + deleted_at=now (and the
+    # move record's old_deleted_at) instead of being deleted, so
+    # the From badge can show when the old key died. The delete
+    # may come through a sibling entry of the same shared backend
+    # as from_server_id (the grace card shows on every entry), so
+    # match by backend too — but never when this server is the
+    # move's DESTINATION (deleting the arrived key must not mark
+    # the still-live old key deleted).
     try:
-        db.execute("DELETE FROM moved_grace "
-                   "WHERE from_server_id=? AND key_name=?",
-                   (server_id, name))
+        _pending = [dict(r) for r in db.execute(
+            "SELECT * FROM moved_grace WHERE key_name=? "
+            "AND grace_done=0", (name,))]
+        if _pending:
+            _entries = {}
+            for _r in db.execute(
+                    "SELECT id, type, base_url, panel_path "
+                    "FROM servers"):
+                _entries[_r["id"]] = backend_key(dict(_r))
+            _bk = _entries.get(server_id)
+            _now = int(time.time())
+            for _gr in _pending:
+                if (_gr.get("to_server_id") == server_id
+                        and _gr.get("from_server_id") != server_id):
+                    continue
+                if (_gr.get("from_server_id") == server_id
+                        or (_bk is not None
+                            and _entries.get(
+                                _gr.get("from_server_id")) == _bk)):
+                    _record_grace_old_deleted(db, _gr, _now)
+                    db.execute(
+                        "DELETE FROM panel_keys WHERE server_id=? "
+                        "AND name=? AND source='moved_grace'",
+                        (_gr.get("from_server_id"), name))
+    except sqlite3.Error:
+        pass
+    try:
         db.execute("DELETE FROM key_carried "
                    "WHERE server_id=? AND name=?",
                    (server_id, name))
@@ -2556,7 +2702,8 @@ def latest_move_for_server(server_id):
     CURRENT server is server_id. The card tag reads this: one row
     per key, the latest move wins (a key moved twice shows the
     second move's arrow)."""
-    rows = get_db().execute(
+    db = get_db()
+    rows = db.execute(
         "SELECT * FROM panel_moves WHERE to_server_id=? "
         "ORDER BY moved_at DESC, id DESC", (server_id,)).fetchall()
     out = {}
@@ -2564,6 +2711,43 @@ def latest_move_for_server(server_id):
         d = dict(r)
         if d["key_name"] not in out:
             out[d["key_name"]] = d
+    # v6.2.98: attach the old key's grace state for the From badge
+    # — from_old_server_id (origin entry), from_old_delete_at
+    # (pending grace delete_at, else None), from_old_deleted_at
+    # (when the old key was deleted: panel_moves.old_deleted_at,
+    # falling back to the grace row's deleted_at; None when still
+    # alive / unknown, e.g. a pre-v6.2.98 move). One grace query
+    # for the whole server; matched by name + origin, closest
+    # moved_at wins (a key moved twice keeps each move's own).
+    if out:
+        grace_by_name = {}
+        try:
+            for r in db.execute(
+                    "SELECT * FROM moved_grace WHERE to_server_id=?",
+                    (server_id,)):
+                g = dict(r)
+                grace_by_name.setdefault(g["key_name"], []).append(g)
+        except sqlite3.Error:
+            grace_by_name = {}
+        for name, d in out.items():
+            d["from_old_server_id"] = d.get("from_server_id")
+            d["from_old_delete_at"] = None
+            d["from_old_deleted_at"] = (
+                int(d["old_deleted_at"])
+                if d.get("old_deleted_at") else None)
+            cands = [g for g in grace_by_name.get(name, [])
+                     if g.get("from_server_id")
+                     == d.get("from_server_id")]
+            if cands:
+                gmoved = int(d.get("moved_at") or 0)
+                cands.sort(key=lambda g: abs(
+                    int(g.get("moved_at") or 0) - gmoved))
+                g = cands[0]
+                if not g.get("grace_done") and g.get("delete_at"):
+                    d["from_old_delete_at"] = int(g["delete_at"])
+                if (d["from_old_deleted_at"] is None
+                        and g.get("deleted_at")):
+                    d["from_old_deleted_at"] = int(g["deleted_at"])
     return out
 
 
@@ -2895,7 +3079,9 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
     + changed same day, else on its original day/server), audit.
     A down backend leaves the row pending for the next load; a
     key already gone, or a different key reusing the name, is
-    its grace row removed and never deleted. Returns
+    never deleted. v6.2.98: every path that ends a grace row
+    stamps grace_done=1 + deleted_at (and the move record's
+    old_deleted_at) instead of deleting the row. Returns
     deleted names."""
     now = int(now or time.time())
     db = get_db()
@@ -2918,8 +3104,8 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
         row = dict(r)
         srv = get_server(row["from_server_id"])
         if not srv:
-            db.execute("DELETE FROM moved_grace WHERE id=?",
-                       (row["id"],))
+            # Origin entry deleted — the old key is gone with it.
+            _record_grace_old_deleted(db, row, now)
             db.commit()
             continue
         try:
@@ -2931,8 +3117,9 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
         except Exception:  # noqa: BLE001 - backend down: retry later
             continue
         if not cur:
-            db.execute("DELETE FROM moved_grace WHERE id=?",
-                       (row["id"],))
+            # Already gone (deleted by hand / outside the panel):
+            # stamp the discovery time as the deletion time.
+            _record_grace_old_deleted(db, row, now)
             db.execute("DELETE FROM panel_keys WHERE server_id=? "
                        "AND name=? AND source='moved_grace'",
                        (row["from_server_id"], row["key_name"]))
@@ -2946,9 +3133,9 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
         if row.get("key_fingerprint") and \
                 fp != row["key_fingerprint"]:
             # A different key reused the name (swap / recreate) —
-            # it is not the moved old key; never delete it.
-            db.execute("DELETE FROM moved_grace WHERE id=?",
-                       (row["id"],))
+            # it is not the moved old key; never delete it. The
+            # old key itself is gone, so stamp its deletion.
+            _record_grace_old_deleted(db, row, now)
             db.commit()
             _audit("key_moved_grace_skipped",
                    "Moved old key %s on %s is no longer the same "
@@ -2965,8 +3152,7 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
                 client.delete_user(row["key_name"])
         except Exception:  # noqa: BLE001 - retry on next load
             continue
-        db.execute("DELETE FROM moved_grace WHERE id=?",
-                   (row["id"],))
+        _record_grace_old_deleted(db, row, now)
         db.execute("DELETE FROM panel_keys WHERE server_id=? "
                    "AND name=? AND source='moved_grace'",
                    (row["from_server_id"], row["key_name"]))
@@ -3100,23 +3286,36 @@ def start_grace_cleanup_thread():
     return True
 
 
-def _move_row_public(r, display_names):
+def _move_row_public(r, display_names, server_names=None):
     """One panel_moves row as the /api/moves JSON row: the key name,
-    the short arrow (country codes only, never the long server
-    name), who moved it, and where it lives now (server_id + full
-    key name, so a tap jumps straight to the key)."""
+    the short arrow (country codes), the EXACT origin/target server
+    display names (v6.2.98: from_server/to_server, recorded at move
+    time, falling back to the current server row's name), who moved
+    it, and where it lives now (server_id/to_server_id + full key
+    name, so a tap jumps straight to the key). moved_at is epoch
+    seconds; old_deleted_at is when the old key was deleted (epoch,
+    null while it is still in grace / unknown)."""
+    server_names = server_names or {}
     return {"name": r["key_name"],
             "key": r["key_name"],
             "server_id": r["to_server_id"],
+            "to_server_id": r["to_server_id"],
+            "from_server_id": r.get("from_server_id"),
             "from_country": (r["from_country"] or "").upper(),
             "to_country": (r["to_country"] or "").upper(),
-            "from_server": r["from_server_name"] or "",
-            "to_server": r["to_server_name"] or "",
+            "from_server": (r.get("from_server_name")
+                            or server_names.get(
+                                r.get("from_server_id")) or ""),
+            "to_server": (r.get("to_server_name")
+                          or server_names.get(r["to_server_id"])
+                          or ""),
             "moved_by": r["moved_by"] or "",
             "moved_by_display":
                 display_names.get(r["moved_by"] or "",
                                   r["moved_by"] or ""),
-            "moved_at": r["moved_at"],
+            "moved_at": int(r["moved_at"]),
+            "old_deleted_at": (int(r["old_deleted_at"])
+                               if r.get("old_deleted_at") else None),
             "date": datetime.fromtimestamp(r["moved_at"], MM).date()
                     .isoformat()}
 
@@ -9277,8 +9476,15 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
         # v6.2.97 (item 4): arrived-key origin for the from-badge —
         # exact origin server display name + move time (epoch
         # seconds) when this key arrived by a move, else null.
+        # v6.2.98: + origin entry id, the old key's pending-grace
+        # delete_at, and when the old key was actually deleted
+        # (epoch seconds; null = still in grace / unknown / old
+        # record without the data).
         "from_server_name": None,
         "moved_at": None,
+        "from_old_server_id": None,
+        "from_old_delete_at": None,
+        "from_old_deleted_at": None,
     }
     # v6.2.53 (item 1): the Edit dialog's pre-fill — the recorded
     # actual price (0 = none recorded) and whether the key is a
@@ -9313,11 +9519,23 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
         d["from_server_name"] = moved.get("from_server_name") or None
         d["moved_at"] = int(moved["moved_at"]) \
             if moved.get("moved_at") else None
+        # v6.2.98: latest_move_for_server enriches the move row
+        # with these; a bare/old move dict falls back to the
+        # panel_moves columns it does carry (nulls, never a crash).
+        _fos = moved.get("from_old_server_id",
+                         moved.get("from_server_id"))
+        d["from_old_server_id"] = int(_fos) if _fos else None
+        _foda = moved.get("from_old_delete_at")
+        d["from_old_delete_at"] = int(_foda) if _foda else None
+        _fod = (moved.get("from_old_deleted_at")
+                or moved.get("old_deleted_at"))
+        d["from_old_deleted_at"] = int(_fod) if _fod else None
     # v6.2.96: the OLD key left on the source server for its 24h
     # grace — the card shows the Moved badge + Online/Offline +
     # Show/Hide only, and tapping Moved jumps to the target key.
     if moved_old:
         d["moved_old"] = {
+            "from_server_id": moved_old.get("from_server_id"),
             "to_server_id": moved_old.get("to_server_id"),
             "to_country": (moved_old.get("to_country")
                            or "").upper(),
@@ -9331,6 +9549,16 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
             "moved_at": moved_old.get("moved_at") or 0,
         }
         d["is_moved_old"] = True
+        # v6.2.98: the grace card itself carries the same from_*
+        # fields (it IS the old key: origin entry + when it will
+        # be deleted; not deleted yet, so deleted_at stays null)
+        # unless an arrival move already filled them above.
+        if not moved:
+            _fos = moved_old.get("from_server_id")
+            d["from_old_server_id"] = int(_fos) if _fos else None
+            _foda = moved_old.get("delete_at")
+            d["from_old_delete_at"] = int(_foda) if _foda else None
+            d["from_old_deleted_at"] = None
     # v6.1: online is included ONLY when the panel actually supplied it
     # (3X-UI onlines endpoint, or Marzban online_at). Absent = unknown,
     # and the UI omits the pill instead of showing Offline.
@@ -11203,7 +11431,10 @@ def api_moves():
         "SELECT server_id, name FROM panel_keys").fetchall()}
     rows = [r for r in rows
             if (r["to_server_id"], r["key_name"]) in live]
-    own = [_move_row_public(r, display_names) for r in rows]
+    server_names = {r["id"]: r["name"] for r in db.execute(
+        "SELECT id, name FROM servers").fetchall()}
+    own = [_move_row_public(r, display_names, server_names)
+           for r in rows]
     payload = {"ok": True, "date": day.isoformat(),
                "moves": _moves_day_payload(
                    [m for m in own if m["date"] == day.isoformat()], day),
@@ -11236,7 +11467,9 @@ def api_moved_keys():
     list tap. GET /api/moved-keys?day=YYYY-MM-DD (Yangon day,
     default today; ?date= accepted as an alias) ->
     {ok, day, keys: [{name, from_server, to_server, moved_at,
-    to_server_id, proto}]} newest first. Same source and scoping
+    server_id, to_server_id, from_server_id, from_country,
+    to_country, old_deleted_at, proto, moved_by}]} newest first.
+    Same source and scoping
     as /api/moves (panel_moves, moved_by == caller, admin all,
     keys deleted from their target filtered out) so the list and
     the 30-day counts always agree. from/to are the exact server
@@ -11289,7 +11522,13 @@ def api_moved_keys():
                           or server_names.get(r["to_server_id"])
                           or None),
             "moved_at": int(r["moved_at"]),
+            "server_id": r["to_server_id"],
             "to_server_id": r["to_server_id"],
+            "from_server_id": r.get("from_server_id"),
+            "from_country": (r.get("from_country") or "").upper(),
+            "to_country": (r.get("to_country") or "").upper(),
+            "old_deleted_at": (int(r["old_deleted_at"])
+                               if r.get("old_deleted_at") else None),
             "proto": r.get("proto") or None,
             "moved_by": r.get("moved_by"),
         })
@@ -11400,7 +11639,10 @@ def api_credits():
             "gb": r["gb"],
             "price_ks": r["price_ks"],
             "protocol": r["protocol"] or "outline",
-            "created_at": r["created_at"],
+            # v6.2.98: issued date+time as epoch seconds
+            # (panel_credits.created_at has always stored the
+            # full epoch, not just the date).
+            "created_at": int(r["created_at"] or 0),
             "created_date": created_date.isoformat(),
             "days_waiting": max(0, (today - created_date).days),
             "created_by": r["created_by"] or ""})
@@ -14008,6 +14250,21 @@ def _compute_overview_payload():
                                     (latest_move_maps.get(
                                         _ce["id"], {}).get(c["name"])
                                      or {}).get("moved_at") or None),
+                                # v6.2.98: same from_* fields as
+                                # the client payload.
+                                "from_old_server_id": (
+                                    (latest_move_maps.get(
+                                        _ce["id"], {}).get(c["name"])
+                                     or {}).get("from_old_server_id")),
+                                "from_old_delete_at": (
+                                    (latest_move_maps.get(
+                                        _ce["id"], {}).get(c["name"])
+                                     or {}).get("from_old_delete_at")),
+                                "from_old_deleted_at": (
+                                    (latest_move_maps.get(
+                                        _ce["id"], {}).get(c["name"])
+                                     or {}).get(
+                                         "from_old_deleted_at")),
                                 "issues": _issues})
             for c in clients:
                 if (backend_key(full), c["name"]) in \
