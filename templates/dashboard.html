@@ -217,11 +217,12 @@
    totalSectionsHtml(). Reseller dashboards never get them: their
    own three sections already ARE their totals. #}
 
-{# v6.2.97 (item 9): dashboard floating Refresh — lime circle,
-   bold black circular arrow, bottom-right (style.css
-   .dash-float-refresh). Tap reloads the dashboard data in place
-   (refreshDashboardFab); in the SBH view it reloads SBH's. #}
-<button type="button" id="dash-float-refresh" class="dash-float-refresh" onclick="refreshDashboardFab(this)" aria-label="Refresh dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M21 3v5h-5"/></svg></button>
+{# v6.2.98 (item 1): dashboard floating Refresh — exactly the
+   server page's .float-refresh: 52px lime circle, ↻ glyph
+   (style.css .dash-float-refresh). Tap reloads the dashboard
+   data in place (refreshDashboardFab); in the SBH view it
+   reloads SBH's. #}
+<button type="button" id="dash-float-refresh" class="dash-float-refresh" onclick="refreshDashboardFab(this)" aria-label="Refresh dashboard"><span class="dash-refresh-glyph" aria-hidden="true">↻</span></button>
 
 {% endblock %}
 {% block scripts %}
