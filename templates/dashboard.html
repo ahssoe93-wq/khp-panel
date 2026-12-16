@@ -15,10 +15,14 @@
    admin and every reseller (user-marked 2026-12-12). Filled by
    app.js renderTopBars(); empty when neither applies. #}
 <div id="khp-top-bars"></div>
+{# v6.2.97 (item 11): SBH dashboard view banner — filled by app.js
+   updateSbhBanner() only while www93 is viewing SBH (as=sbh04);
+   empty/hidden for everyone else, and on WWW's own dashboard. #}
+<div id="sbh-view-banner"></div>
 <div id="khp-notice-box"></div>
 <div class="stats">
   <div class="stat stat-green"><b class="stat-green" id="stat-servers">–</b><span>Servers online</span></div>
-  <div class="stat stat-blue" id="stat-keys-box" role="button" tabindex="0" onclick="return openSpouseDay(event)" onkeydown="if(event.key==='Enter')openSpouseDay(event)" title="Tap to see SBH's daily sales"><b class="stat-blue" id="stat-keys">–</b><span>Active keys</span></div>
+  <div class="stat stat-blue" id="stat-keys-box" role="button" tabindex="0" onclick="return openSpouseDay(event)" onkeydown="if(event.key==='Enter')openSpouseDay(event)" title="Active keys"><b class="stat-blue" id="stat-keys">–</b><span>Active keys</span></div>
   <div class="stat stat-yellow stat-dead"><b class="stat-yellow" id="stat-expiring3">–</b><span>Expiring in 3 days</span></div>
   <div class="stat stat-red stat-tappable" id="stat-expired-box" role="button" tabindex="0" onclick="return goExpiredSection(event)" onkeydown="if(event.key==='Enter')goExpiredSection(event)" title="Tap to see expired keys"><b class="stat-red" id="stat-expired">–</b><span>Expired key</span></div>
 </div>
@@ -212,6 +216,12 @@
    SERVERS / OTHERS' groups — admin only, rendered by app.js
    totalSectionsHtml(). Reseller dashboards never get them: their
    own three sections already ARE their totals. #}
+
+{# v6.2.97 (item 9): dashboard floating Refresh — lime circle,
+   bold black circular arrow, bottom-right (style.css
+   .dash-float-refresh). Tap reloads the dashboard data in place
+   (refreshDashboardFab); in the SBH view it reloads SBH's. #}
+<button type="button" id="dash-float-refresh" class="dash-float-refresh" onclick="refreshDashboardFab(this)" aria-label="Refresh dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M21 3v5h-5"/></svg></button>
 
 {% endblock %}
 {% block scripts %}
