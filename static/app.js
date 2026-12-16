@@ -229,6 +229,7 @@ function onSystemBack() {
   try {
   const view = document.getElementById('msg-view');
   const down = document.getElementById('down-view');
+  const online = document.getElementById('online-view');
   if (typeof MSG_STATE !== 'undefined' && MSG_STATE && MSG_STATE.key) {
     backToMsgList(); // thread -> Messages list
     armBackGuard();
@@ -236,20 +237,34 @@ function onSystemBack() {
   }
   if (view && !view.hidden) { closeMessages(); armBackGuard(); return; }
   if (down && !down.hidden) { closeDownView(); armBackGuard(); return; }
+  if (online && !online.hidden) {
+    closeOnlineView(); armBackGuard(); return;
+  }
   const path = location.pathname;
   if (path.indexOf('/server/') === 0) {
     // v6.2.26 (item 10): the phone system back is a back step too —
     // the expanded key cards reset, like both on-screen back
-    // buttons. The landing stays C -> B (return-memory untouched).
+    // buttons. v6.3.04: C -> B exactly (armBackBReturn), the
+    // same landing as both on-screen back buttons.
     if (typeof clearExpandedCards === 'function') clearExpandedCards();
+    if (typeof armBackBReturn === 'function') armBackBReturn();
     goTab('/dashboard'); // swapMain re-arms the guard on arrival
     return;
   }
   if (path === '/settings') {
     if (settingsSectionOpen()) {
-      showSettingsMenu();
+      showSettingsMenu(); // C (section) -> B (settings menu)
       armBackGuard();
     } else {
+      // B (settings menu) -> back: the server it was opened
+      // from, else the exact dashboard place.
+      let _ret = null;
+      try {
+        _ret = sessionStorage.getItem('khp_settings_return');
+        if (_ret) sessionStorage.removeItem('khp_settings_return');
+      } catch (e) {}
+      if (_ret) { location.href = _ret; return; }
+      if (typeof armBackBReturn === 'function') armBackBReturn();
       goTab('/dashboard'); // swapMain re-arms the guard on arrival
     }
     return;
@@ -259,6 +274,13 @@ function onSystemBack() {
     // v6.2.19 (item 3): preserve the entry's state — a null here
     // used to wipe the guard marker off the top entry.
     history.replaceState((typeof history.state !== 'undefined' && history.state) || null, '', '/dashboard');
+    armBackGuard();
+    return;
+  }
+  // v6.3.04: landed on B (a dashboard list) — this press is
+  // the B -> A step: all sections closed, dashboard top.
+  if (typeof BACK_B_AT !== 'undefined' && BACK_B_AT) {
+    backBToA();
     armBackGuard();
     return;
   }
@@ -959,18 +981,28 @@ async function loadDashboard(force) {
     // section (consumes the one-shot flag; also finalizes the
     // collapse now that SERVERS is fresh — see
     // maybeCollapseAllDashboard).
-    if (typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard(true);
+    const _backBPend = typeof backBPending === 'function' &&
+      backBPending();
+    if (!_backBPend &&
+        typeof maybeCollapseAllDashboard === 'function') {
+      maybeCollapseAllDashboard(true);
+    }
     renderServers(); // v6.2.34 (W2, item 2): THE one render of the load.
     snapshotTab('/dashboard');
-    // v6.2.20 (item f): a return from a SALE server lands on the
-    // Todays Sales card, not the dashboard top.
-    if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
-    // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
-    // card (consumes the one-shot flag set by backToServersFromServer).
-    if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard(true);
-    // v6.2.26 (W5, item 16): a return from the Settings ‹ Back
-    // button lands at the dashboard BOTTOM (Settings pill spot).
-    maybeScrollSettingsBack();
+    // v6.3.04: final back landing — B exact, wins over the rest.
+    const _backB = typeof maybeRestoreBackB === 'function' &&
+      maybeRestoreBackB(true);
+    if (!_backB) {
+      // v6.2.20 (item f): a return from a SALE server lands on the
+      // Todays Sales card, not the dashboard top.
+      if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
+      // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
+      // card (consumes the one-shot flag set by backToServersFromServer).
+      if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard(true);
+      // v6.2.26 (W5, item 16): a return from the Settings ‹ Back
+      // button lands at the dashboard BOTTOM (Settings pill spot).
+      maybeScrollSettingsBack();
+    }
   } catch (e) {
     document.getElementById('server-list').innerHTML =
       '<div class="error">Could not load servers: ' + esc(e.message) + '</div>';
@@ -2865,10 +2897,11 @@ function renderDownView() {
   }
   list.innerHTML = down.map(downRowHtml).join('');
 }
-function openDownView() {
+function openDownView(fromRestore) {
   const main = document.getElementById('dash-view');
   const view = document.getElementById('down-view');
   if (!main || !view) return;
+  if (!fromRestore) captureBackB('place'); // v6.3.04
   renderDownStrip();
   renderDownView();
   main.hidden = true;
@@ -2881,6 +2914,15 @@ function closeDownView() {
   if (!main || !view) return;
   view.hidden = true;
   main.hidden = false;
+  // v6.3.04: B (down list) -> A (exact dashboard place).
+  const st = readBackB();
+  if (st) {
+    const y = st.dashScrollY || 0;
+    const wasB = st.prevKind === 'list' || st.kind === 'list';
+    clearBackB();
+    BACK_B_AT = wasB;
+    try { window.scrollTo(0, y); } catch (e) {}
+  }
 }
 
 /* ---- v6.2.69: SBH's day view + online-by-server view ---- */
@@ -2962,6 +3004,7 @@ function resetDashboardStateForViewSwitch() {
 function toggleSbhView(ev) {
   if (ev) ev.stopPropagation();
   if (BODY_USER !== 'www93') return false;
+  clearBackB(); // v6.3.04: a view switch is a new A
   VIEW_AS = VIEW_AS ? null : 'sbh04';
   resetDashboardStateForViewSwitch();
   updateSbhBanner();
@@ -3036,11 +3079,12 @@ function closeSpouseDay(ev) {
    per-server online map (v6.1.4): null renders "checking…", never
    a fake number. Sorted online-desc, unknown last; tapping a row
    opens that server, like a down row. */
-function openOnlineView(ev) {
+function openOnlineView(ev, fromRestore) {
   if (ev) ev.stopPropagation();
   const main = document.getElementById('dash-view');
   const view = document.getElementById('online-view');
   if (!main || !view) return false;
+  if (!fromRestore) captureBackB('place'); // v6.3.04
   renderOnlineView();
   main.hidden = true;
   view.hidden = false;
@@ -3087,6 +3131,15 @@ function closeOnlineView(ev) {
   if (!main || !view) return;
   view.hidden = true;
   main.hidden = false;
+  // v6.3.04: B (online list) -> A (exact dashboard place).
+  const st = readBackB();
+  if (st) {
+    const y = st.dashScrollY || 0;
+    const wasB = st.prevKind === 'list' || st.kind === 'list';
+    clearBackB();
+    BACK_B_AT = wasB;
+    try { window.scrollTo(0, y); } catch (e) {}
+  }
 }
 
 /* ---- v6.2.15 ---- */
@@ -3456,6 +3509,7 @@ function goMessages(ev) {
   return false;
 }
 function openMessages() {
+  captureBackB('place'); // v6.3.04: A place for the back step
   const main = document.getElementById('dash-view');
   const down = document.getElementById('down-view');
   const view = document.getElementById('msg-view');
@@ -3538,12 +3592,24 @@ function closeMessages() {
   // the top. The thread-level back (msgBack with a thread open ->
   // backToMsgList) is unchanged — this is only the list -> dashboard
   // step.
-  try {
-    var _bh = Math.max(
-      (document.body && document.body.scrollHeight) || 0,
-      (document.documentElement && document.documentElement.scrollHeight) || 0);
-    window.scrollTo(0, _bh);
-  } catch (e) {}
+  // v6.3.04: back to the EXACT dashboard place he opened
+  // Messages from; the old bottom landing is only the
+  // fallback when nothing was captured.
+  const _st = (typeof readBackB === 'function') ? readBackB() : null;
+  if (_st && (_st.kind === 'place' || _st.kind === 'list')) {
+    const _y = _st.dashScrollY || 0;
+    const _wasB = _st.kind === 'list';
+    clearBackB();
+    BACK_B_AT = _wasB;
+    try { window.scrollTo(0, _y); } catch (e) {}
+  } else {
+    try {
+      var _bh = Math.max(
+        (document.body && document.body.scrollHeight) || 0,
+        (document.documentElement && document.documentElement.scrollHeight) || 0);
+      window.scrollTo(0, _bh);
+    } catch (e) {}
+  }
 }
 function msgBack() {
   if (MSG_STATE.key) backToMsgList();
@@ -5807,6 +5873,7 @@ function openServerFromSales(id, owner, country) {
   // v6.2.25 (item c/h): the sales box is ALSO inside a country
   // group — remember that group too, so the group return still
   // lands on B when the sales box is gone (e.g. no longer on sale).
+  captureBackB('list'); // v6.3.04
   rememberServerReturn(country, owner);
   location.href = '/server/' + id;
 }
@@ -5842,10 +5909,221 @@ function rememberServerReturn(country, owner) {
     }
   } catch (e) { /* no storage: back just goes to the dashboard top */ }
 }
+
+/* v6.3.04 (item 2) — BACK RULE A-B-C / C-B-A, EVERYWHERE.
+   A = dashboard root, B = the exact list/place he came from
+   (expanded, same scroll), C = server page / section / thread.
+   ANY back — on-screen button or phone back — steps C -> B,
+   then B -> A, one step at a time, never skipping B.
+   The old return remembered only a country group (dead since
+   the country accordion went in v6.2.51), so a CREDIT / KEYS
+   TO CHECK / MOVED / REMINDER row tap landed back at the
+   dashboard TOP. Now leaving the dashboard captures B whole:
+   scroll, expanded groups, every collapse key, summary drill,
+   moved/reminder open state, search box, SBH view. The back
+   action arms khp_back_b_pending; the dashboard landing
+   (swapMain / initDashboardSmart / loadDashboard) restores B
+   exactly and marks BACK_B_AT, so the NEXT phone back is the
+   B -> A step (all sections closed, dashboard top). */
+let BACK_B_AT = false;
+let BACK_B_Y = null;
+function backBStorageKey() { return 'khp_back_b_' + BODY_USER; }
+function readBackB() {
+  try {
+    const st = JSON.parse(
+      sessionStorage.getItem(backBStorageKey()) || 'null');
+    return (st && st.user === BODY_USER) ? st : null;
+  } catch (e) { return null; }
+}
+function backBPending() {
+  try {
+    return sessionStorage.getItem('khp_back_b_pending') === '1';
+  } catch (e) { return false; }
+}
+function clearBackB() {
+  BACK_B_AT = false; BACK_B_Y = null;
+  try {
+    sessionStorage.removeItem(backBStorageKey());
+    sessionStorage.removeItem('khp_back_b_pending');
+  } catch (e) {}
+}
+function captureBackB(kind) {
+  // kind 'list': B is a dashboard list (next back after B is A).
+  // kind 'place': B is the dashboard place itself (settings /
+  // messages entry — returning there IS A, no extra step).
+  // An open down/online overlay is B itself; the dashboard
+  // scroll under it rides along as dashScrollY for its close.
+  try {
+    if (!document.getElementById('server-list')) return false;
+    const dash = document.getElementById('dash-view');
+    let overlay = null;
+    if (dash && dash.hidden) {
+      const dv = document.getElementById('down-view');
+      const on = document.getElementById('online-view');
+      if (dv && !dv.hidden) overlay = 'down';
+      else if (on && !on.hidden) overlay = 'online';
+      else return false; // messages etc: B was captured on entry
+    }
+    const prev = readBackB();
+    const ls = {};
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.indexOf('khp_') === 0 &&
+            k.indexOf('_' + BODY_USER + '_') !== -1 &&
+            (k.slice(-10) === '_collapsed' ||
+             k.slice(-5) === '_open')) {
+          ls[k] = localStorage.getItem(k);
+        }
+      }
+    } catch (e) {}
+    const q = document.getElementById('q');
+    const findBox = document.getElementById('find-key-box');
+    const st = {
+      v: 1, user: BODY_USER,
+      kind: overlay ? 'overlay'
+        : (kind === 'place' && BACK_B_AT) ? 'list' : kind,
+      prevKind: (prev && prev.kind) ||
+        (BACK_B_AT ? 'list' : 'place'),
+      overlay: overlay,
+      scrollY: window.scrollY || 0,
+      dashScrollY: overlay
+        ? ((prev && prev.dashScrollY != null)
+            ? prev.dashScrollY : (window.scrollY || 0))
+        : (window.scrollY || 0),
+      expanded: [...EXPANDED], ls: ls, viewAs: VIEW_AS || null,
+      summaryOwner: SUMMARY_OWNER, summaryDate: SUMMARY_DATE,
+      soldDate: SOLD_DATE,
+      q: q ? (q.value || '') : '',
+      findOpen: !!(findBox && findBox.classList &&
+                   findBox.classList.contains('open')),
+    };
+    try { st.movedDate = MOVED_DATE; } catch (e) {}
+    try { st.movedTotalDate = MOVED_TOTAL_DATE; } catch (e) {}
+    try { st.movedDayOpen = MOVED_DAY_OPEN; } catch (e) {}
+    try { st.remOpen = REM_OPEN; } catch (e) {}
+    try { st.remPastOpen = REM_PAST_OPEN; } catch (e) {}
+    try { st.secAll = [...SEC_ALL]; } catch (e) {}
+    sessionStorage.setItem(backBStorageKey(), JSON.stringify(st));
+    sessionStorage.removeItem('khp_back_b_pending');
+    BACK_B_AT = false; BACK_B_Y = null;
+    return true;
+  } catch (e) { return false; }
+}
+function armBackBReturn() {
+  // A back action heading for the dashboard: restore B on
+  // arrival. False when nothing was captured (direct entry) —
+  // the caller then uses its old fallback landing.
+  if (!readBackB()) return false;
+  try { sessionStorage.setItem('khp_back_b_pending', '1'); }
+  catch (e) { return false; }
+  return true;
+}
+function applyBackBState(st) {
+  try {
+    const drop = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.indexOf('khp_') === 0 &&
+          k.indexOf('_' + BODY_USER + '_') !== -1 &&
+          (k.slice(-10) === '_collapsed' ||
+           k.slice(-5) === '_open') &&
+          !(st.ls && k in st.ls)) drop.push(k);
+    }
+    drop.forEach(k => localStorage.removeItem(k));
+    Object.keys(st.ls || {}).forEach(k =>
+      localStorage.setItem(k, st.ls[k]));
+  } catch (e) {}
+  EXPANDED = new Set(st.expanded || []);
+  SEC_COLLAPSED = {};
+  SUMMARY_OWNER = st.summaryOwner || null;
+  SUMMARY_DATE = st.summaryDate || null;
+  SOLD_DATE = st.soldDate || null;
+  try { if (st.movedDate) MOVED_DATE = st.movedDate; } catch (e) {}
+  try { MOVED_TOTAL_DATE = st.movedTotalDate || null; } catch (e) {}
+  try { MOVED_DAY_OPEN = st.movedDayOpen || null; } catch (e) {}
+  try { if (st.remOpen) REM_OPEN = st.remOpen; } catch (e) {}
+  try {
+    if (st.remPastOpen) REM_PAST_OPEN = st.remPastOpen;
+  } catch (e) {}
+  try { SEC_ALL = new Set(st.secAll || []); } catch (e) {}
+}
+function maybeRestoreBackB(final) {
+  if (!backBPending()) return false;
+  if (!document.getElementById('server-list')) return false;
+  const st = readBackB();
+  if (!st) { clearBackB(); return false; }
+  if (!final && dashboardListLoading() && !SERVERS.length) {
+    return true; // pending: the loadDashboard landing restores
+  }
+  const wantView = (BODY_USER === 'www93' && st.viewAs === 'sbh04')
+    ? 'sbh04' : null;
+  if (wantView !== VIEW_AS) {
+    // B was in the SBH view (or out of it): switch scope first,
+    // the scoped load's final landing applies B. Pending stays.
+    VIEW_AS = wantView;
+    try { resetDashboardStateForViewSwitch(); } catch (e) {}
+    try { updateSbhBanner(); } catch (e) {}
+    try { applyMyChannelLabel(); } catch (e) {}
+    applyBackBState(st);
+    loadDashboard(true);
+    return true;
+  }
+  applyBackBState(st);
+  try { updateSbhBanner(); } catch (e) {}
+  try { renderAdminDashRows(); } catch (e) {}
+  try { renderServers(); } catch (e) {}
+  const q = document.getElementById('q');
+  if (q && st.q) q.value = st.q;
+  if (st.findOpen) {
+    try { openFindBox('key', false); } catch (e) {}
+  }
+  if (st.overlay === 'down') {
+    try { openDownView(true); } catch (e) {}
+  } else if (st.overlay === 'online') {
+    try { openOnlineView(null, true); } catch (e) {}
+  }
+  BACK_B_AT = st.kind !== 'place';
+  BACK_B_Y = st.scrollY || 0;
+  try { window.scrollTo(0, BACK_B_Y); } catch (e) {}
+  // Late feeds re-render under us; re-land on B's exact scroll
+  // unless he has already scrolled away himself.
+  [150, 600].forEach(ms => setTimeout(() => {
+    if (BACK_B_Y == null) return;
+    if (Math.abs((window.scrollY || 0) - BACK_B_Y) > 60) {
+      BACK_B_Y = null; return;
+    }
+    try { window.scrollTo(0, BACK_B_Y); } catch (e) {}
+  }, ms));
+  if (final || st.kind === 'place') {
+    try {
+      sessionStorage.removeItem('khp_back_b_pending');
+    } catch (e) {}
+    if (st.kind === 'place') clearBackB();
+  } else {
+    // Quiet-snapshot arrival: no loadDashboard final is coming,
+    // so the pending flag must not linger into a later arrival.
+    setTimeout(() => {
+      try {
+        sessionStorage.removeItem('khp_back_b_pending');
+      } catch (e) {}
+    }, 1600);
+  }
+  return true;
+}
+function backBToA() {
+  // The B -> A step: every section closed, dashboard top.
+  clearBackB();
+  try { collapseAllDashboardSections(); } catch (e) {}
+  try { renderServers(); } catch (e) {}
+  try { renderAdminDashRows(); } catch (e) {}
+  try { window.scrollTo(0, 0); } catch (e) {}
+}
 /* One funnel for every dashboard -> server-page navigation (server
    row, down-servers row, search result, sold/moved/expired row).
    suffix is e.g. '?key=<name>' for the ?key= search highlight. */
 function openServer(id, country, owner, suffix) {
+  captureBackB('list'); // v6.3.04: B whole, not just the group
   rememberServerReturn(country, owner);
   location.href = '/server/' + id + (suffix || '');
 }
@@ -5858,8 +6136,11 @@ function openServerFromSearch(serverId, key) {
   const s = serverOf(serverId);
   if (s) openServer(serverId, s.country, s.owner,
     '?key=' + encodeURIComponent(key));
-  else location.href = '/server/' + serverId +
-    '?key=' + encodeURIComponent(key);
+  else {
+    captureBackB('list'); // v6.3.04
+    location.href = '/server/' + serverId +
+      '?key=' + encodeURIComponent(key);
+  }
 }
 /* The dashboard list is still the template spinner (a fresh fetch
    is in flight) — a return flag read now would find no group
@@ -5975,10 +6256,10 @@ function clearExpandedCards() {
 function backToServersFromServer(ev) {
   if (ev && ev.preventDefault) ev.preventDefault();
   clearExpandedCards();
-  // v6.2.51 (item 9): back to the server list with the SERVERS
-  // card OPEN (the card for this server's owner context). The
-  // old country-group return flags point at dead keys now that
-  // the country accordion is gone, so they are dropped here.
+  // v6.3.04: ANY back steps C -> B first — the exact list he
+  // came from. Only a direct server entry (nothing captured)
+  // keeps the old Back-to-Servers landing (servers card open).
+  if (armBackBReturn()) { goTab('/dashboard'); return false; }
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem('khp_return_group');
@@ -6036,6 +6317,10 @@ let MAIN_BACK_PENDING = false;
 function mainBackFromServer(ev) {
   if (ev && ev.preventDefault) ev.preventDefault();
   clearExpandedCards();
+  // v6.3.04: the top back button is a back step too — C -> B,
+  // never straight to A while a B was captured. Direct entry
+  // (nothing captured) keeps the old all-closed home landing.
+  if (armBackBReturn()) { goTab('/dashboard'); return false; }
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem('khp_return_group');
@@ -6248,6 +6533,7 @@ function collapseAllDashboardSections() {
    and the login page itself (see the
    login-page block at the end of this file). */
 function resetDashboardCollapseState() {
+  try { clearBackB(); } catch (e) {} // v6.3.04
   try { collapseAllDashboardSections(); } catch (e) {}
   try {
     if (typeof sessionStorage !== 'undefined') {
@@ -6667,7 +6953,10 @@ function goSoldKey(serverId, key, ev) {
   const s = serverOf(serverId);
   if (s) openServer(serverId, s.country, s.owner,
     '?key=' + encodeURIComponent(key));
-  else location.href = '/server/' + serverId + '?key=' + encodeURIComponent(key);
+  else {
+    captureBackB('list'); // v6.3.04
+    location.href = '/server/' + serverId + '?key=' + encodeURIComponent(key);
+  }
 }
 function soldBuyerRowHtml(b, i) {
   // v6.2.10 (item 3): the name is a live link to the key when the
@@ -7591,12 +7880,17 @@ function checkRowsFor(owner) {
 }
 function checkIssueHtml(w) {
   // v6.3.03 (item 4): sample colours — 'GB 250 / 39d' yellow,
-  // 'standard 30d (1M tier)' pink/red. Other warnings stay
-  // yellow whole (no standard part to split).
-  const m = String(w || '').match(/^(GB .*?d) \u2014 (standard .*)$/);
+  // 'std 30d (1M tier)' pink/red (v6.3.04 item 1: 'standard'
+  // shortened to 'std' so the line fits ONE line at phone
+  // width, never wrapping under; the old long word still
+  // splits, for snapshot data written before v6.3.04).
+  // Other warnings stay yellow whole (no std part to split).
+  const m = String(w || '').match(/^(GB .*?d) \u2014 ((?:std|standard) .*)$/);
   if (m) {
-    return '<span class="check-gb">' + esc(m[1]) + '</span>' +
-      '<span class="check-std"> - ' + esc(m[2]) + '</span>';
+    return '<span class="check-issue"><span class="check-gb">' +
+      esc(m[1]) + '</span>' +
+      '<span class="check-std"> - ' +
+      esc(m[2].replace(/^standard /, 'std ')) + '</span></span>';
   }
   return '<span class="check-gb">' + esc(w) + '</span>';
 }
@@ -10872,12 +11166,13 @@ function initDashboardSmart() {
     initDashboardQuiet();
     fillLastChecked(); // v6.2.49 (item 2): snapshot-restore entry
     adminReorderDashboard(); // v6.2.38 (item C1): admin FIND A KEY above the summary bar
-    // v6.2.20 (item f): a return from a SALE server lands on the
-    // Todays Sales card, not the dashboard top.
-    if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
-    // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
-    // card (consumes the one-shot flag set by backToServersFromServer).
-    if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard(true);
+    // v6.3.04: back landing B exact wins (full-reload return).
+    const _backB = typeof maybeRestoreBackB === 'function' &&
+      maybeRestoreBackB(false);
+    if (!_backB) {
+      if (typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
+      if (typeof maybeOpenServersCard === 'function') maybeOpenServersCard(true);
+    }
   } else {
     initDashboard();
     fillLastChecked(); // v6.2.49 (item 2): fresh-load entry
@@ -10958,20 +11253,40 @@ function swapMain(url, data, push) {
   // a {tab} entry, and the guard must sit ABOVE it, never below).
   BACK_GUARD = false;
   armBackGuard();
-  // v6.2.20 (item f): a return from a SALE server lands on the
-  // Todays Sales card, not the dashboard top.
-  if (url === '/dashboard' && typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
-  // v6.2.26 (item 4): a Main Back landing collapses every dashboard
-  // section (consumes the one-shot flag set by mainBackFromServer);
-  // a normal arrival finds no flag and this is a no-op.
-  if (url === '/dashboard' && typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard(false);
-  // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
-  // card (consumes the one-shot flag set by backToServersFromServer);
-  // a normal arrival finds no flag and this is a no-op.
-  if (url === '/dashboard' && typeof maybeOpenServersCard === 'function') maybeOpenServersCard(false);
+  // v6.3.04: a back landing restores B exactly and wins over
+  // every older landing (group / collapse-all / servers card).
+  const _backB = url === '/dashboard' &&
+    typeof maybeRestoreBackB === 'function' && maybeRestoreBackB(false);
+  if (!_backB) {
+    // v6.2.20 (item f): a return from a SALE server lands on the
+    // Todays Sales card, not the dashboard top.
+    if (url === '/dashboard' && typeof maybeReturnToServerGroup === 'function') maybeReturnToServerGroup();
+    // v6.2.26 (item 4): a Main Back landing collapses every dashboard
+    // section (consumes the one-shot flag set by mainBackFromServer);
+    // a normal arrival finds no flag and this is a no-op.
+    if (url === '/dashboard' && typeof maybeCollapseAllDashboard === 'function') maybeCollapseAllDashboard(false);
+    // v6.2.51 (item 9): a Back-to-Servers landing opens the SERVERS
+    // card (consumes the one-shot flag set by backToServersFromServer);
+    // a normal arrival finds no flag and this is a no-op.
+    if (url === '/dashboard' && typeof maybeOpenServersCard === 'function') maybeOpenServersCard(false);
+  }
   return true;
 }
 async function goTab(url, push) {
+  // v6.3.04: dashboard -> settings captures A place for back;
+  // server -> settings remembers the server for its back.
+  if (url === '/settings' &&
+      (location.pathname === '/dashboard' ||
+       location.pathname === '/')) {
+    captureBackB('place');
+    try { sessionStorage.removeItem('khp_settings_return'); }
+    catch (e) {}
+  } else if (url === '/settings' &&
+             location.pathname.indexOf('/server/') === 0) {
+    try {
+      sessionStorage.setItem('khp_settings_return', location.href);
+    } catch (e) {}
+  }
   if (NAV_CACHE[url]) { swapMain(url, NAV_CACHE[url], push !== false); return; }
   try {
     const r = await fetch(url, {credentials: 'same-origin'});
@@ -10990,7 +11305,21 @@ async function goTab(url, push) {
    bottom; maybeScrollSettingsBack() spends it on arrival (deferred
    50ms so swapMain's scrollTo(0, 0) does not undo it). */
 function settingsBackToDashboard() {
-  try { sessionStorage.setItem('khp_back_bottom', '1'); } catch (e) {}
+  // v6.3.04: settings opened from a server page goes back
+  // to that server (C), not past it to the dashboard.
+  try {
+    const ret = sessionStorage.getItem('khp_settings_return');
+    if (ret) {
+      sessionStorage.removeItem('khp_settings_return');
+      location.href = ret;
+      return;
+    }
+  } catch (e) {}
+  // Back to the exact dashboard place; the old bottom
+  // landing only when nothing was captured.
+  if (!(typeof armBackBReturn === 'function' && armBackBReturn())) {
+    try { sessionStorage.setItem('khp_back_bottom', '1'); } catch (e) {}
+  }
   goTab('/dashboard');
 }
 function maybeScrollSettingsBack() {
@@ -11006,6 +11335,7 @@ function navTab(link, ev) {
   ev.preventDefault();
   const href = link.getAttribute('href');
   if (href.indexOf('#search') !== -1) {
+    if (typeof clearBackB === 'function') clearBackB(); // v6.3.04
     // Search tab: focus the dashboard search box (load the dashboard
     // first if we are on another tab).
     setActiveTab('search');
@@ -11030,10 +11360,20 @@ function navTab(link, ev) {
   }
   const path = href.split('#')[0] || '/dashboard';
   if (location.pathname === path || (path === '/dashboard' && location.pathname === '/')) {
+    // v6.3.04: Servers pill while on B is the B -> A step.
+    if (typeof BACK_B_AT !== 'undefined' && BACK_B_AT) {
+      backBToA();
+      setActiveTab('servers');
+      return false;
+    }
     setActiveTab('servers');
     window.scrollTo({top: 0, behavior: 'smooth'});
     return false;
   }
+  // v6.3.04: Servers pill from a server/settings page steps
+  // back to B exactly, like any other back.
+  if (path === '/dashboard' &&
+      typeof armBackBReturn === 'function') armBackBReturn();
   goTab(path);
   return false;
 }
