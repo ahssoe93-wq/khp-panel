@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.2.98"
+APP_VERSION = "6.2.99"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4147,109 +4147,61 @@ def key_name_date(name):
 
 def key_warnings(name, created, expiry, used, limit, protocol, gb,
                  owner, presets=None):
-    """v6.2.49 (item 5): what is WRONG with one key, as a list of
-    short English issue strings (empty = fine). TWO layers:
-    (1) the date written in the name vs the real expiry — the panel
-    names keys with their expiry date, so a mismatch means the key
-    was created with the wrong date or edited by hand
-    (PhuuTharaPhiOo: name Jan 17, expiry Mar 17; SaiNorKham: name
-    year 2026 on a 2027 key). (2) term vs tier — the months from
-    first creation to expiry against the tier whose GB matches the
-    key's GB (the owner's own presets, per protocol); a GB matching
-    no tier is itself a warning. Missing expiry (never expires) and
-    missing GB (unlimited) are warnings too. Pure function — the
-    overview scan and the server-clients endpoint both call it (via
-    check_key_issues), so the bar count and the card strip always
-    agree. `used` is accepted for callers that have it; it does not
-    change any warning today.
-    v6.2.50 (item 3): the name-date checks do NOT assume the name
-    date is the expiry date — they only flag a CLEAR mismatch. The
-    past-date check fires only when the name date is more than 7
-    days in the past (a 1-day slip is a midnight boundary, not a
-    stale name); the mismatch tolerance is 3 days (a 2-day slip is
-    a typo). `created` must be a REAL creation time, or 0 when
-    unknown — a batch first-sight stamp is not a creation date
-    (see real_created_map); with created=0 the term check is
-    skipped, never computed from a stamp."""
+    """v6.2.99: KEYS TO CHECK — catch CUSTOM keys whose GB and
+    term do not match the OWNER's own presets (preset keys do
+    not err). Standard days: 1M=30, 2M=60, 3M=90, 4M=120,
+    5M=150, 6M=180 (months*30). The GB is matched to the
+    NEAREST preset tier of the owner+protocol (tie: larger
+    tier, so 450GB judges as admin's 400GB tier and 900GB as
+    SBH's 1100GB tier); flag when the term is BELOW the
+    standard (minus = flag) or ABOVE standard+3 days. An
+    exact-tier GB is preset-like, so calendar-month lengths
+    (28-31d) never flag it: exact tier allows standard-3..
+    standard+3. No expiry and no GB limit always flag.
+    Term = Yangon calendar-date difference expiry-created;
+    unknown creation cannot be judged (no false flag)."""
     issues = []
     if not expiry:
-        issues.append("No expiry — never expires")
-    if not limit:
-        issues.append("No GB limit — unlimited")
-    if expiry:
-        nd = key_name_date(name)
-        if nd is not None:
-            ed = datetime.fromtimestamp(expiry, MM).date()
-            _today = datetime.now(MM).date()
-            # v6.2.50 (item 3): a name date in the past means the
-            # name is stale (SaiNorKham: name year 2026 on a key
-            # expiring in 2027) — but only when it is CLEARLY past
-            # (more than 7 days); a 1-day slip is the midnight
-            # boundary, and the mismatch check below then decides
-            # with its own tolerance. An already-expired key is
-            # expected to carry a past name date, so it does not
-            # warn (the EXPIRED KEYS bar already flags it).
-            if (nd < _today and (_today - nd).days > 7
-                    and expiry > time.time()):
-                issues.append("Name date %s is in the past"
-                              % nd.strftime("%d %b %Y"))
-            elif abs((nd - ed).days) > 3:
-                _nd = nd.strftime("%d %b")
-                _ed = ed.strftime("%d %b")
-                if nd.year != ed.year:
-                    _nd += " %d" % nd.year
-                    _ed += " %d" % ed.year
-                issues.append("Name date (%s) != expiry (%s)"
-                              % (_nd, _ed))
+        issues.append("No expiry \u2014 never expires")
+    if not limit and not gb:
+        issues.append("No GB limit \u2014 unlimited")
     if created and expiry:
-        months = months_for_duration(created, expiry)
-        if months:
-            _gb = gb
-            if _gb is None and limit:
-                _gb = limit / 1073741824.0
-            if _gb is not None:
-                _proto = protocol if protocol == "vless" else "outline"
-                tiers = (presets or get_user_presets(owner)).get(
-                    _proto, [])
-                _tier = None
-                for t in tiers:
-                    if abs(t["gb"] - _gb) < 0.5:
-                        _tier = t
-                        break
-                if _tier is None:
-                    issues.append("GB %s matches no %s tier"
-                                  % (int(_gb)
-                                     if float(_gb).is_integer()
-                                     else round(_gb, 1), _proto))
-                elif _tier["months"] != months:
-                    issues.append("Term %dM, but %s GB is a %dM tier"
-                                  % (months,
-                                     int(_tier["gb"])
-                                     if float(_tier["gb"]).is_integer()
-                                     else _tier["gb"],
-                                     _tier["months"]))
+        _gb = gb
+        if _gb is None and limit:
+            _gb = limit / 1073741824.0
+        if _gb:
+            _proto = protocol if protocol == "vless" else "outline"
+            tiers = (presets or get_user_presets(owner)).get(
+                _proto, [])
+            if tiers:
+                _tier = min(
+                    tiers,
+                    key=lambda t: (abs(t["gb"] - _gb), -t["gb"]))
+                _std = int(_tier["months"]) * 30
+                _cd = datetime.fromtimestamp(created, MM).date()
+                _ed = datetime.fromtimestamp(expiry, MM).date()
+                _days = (_ed - _cd).days
+                _exact = abs(_tier["gb"] - _gb) < 0.5
+                _low = _std - 3 if _exact else _std
+                if _days < _low or _days > _std + 3:
+                    issues.append(
+                        "GB %s / %dd \u2014 standard %dd (%dM tier)"
+                        % (int(_gb) if float(_gb).is_integer()
+                           else round(_gb, 1),
+                           _days, _std, int(_tier["months"])))
     return issues
 
 
 def check_key_issues(name, created, expiry, used, limit, protocol, gb,
                      owner, presets=None):
-    """v6.2.50 (item 1): the shared CHECK KEYS issue list — the
-    overview scan and the server-clients endpoint both call THIS, so
-    the bar count and the card strip always agree. A change-tagged
-    key shows as a change and nothing else: "Key change — not a
-    sale". The normal warnings are skipped for it — a change keeps
-    the OLD key's remaining days, so the name-date / term checks
-    would misfire on it by design. Every other key gets the plain
-    key_warnings list.
-    v6.2.51 (item 1) as corrected by the user 2026-12-08 (OR, not
-    AND): the scope filter runs FIRST — a key outside the GB 2000+
-    OR term-over-6-months scope returns NO issues at all, not
-    even the change line (a *change key is only a change worth
-    flagging when it is a big or long key)."""
-    if not check_keys_in_scope(name, created, expiry, limit, gb):
+    """v6.2.99: test/free keys never flag; change keys keep the
+    old key's remaining days by design, so GB/term judging
+    would misfire — excluded. Every other key is judged by
+    key_warnings (custom GB vs term, owner's presets)."""
+    if is_test_key(name) or is_free_key(name):
         return []
     if is_change_key(name):
-        return ["Key change — not a sale"]
+        return []
     return key_warnings(name, created, expiry, used, limit, protocol,
                         gb, owner, presets)
 
@@ -4297,7 +4249,8 @@ def is_free_key(name):
 
 
 def check_keys_in_scope(name, created, expiry, limit, gb=None):
-    """v6.2.51 (item 1) as CORRECTED by the user 2026-12-08 ~02:43
+    """LEGACY (v6.2.99: no longer the KEYS TO CHECK scope —
+    see key_warnings). v6.2.51 as corrected 2026-12-08
     ("GB 2000 or exp more than 6 month", reaffirmed 03:09 "or"):
     CHECK KEYS counts manually-issued keys with GB 2000+ OR term
     over 6 months — EITHER side alone is enough. It is NOT a
@@ -12903,6 +12856,16 @@ def _slim_overview_payload(payload):
             # v6.2.96: the REMINDER count shows UNSENT only (sent
             # rows stay in the list, marked). total stays the
             # full row count; unsent is the badge number.
+            # v6.2.99: past groups carry their own sent-marks
+            # (keyed by each group's expiry date = group date+1).
+            for _pg in rem.get("past") or []:
+                try:
+                    _pdate = (datetime.strptime(_pg["date"], "%Y-%m-%d")
+                              + timedelta(days=1)).strftime("%Y-%m-%d")
+                    _pg["marked"] = sorted(reminder_marked_names(
+                        current_user()["username"], _scope, _pdate))
+                except Exception:
+                    _pg["marked"] = []
             _marked = set(rem["marked"])
             rem["unsent"] = sum(
                 1 for r in (rem.get("rows") or [])
@@ -13505,20 +13468,34 @@ def _sold_proto_gb(server_type, client):
     return proto, gb
 
 
-def _reminder_bucket(rem, date_iso, tomorrow_iso):
-    """v6.2.91: one scope's reminder payload — rows sorted by
-    name (deduped), tomorrow count, dates for the UI."""
-    rem = rem or {"rows": [], "tomorrow": 0}
+def _reminder_dedupe(rows_in):
     seen, rows = set(), []
-    for r in sorted(rem.get("rows") or [],
+    for r in sorted(rows_in or [],
                     key=lambda x: x["name"].lower()):
-        if r["name"] in seen:
+        _k = (r["name"], r.get("server_id"))
+        if _k in seen:
             continue
-        seen.add(r["name"])
+        seen.add(_k)
         rows.append(r)
+    return rows
+
+
+def _reminder_bucket(rem, date_iso, tomorrow_iso, past_dates=()):
+    """v6.2.99: one scope's reminder payload — today's rows
+    (expiring today+1), tomorrow preview count (today+2), and
+    the previous 5 days' reminder groups (expired keys kept
+    while still on the server), newest first."""
+    rem = rem or {"rows": [], "tomorrow": 0, "past": {}}
+    rows = _reminder_dedupe(rem.get("rows"))
+    past = []
+    for _d in past_dates:
+        _prows = _reminder_dedupe((rem.get("past") or {}).get(_d))
+        past.append({"date": _d, "total": len(_prows),
+                     "rows": _prows[:200]})
     return {"date": date_iso, "tomorrow_date": tomorrow_iso,
             "tomorrow": int(rem.get("tomorrow") or 0),
-            "total": len(rows), "rows": rows[:200]}
+            "total": len(rows), "rows": rows[:200],
+            "past": past}
 
 
 def _compute_overview_payload():
@@ -13777,15 +13754,23 @@ def _compute_overview_payload():
     _check_presets = {}
     per_server_online = {}
     buckets = {}
-    # v6.2.91: reminder collectors — keys expiring exactly
-    # Yangon today+2 (today's reminder list) + count for
-    # today+3 (tomorrow preview), per list-owner (legacy
-    # all-visible, like the expiring list) + merged total.
+    # v6.2.99: reminder collectors — keys expiring exactly
+    # Yangon today+1 (today's reminder list), count for
+    # today+2 (tomorrow preview), plus the previous 5 days'
+    # reminder groups: reminder day D covered expiry D+1, so
+    # past group dates are today-1..today-5 with expiry
+    # today..today-4. Expired keys stay listed while still
+    # on the server (forgotten-reminder review).
     _rem_today = today_mm_date()
-    _rem_date = (_rem_today + timedelta(days=2)).isoformat()
-    _rem_tomorrow = (_rem_today + timedelta(days=3)).isoformat()
+    _rem_date = (_rem_today + timedelta(days=1)).isoformat()
+    _rem_tomorrow = (_rem_today + timedelta(days=2)).isoformat()
+    _rem_past_dates = [(_rem_today - timedelta(days=_i)).isoformat()
+                       for _i in range(1, 6)]
+    _rem_past_expiry = {
+        (_rem_today + timedelta(days=1 - _i)).isoformat():
+        _rem_past_dates[_i - 1] for _i in range(1, 6)}
     _rem_by_owner = {}
-    _rem_total = {"rows": [], "tomorrow": 0}
+    _rem_total = {"rows": [], "tomorrow": 0, "past": {}}
     # v6.2.77: legacy backends (shared-sold before TH157-
     # OUTLINE) are all-visible in the dashboard lists again —
     # a legacy key's expired/expiring/low-GB/CHECK row goes to
@@ -13824,7 +13809,9 @@ def _compute_overview_payload():
     # scan can prove a key gone; a down backend's credits stay.
     try:
         reconcile_orphan_credits(
-            {_bk: {c["name"] for c in _cl}
+            # v6.2.99: grace old key proves nothing live either
+            {_bk: {c["name"] for c in _cl
+                   if (_bk, c["name"]) not in _grace_backend_names}
              for _bk, (_cl, _on, _ok) in scan_results.items() if _ok},
             now=int(now))
     except Exception as exc:  # noqa: BLE001
@@ -13874,6 +13861,10 @@ def _compute_overview_payload():
         for _s in backend_groups.get(_bk, []):
             _per = _scan_by_server.setdefault(_s["id"], {})
             for _c in _cl:
+                # v6.2.99: grace old key (20GB cap) must never
+                # supply protocol/GB for a sale or ledger backfill.
+                if (_bk, _c.get("name")) in _grace_backend_names:
+                    continue
                 _p, _g = _sold_proto_gb(_type, _c)
                 _per[_c["name"]] = (_p, _g)
                 _scan_by_name.setdefault(_c["name"], (_p, _g))
@@ -13890,6 +13881,11 @@ def _compute_overview_payload():
             _all_backends_ok = False
             continue
         for _c in _cl:
+            # v6.2.99: the grace old key is only a 24h continuity
+            # placeholder — it must not keep a target-deleted
+            # key's sale alive in any list (bbbbby lesson).
+            if (_bk, _c.get("name")) in _grace_backend_names:
+                continue
             _all_live_names.add(_c["name"])
     any_failed = False
     for full, (clients, online, ok) in (
@@ -14068,6 +14064,44 @@ def _compute_overview_payload():
                             and _lo == _list_owners[0]):
                         _total_rows[which].append(_lpc)
 
+            # v6.2.99: reminder collection runs BEFORE the
+            # expired continue — past-5-days groups keep
+            # expired keys while they still sit on the server.
+            if exp:
+                _exp_iso = datetime.fromtimestamp(
+                    exp, MM).date().isoformat()
+                _past_day = _rem_past_expiry.get(_exp_iso)
+                if _exp_iso == _rem_date and now < exp or _past_day:
+                    for _lo in _list_owners:
+                        _le = _backend_owner_entry.get(
+                            (_bk, _lo)) or full
+                        _rrow = {"name": c["name"], "expiry": exp,
+                                 "expiry_date": _exp_iso,
+                                 "server_name": _le["name"],
+                                 "server_id": _le["id"]}
+                        _rbk = _rem_by_owner.setdefault(
+                            _lo, {"rows": [], "tomorrow": 0,
+                                  "past": {}})
+                        if _past_day:
+                            _rbk["past"].setdefault(
+                                _past_day, []).append(_rrow)
+                        else:
+                            _rbk["rows"].append(_rrow)
+                    _trow = {"name": c["name"], "expiry": exp,
+                             "expiry_date": _exp_iso,
+                             "server_name": _row_entry["name"],
+                             "server_id": _row_entry["id"]}
+                    if _past_day:
+                        _rem_total["past"].setdefault(
+                            _past_day, []).append(_trow)
+                    else:
+                        _rem_total["rows"].append(_trow)
+                elif _exp_iso == _rem_tomorrow and now < exp:
+                    for _lo in _list_owners:
+                        _rem_by_owner.setdefault(
+                            _lo, {"rows": [], "tomorrow": 0,
+                                  "past": {}})["tomorrow"] += 1
+                    _rem_total["tomorrow"] += 1
             is_expired = bool((exp and exp <= now) or
                               (limit and used >= limit))
             if is_expired:
@@ -14077,26 +14111,6 @@ def _compute_overview_payload():
                     {"expired_reason": (
                         "date" if exp and exp <= now else "gb")})
                 continue
-            # v6.2.91: reminder list — not-expired key expiring
-            # Yangon today+2; tomorrow preview counts today+3.
-            if exp and now < exp:
-                _exp_iso = datetime.fromtimestamp(
-                    exp, MM).date().isoformat()
-                if _exp_iso == _rem_date:
-                    _rrow = {"name": c["name"], "expiry": exp,
-                             "expiry_date": _exp_iso,
-                             "server_name": full["name"]}
-                    for _lo in _list_owners:
-                        _rem_by_owner.setdefault(
-                            _lo, {"rows": [], "tomorrow": 0}
-                        )["rows"].append(_rrow)
-                    _rem_total["rows"].append(_rrow)
-                elif _exp_iso == _rem_tomorrow:
-                    for _lo in _list_owners:
-                        _rem_by_owner.setdefault(
-                            _lo, {"rows": [], "tomorrow": 0}
-                        )["tomorrow"] += 1
-                    _rem_total["tomorrow"] += 1
             if enable and (not exp or exp > now) and \
                     (not limit or used < limit):
                 active += 1
@@ -14233,8 +14247,8 @@ def _compute_overview_payload():
                             (_cbk, _co)) or full
                         _check_by_owner.setdefault(
                             _co, []).append({
-                                "name": strip_key_date(
-                                    c["name"]),
+                                # v6.2.99: full name, dates visible
+                                "name": c["name"],
                                 "key": c["name"],
                                 "server": _ce["name"],
                                 "server_id": _ce["id"],
@@ -14747,7 +14761,7 @@ def _compute_overview_payload():
             "expired": b["expired"][:OVERVIEW_LIST_CAP],
             "reminder": _reminder_bucket(
                 _rem_by_owner.get(owner), _rem_date,
-                _rem_tomorrow)}
+                _rem_tomorrow, _rem_past_dates)}
     # v6.1.2: the "total" aggregate — the same three lists merged
     # across ALL visible servers, same sort orders, same 100-row cap.
     # v6.2.77: sourced from _total_rows (one primary row per key)
@@ -14767,7 +14781,8 @@ def _compute_overview_payload():
             _total_rows["expired"], key=lambda r: r["expiry"],
             reverse=True)[:OVERVIEW_LIST_CAP],
         "reminder": _reminder_bucket(
-            _rem_total, _rem_date, _rem_tomorrow)}
+            _rem_total, _rem_date, _rem_tomorrow,
+            _rem_past_dates)}
     # v6.2.15 (item 4): stage today's live list + freeze any earlier
     # staged day into the closing-total ledger. v6.2.49 (item 12):
     # staging is PER-SERVER now — the successful servers' rows are
