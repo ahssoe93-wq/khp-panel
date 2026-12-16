@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.01"
+APP_VERSION = "6.3.02"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4225,10 +4225,12 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
     NEAREST preset tier of the owner+protocol (tie: larger
     tier, so 450GB judges as admin's 400GB tier and 900GB as
     SBH's 1100GB tier); flag when the term is BELOW the
-    standard (minus = flag) or ABOVE standard+3 days. An
-    exact-tier GB is preset-like, so calendar-month lengths
-    (28-31d) never flag it: exact tier allows standard-3..
-    standard+3. No expiry and no GB limit always flag.
+    standard (minus = flag) or ABOVE standard+5 days
+    (v6.3.02: plus tolerance widened +3 -> +5, so a 1M key
+    at 35d is fine and 36d flags). An exact-tier GB is
+    preset-like, so calendar-month lengths (28-31d) never
+    flag it: exact tier allows standard-3..standard+5.
+    No expiry and no GB limit always flag.
     Term = Yangon calendar-date difference expiry-created;
     unknown creation cannot be judged (no false flag)."""
     issues = []
@@ -4254,7 +4256,7 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
                 _days = (_ed - _cd).days
                 _exact = abs(_tier["gb"] - _gb) < 0.5
                 _low = _std - 3 if _exact else _std
-                if _days < _low or _days > _std + 3:
+                if _days < _low or _days > _std + 5:
                     issues.append(
                         "GB %s / %dd \u2014 standard %dd (%dM tier)"
                         % (int(_gb) if float(_gb).is_integer()
