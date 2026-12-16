@@ -2050,6 +2050,8 @@ html[data-theme="light"] .check-num { color: #0b1220; }
 .check-owner { color: #FF9600; }
 .check-server-name { color: #00DCFF; }
 .check-gb { color: #FFDC00; }
+/* v6.3.04 (item 1): one issue never wraps mid-line. */
+.check-issue { white-space: nowrap; }
 .check-std { color: #FF5A5A; }
 .check-server { flex: none; font-size: 12px; font-weight: 800; color: var(--muted);
   background: var(--surface2); border-radius: 8px; padding: 2px 8px; white-space: nowrap; }
