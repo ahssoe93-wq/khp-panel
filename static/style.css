@@ -1998,11 +1998,26 @@ h2.sec-credit { color: #0b1220; background: #8B5CF6;
   border-radius: 12px; padding: 2px 9px; margin-left: auto; }
 .credit-head.credit-open h2.sec-credit { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
 .credit-list { border-color: #8B5CF6; }
-.credit-row { display: flex; align-items: center; gap: 8px; }
-.credit-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.credit-main .sold-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.credit-sub { font-size: 13px; font-weight: 600; color: var(--muted); }
-.credit-amt { flex: none; font-size: 14px; font-weight: 800; color: var(--text); }
+/* v6.2.98 (item 4): numbered 3-line credit card. The number is
+   the moved rows' white aligned column; the full name WRAPS at
+   phone width (390px: ~300px for text after number + padding),
+   never an ellipsis. Paid is a bottom-right row under line 3 —
+   the card itself is not tappable, only Paid marks paid. */
+.credit-row { display: flex; align-items: flex-start; gap: 8px; }
+.credit-num { flex: none; width: 30px; text-align: right;
+  color: #fff; font-size: 15px; font-weight: 800; line-height: 1.35; }
+html[data-theme="light"] .credit-num { color: #0b1220; }
+.credit-main { flex: 1 1 auto; min-width: 0; display: flex;
+  flex-direction: column; gap: 1px; }
+.credit-main .sold-name { white-space: normal; overflow: visible;
+  text-overflow: clip; word-break: break-word;
+  overflow-wrap: anywhere; line-height: 1.35; }
+.credit-sub { font-size: 13px; font-weight: 700; color: var(--muted);
+  word-break: break-word; line-height: 1.35; }
+.credit-when { font-size: 12px; font-weight: 600; color: var(--muted);
+  word-break: break-word; line-height: 1.35; }
+.credit-paid-row { display: flex; justify-content: flex-end;
+  margin-top: 6px; }
 .credit-paid { flex: none; background: #BFFF00; color: #111827; border-color: #BFFF00; }
 /* v6.2.90: credit ✕ button removed (mis-tap risk next to Paid); auto-reconcile stays. */
 /* v6.2.49 (item 5) — CHECK KEYS bar: solid BLUE #60A5FA with dark
@@ -3108,19 +3123,22 @@ h2.sec-expired.gem-tile { background: var(--tile-expired); }
   width: 84px; box-sizing: border-box; flex: none; }
 
 /* ---- v6.2.97 frontend ---- */
-/* (9) Dashboard floating Refresh: the server page's lime circle,
-   smaller (44px, not oversized), with a BOLDER black circular
-   arrow (inline SVG stroke, not the thin ↻ glyph). Fixed
-   bottom-right above the bottom nav; hidden while Messages owns
-   the screen (body.msg-open), like the stat tiles. */
+/* v6.2.98 (item 1) Dashboard floating Refresh: EXACTLY the
+   server page's .float-refresh — 52px lime #BFFF00 circle, ↻
+   glyph at 26px / weight 800 / #111827. Fixed bottom-right
+   above the bottom nav; hidden while Messages owns the screen
+   (body.msg-open), like the stat tiles. The glyph span spins
+   while refreshDashboardFab runs (.spinning on the button). */
 .dash-float-refresh { position: fixed; right: 16px; bottom: 84px; z-index: 30;
-  width: 44px; height: 44px; border-radius: 50%; border: none;
-  background: #BFFF00; color: #000; cursor: pointer;
+  width: 52px; height: 52px; border-radius: 50%; border: none;
+  background: #BFFF00; color: #111827; font-size: 26px; font-weight: 800;
+  line-height: 1; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
   box-shadow: 0 4px 14px rgba(0, 0, 0, .45);
   -webkit-tap-highlight-color: transparent; }
-.dash-float-refresh svg { width: 24px; height: 24px; display: block; }
-.dash-float-refresh.spinning svg { animation: dash-refresh-spin .8s linear infinite; }
+.dash-refresh-glyph { display: block; line-height: 1; }
+.dash-float-refresh.spinning .dash-refresh-glyph {
+  animation: dash-refresh-spin .8s linear infinite; }
 @keyframes dash-refresh-spin { to { transform: rotate(360deg); } }
 body.msg-open .dash-float-refresh { display: none; }
 /* (11) SBH dashboard view banner (www93 only): SBH blue, white
@@ -3136,10 +3154,22 @@ body.msg-open .dash-float-refresh { display: none; }
   border-radius: 999px; padding: 7px 14px; font-size: 14px;
   font-weight: 800; cursor: pointer; }
 .stat.stat-blue.sbh-tappable { cursor: pointer; }
-/* (4) From-badge popup: origin server + moved date/time. */
+/* (4) From-badge popup: origin server + moved date/time.
+   v6.2.98 (item 2): old-key status under the moved date/time —
+   red bold "Old key deleted" + its date/time, or orange bold
+   live "Old key deletes in Xh Ym". While the old key lives the
+   whole popup (except Close) taps through to it: pointer. */
 .from-info-server { font-size: 18px; font-weight: 800;
   color: var(--text); word-break: break-word; margin: 4px 0 2px; }
 .from-info-when { font-size: 14px; font-weight: 600; color: var(--muted); }
+.from-info-tappable { cursor: pointer;
+  -webkit-tap-highlight-color: transparent; }
+.from-info-status { font-size: 15px; font-weight: 800; margin-top: 8px;
+  line-height: 1.35; word-break: break-word; }
+.from-info-deleted { color: #EF4444; }
+.from-info-deleted-when { font-size: 14px; font-weight: 600;
+  color: var(--muted); }
+.from-info-pending { color: #F97316; }
 /* (12) MOVED KEYS last-30-days expansion: numbered keys under the
    tapped day — white number in an aligned column, origin server
    orange -> target server green, date+time under it. */
@@ -3153,8 +3183,11 @@ body.msg-open .dash-float-refresh { display: none; }
 html[data-theme="light"] .moved-day-num { color: #0b1220; }
 .moved-day-main { flex: 1 1 auto; min-width: 0; display: flex;
   flex-direction: column; gap: 1px; }
-.moved-day-main .sold-name { overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; }
+/* v6.2.98 (item 3): full name wraps at phone width, never
+   truncates with an ellipsis. */
+.moved-day-main .sold-name { white-space: normal; overflow: visible;
+  text-overflow: clip; word-break: break-word;
+  overflow-wrap: anywhere; line-height: 1.35; }
 .moved-day-route { font-size: 13px; font-weight: 700;
   word-break: break-word; line-height: 1.35; }
 .moved-from-srv { color: #F97316; }
