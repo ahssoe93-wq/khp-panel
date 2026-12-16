@@ -320,6 +320,66 @@ def _edit_target_and_expiry(cur, email, new_date=None, new_name=None,
     return target, new_expiry, changed
 
 
+def _edit_carried_plan(cur, gb_bytes, renamed,
+                       carried_before_bytes=0,
+                       intended_limit_bytes=None):
+    """v6.2.97 (item 3): (preserved_used, intended_limit,
+    backend_limit) for a 3X-UI Edit.
+
+    3X-UI clientStats are keyed by email, so a rename orphans the
+    used counter and the renamed key reads used=0. Like the
+    Marzban Edit, the lifetime used is carried panel-side
+    (key_carried) and the backend totalGB becomes the REMAINING
+    bytes, so enforcement and the lifetime display both stay
+    correct:
+      rename:      preserved = carried_before + live used;
+                   backend = intended - preserved.
+      GB-only:     stats survive (no rename), preserved stays
+                   carried_before; backend = intended -
+                   carried_before (the live counter still counts
+                   against it).
+      neither:     backend is the live limit, untouched.
+    intended defaults to the new GB, else the previous intended
+    limit (backend limit + carried_before). An intended limit at
+    or below the preserved used floors the backend at 1 byte —
+    never 0, which would read as UNLIMITED. An unlimited key
+    (intended 0) stays unlimited. Display stays lifetime
+    used / intended via the caller's key_carried record."""
+    carried_before = max(int(carried_before_bytes or 0), 0)
+    live_used = max(int((cur or {}).get("used") or 0), 0)
+    live_limit = int((cur or {}).get("limit") or 0)
+    if intended_limit_bytes is not None:
+        intended = int(intended_limit_bytes)
+    elif gb_bytes is not None:
+        intended = int(gb_bytes)
+    elif live_limit:
+        intended = live_limit + carried_before
+    else:
+        intended = 0
+    if renamed:
+        preserved = carried_before + live_used
+        backend = max(intended - preserved, 1) if intended else 0
+    elif gb_bytes is not None:
+        preserved = carried_before
+        backend = max(intended - preserved, 1) if intended else 0
+    else:
+        preserved = carried_before
+        backend = live_limit
+    return preserved, intended, backend
+
+
+def _annotate_edit(rec, preserved, intended, backend, renamed):
+    """Stamp the carried-usage outcome on an Edit result record
+    (a copy — shared scan dicts are never mutated) so the caller
+    can record key_carried exactly like the Marzban Edit."""
+    rec = dict(rec or {})
+    rec["_edit_used_preserved"] = int(preserved or 0)
+    rec["_edit_intended_limit"] = int(intended or 0)
+    rec["_edit_backend_limit"] = int(backend or 0)
+    rec["_edit_renamed"] = bool(renamed)
+    return rec
+
+
 def expiry_for(months, today=None):
     """Return (expiry_date, name_suffix) for a key bought today.
 
@@ -345,6 +405,55 @@ def fmt_gb(nbytes):
     if nbytes >= 1024:
         return "%.0f KB" % (nbytes / 1024)
     return "%d B" % nbytes
+
+
+def link_fragment(name, limit_bytes=None, expiry=None, marzban=False):
+    """v6.2.97 (item 10): copy-link fragment ``Name_200GB_D_M_YYYY``.
+
+    Name is the key name's base (its date suffix stripped); GB is
+    the key's intended limit in whole GiB (the panel's GB unit);
+    the date is the expiry date encoded in the key name when it
+    parses, else the stored expiry's date (3X-UI expiryTime is
+    named-date + 1 day 00:00 Myanmar, so an exact-midnight expiry
+    names the day before; Marzban expire is named-date 23:59).
+    An unlimited key (limit 0/None) omits the GB segment and a key
+    with no date anywhere omits the date segment — neither is
+    invented. The REAL key name is never changed by this."""
+    base, named_date = parse_name_date(name or "")
+    base = (base or name or "").rstrip("_")
+    parts = [base] if base else []
+    try:
+        limit = int(limit_bytes or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit > 0:
+        parts.append("%dGB" % int(round(limit / 1073741824)))
+    d = named_date
+    if d is None and expiry:
+        try:
+            exp_dt = datetime.fromtimestamp(int(expiry), MM)
+        except (TypeError, ValueError, OSError, OverflowError):
+            exp_dt = None
+        if exp_dt is not None:
+            d = exp_dt.date()
+            if not marzban and (exp_dt.hour, exp_dt.minute,
+                                exp_dt.second) == (0, 0, 0):
+                d = d - timedelta(days=1)
+    if d is not None:
+        parts.append("%d_%d_%d" % (d.day, d.month, d.year))
+    return "_".join(parts)
+
+
+def _intended_limit_of(client):
+    """The limit a link fragment should name: an Edit/move
+    annotation of the INTENDED limit wins over the backend limit
+    (which may be only the remaining GB after a carried-usage
+    rename/move)."""
+    for key in ("_intended_limit", "_edit_intended_limit"):
+        v = (client or {}).get(key)
+        if v:
+            return int(v)
+    return int((client or {}).get("limit") or 0)
 
 
 def ss_b64(method, password):
@@ -1011,7 +1120,9 @@ class XuiClient:
 
     @_locked_backend
     def edit_merged_client(self, email, gb_bytes=None, new_date=None,
-                           new_name=None, new_time=None, new_full_name=None):
+                           new_name=None, new_time=None, new_full_name=None,
+                           carried_before_bytes=0,
+                           intended_limit_bytes=None):
         """v6.1.5: edit GB and/or expiry on BOTH sides (a date change
         RENAMES both records to the same new date). v6.2.4: a customer
         NAME change renames both sides too (same UUID/password kept — the
@@ -1023,15 +1134,23 @@ class XuiClient:
         cur, has_ol, has_vl = self._merged_sides(email)
         target, new_expiry, changed = _edit_target_and_expiry(
             cur, email, new_date, new_name, new_time, new_full_name)
+        # v6.2.97 (item 3): a rename orphans the email-keyed
+        # clientStats — carry the lifetime used panel-side and set
+        # totalGB to the remaining bytes (see _edit_carried_plan).
+        _preserved, _intended, _backend = _edit_carried_plan(
+            cur, gb_bytes, target != email, carried_before_bytes,
+            intended_limit_bytes)
         changes = {}
         if target != email:
             changes["email"] = target
+            changes["totalGB"] = _backend
         if changed:
             changes["expiryTime"] = new_expiry
         if gb_bytes is not None:
-            changes["totalGB"] = int(gb_bytes)
+            changes["totalGB"] = _backend
         if not changes:
-            return cur, email
+            return _annotate_edit(cur, _preserved, _intended,
+                                  _backend, False), email
         got = self.update_merged_client(email, **changes)
         # v6.2.96: Edit NEVER changes the password / UUID and
         # never resets used traffic. The in-place per-inbound
@@ -1061,7 +1180,8 @@ class XuiClient:
                 raise PanelError(
                     "edit: VLESS UUID changed on panel and could "
                     "not be restored")
-        return got, target
+        return _annotate_edit(got, _preserved, _intended, _backend,
+                              target != email), target
 
     @_locked_backend
     def delete_merged_client(self, email):
@@ -1343,7 +1463,9 @@ class XuiClient:
 
     @_locked_backend
     def edit_vless_client(self, email, gb_bytes=None, new_date=None,
-                          new_name=None, new_time=None, new_full_name=None):
+                          new_name=None, new_time=None, new_full_name=None,
+                          carried_before_bytes=0,
+                          intended_limit_bytes=None):
         """Edit GB limit and/or expiry date (v3 pattern). A date change
         RENAMES the key to the new date on every vless inbound.
         v6.2.4: a customer NAME change renames too (same UUID kept).
@@ -1353,15 +1475,22 @@ class XuiClient:
             raise PanelError("edit vless: client not found: %s" % email)
         target, new_expiry, changed = _edit_target_and_expiry(
             cur, email, new_date, new_name, new_time, new_full_name)
+        # v6.2.97 (item 3): same carried-usage plan as the merged
+        # Outline edit — a VLESS rename orphans clientStats too.
+        _preserved, _intended, _backend = _edit_carried_plan(
+            cur, gb_bytes, target != email, carried_before_bytes,
+            intended_limit_bytes)
         changes = {}
         if target != email:
             changes["email"] = target
+            changes["totalGB"] = _backend
         if changed:
             changes["expiryTime"] = new_expiry
         if gb_bytes is not None:
-            changes["totalGB"] = int(gb_bytes)
+            changes["totalGB"] = _backend
         if not changes:
-            return cur, email
+            return _annotate_edit(cur, _preserved, _intended,
+                                  _backend, False), email
         rec = self.update_vless_client(email, **changes)
         # v6.2.96: Edit never changes the UUID (see
         # edit_merged_client) — verify, repair in place, else raise.
@@ -1372,7 +1501,8 @@ class XuiClient:
                 raise PanelError(
                     "edit vless: UUID changed on panel and could "
                     "not be restored")
-        return rec, target
+        return _annotate_edit(rec, _preserved, _intended, _backend,
+                              target != email), target
 
     @_locked_backend
     def delete_vless_client(self, email):
@@ -1411,7 +1541,10 @@ class XuiClient:
         uid = client.get("uuid") or ""
         if not uid:
             raise PanelError("no UUID on record for this VLESS client")
-        name = urllib.parse.quote(client["name"], safe="")
+        # v6.2.97 (item 10): fragment Name_200GB_D_M_YYYY.
+        name = urllib.parse.quote(
+            link_fragment(client["name"], _intended_limit_of(client),
+                          client.get("expiry")), safe="")
         out = {"ws": None, "xhttp": None, "primary": None}
         for v in vl:
             net = (v.get("network") or "").lower()
@@ -1730,7 +1863,9 @@ class XuiClient:
 
     @_locked_backend
     def edit_client(self, email, gb_bytes=None, new_date=None,
-                    new_name=None, new_time=None, new_full_name=None):
+                    new_name=None, new_time=None, new_full_name=None,
+                    carried_before_bytes=0,
+                    intended_limit_bytes=None):
         """Edit GB limit and/or expiry date (v3). A date change RENAMES
         the key to the new date (the name encodes the expiry) in the SAME
         update call as the expiry move; a GB-only change does not rename.
@@ -1741,15 +1876,20 @@ class XuiClient:
             raise PanelError("edit: client not found: %s" % email)
         target, new_expiry, changed = _edit_target_and_expiry(
             cur, email, new_date, new_name, new_time, new_full_name)
+        _preserved, _intended, _backend = _edit_carried_plan(
+            cur, gb_bytes, target != email, carried_before_bytes,
+            intended_limit_bytes)
         changes = {}
         if target != email:
             changes["email"] = target
+            changes["totalGB"] = _backend
         if changed:
             changes["expiryTime"] = new_expiry
         if gb_bytes is not None:
-            changes["totalGB"] = int(gb_bytes)
+            changes["totalGB"] = _backend
         if not changes:
-            return cur, email
+            return _annotate_edit(cur, _preserved, _intended,
+                                  _backend, False), email
         rec = self.update_client(email, **changes)
         # v6.2.96: Edit never changes the password (see
         # edit_merged_client) — verify, repair in place, else raise.
@@ -1760,7 +1900,8 @@ class XuiClient:
                 raise PanelError(
                     "edit: password changed on panel and could "
                     "not be restored")
-        return rec, target
+        return _annotate_edit(rec, _preserved, _intended, _backend,
+                              target != email), target
 
     @_locked_backend
     def delete_client(self, email):
@@ -1862,7 +2003,9 @@ class XuiClient:
         password = client.get("password") or ""
         if not password:
             raise PanelError("no password on record for this client")
-        frag = urllib.parse.quote(client["name"], safe="")
+        frag = urllib.parse.quote(
+            link_fragment(client["name"], _intended_limit_of(client),
+                          client.get("expiry")), safe="")
         return "ss://%s@%s:%d?type=tcp#%s" % (
             ss_b64(method, password), self.share_host, self.share_port, frag)
 
@@ -2283,13 +2426,19 @@ class MarzbanClient:
         if target != username:
             new_exp = (new_expiry if new_expiry is not None
                        else (cur["expiry"] or 0))
-            intended = (int(intended_limit_bytes)
-                        if intended_limit_bytes is not None
-                        else int(gb_bytes) if gb_bytes is not None
-                        else (cur["limit"] or 0))
             used_total = (int(preserve_used_bytes)
                           if preserve_used_bytes is not None
                           else int(cur.get("used") or 0))
+            # Default intended: backend limit + carried-before
+            # (the backend limit alone is only the remainder when
+            # a previous carry exists).
+            _carried_before = max(
+                used_total - int(cur.get("used") or 0), 0)
+            intended = (int(intended_limit_bytes)
+                        if intended_limit_bytes is not None
+                        else int(gb_bytes) if gb_bytes is not None
+                        else (cur["limit"] or 0) + _carried_before
+                        if cur.get("limit") else 0)
             if intended:
                 # Remaining bytes; floor at 1 so an over-limit key
                 # never recreates as UNLIMITED (0 = no cap).
@@ -2311,22 +2460,38 @@ class MarzbanClient:
                     "not be restored")
             if not was_enabled:
                 rec = self.update_user(target, status="disabled")
-            rec = dict(rec)
-            rec["_edit_used_preserved"] = used_total
-            rec["_edit_intended_limit"] = intended
-            rec["_edit_backend_limit"] = backend_limit
+            rec = _annotate_edit(rec, used_total, intended,
+                                 backend_limit, True)
             return rec, target
+        # v6.2.97 (item 3): GB-only (no rename) — the live counter
+        # survives, so the backend limit is the new intended limit
+        # minus the carried-before part only; setting the full
+        # intended limit would hand the carried GB back twice.
+        _carried_before = 0
+        if preserve_used_bytes is not None:
+            _carried_before = max(
+                int(preserve_used_bytes)
+                - int(cur.get("used") or 0), 0)
+        _intended = (int(intended_limit_bytes)
+                     if intended_limit_bytes is not None
+                     else int(gb_bytes) if gb_bytes is not None
+                     else int(cur.get("limit") or 0) + _carried_before)
+        _backend = (max(_intended - _carried_before, 1)
+                    if _intended else 0)
         put = {}
         if gb_bytes is not None:
-            put["data_limit"] = int(gb_bytes)
+            put["data_limit"] = _backend
         if changed:
             put["expire"] = new_expiry
         if put:
             # Plain PUT: used traffic and password stay exactly as
             # they are (update_user carries the password, v6.2.95).
             rec = self.update_user(username, **put)
-            return rec, username
-        return cur, username
+            return _annotate_edit(rec, _carried_before, _intended,
+                                  _backend, False), username
+        return _annotate_edit(cur, _carried_before, _intended,
+                              int(cur.get("limit") or 0),
+                              False), username
 
     @_locked_backend
     def reset_user_traffic(self, username):
@@ -2372,7 +2537,9 @@ class MarzbanClient:
         if not password:
             raise PanelError("no password on record for this user")
         # Marzban links have NO ?type= query
-        frag = urllib.parse.quote(user["name"], safe="")
+        frag = urllib.parse.quote(
+            link_fragment(user["name"], _intended_limit_of(user),
+                          user.get("expiry"), marzban=True), safe="")
         return "ss://%s@%s:%d#%s" % (
             ss_b64(method, password), self.share_host, self.share_port, frag)
 
