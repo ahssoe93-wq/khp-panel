@@ -1273,6 +1273,23 @@ h2.sec-sale { color: #0b1220; background: var(--emerald);
   border-radius: 50%; }
 .servers-row .dot.on { background: #22C55E; box-shadow: 0 0 8px #22C55E; }
 .servers-row .dot.off { background: #EF4444; box-shadow: 0 0 8px #EF4444; }
+/* v6.3.05 (item 4): pinned = SALE box, exactly his sample
+   (~/workspace/sale-box.png): lime frame, darker fill, small
+   lime SALE badge black text in a FIXED aligned column.
+   Every dashboard (admin / reseller / SBH view) — one rule. */
+.servers-row.pinned-sale { margin: 6px 8px; padding: 0 10px;
+  height: 52px; background: #16337F; border: 2px solid #BFFF00;
+  border-radius: 12px; gap: 6px; }
+.servers-row.pinned-sale .servers-name { font-size: 13px; letter-spacing: -.2px; }
+.servers-row.pinned-sale .servers-flag { width: 26px; }
+.servers-sale-badge { flex: none; width: 42px; margin-left: auto;
+  text-align: center; background: #BFFF00; color: #000;
+  font-size: 10px; font-weight: 800; border-radius: 8px;
+  padding: 3px 0; white-space: nowrap; }
+.servers-row .servers-keys { width: 58px; font-size: 12px; text-align: right;
+  margin-left: 0; }
+.servers-row:not(.pinned-sale) .servers-keys { margin-left: auto; }
+.card.client { transition: transform .15s ease; }
 /* v6.2.9: TODAY'S SOLD KEY — the orange box that replaced FIND A
    SERVER. Same bar shape as TODAY'S SALES (one line, 19px label,
    count badge at the far right edge); the expanded list is a card
