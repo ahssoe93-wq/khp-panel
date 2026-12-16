@@ -1314,6 +1314,133 @@ function bindClientListTap() {
     toggleCardCollapse(null, info.serverId, info.name, info.proto);
   });
 }
+/* v6.3.05 (items 2+3): SWIPE gestures, one finger RIGHT -> LEFT.
+   On a key card: copy the key (Outline/both = Outline link at
+   once; Vless one link = copy it; Vless two links = chooser
+   popup, tap Vless-W / Vless-X to copy). Anywhere else: Back —
+   the exact onSystemBack step (C -> B -> A). A mostly-vertical
+   move is a scroll and never fires; a swipe starting on a
+   button / input / link / checkbox / move picker never fires,
+   so Show, checkbox and every button keep working; the click
+   after a fired swipe is swallowed so nothing double-fires. */
+let SWIPE_SUPPRESS_CLICK_UNTIL = 0;
+async function swipeCopyKey(card) {
+  const info = cardFromTap(card);
+  const rec = findClientForTap(info);
+  const gb = rec && rec.limit ? Math.round(rec.limit / 1073741824) : 0;
+  if (info.proto !== 'vless') {
+    await copyLink(info.serverId, info.name, {disabled: false},
+      'outline', gb);
+    return;
+  }
+  try {
+    const j = await api('/api/server/' + info.serverId +
+      '/vless-link/' + encodeURIComponent(info.name));
+    const links = j.links || {};
+    const ws = links.ws || null, xh = links.xhttp || null;
+    const all = [];
+    [ws, xh].forEach(l => { if (l && all.indexOf(l) < 0) all.push(l); });
+    Object.keys(links).forEach(k => {
+      if (k !== 'ws' && k !== 'xhttp' && k !== 'primary' &&
+          links[k] && all.indexOf(links[k]) < 0) all.push(links[k]);
+    });
+    if (ws && xh) {
+      const n = esc(info.name).replace(/'/g, "\\'");
+      openActionModal('Vless — ' + info.name,
+        '<button class="btn block" onclick="copyVlessLink(' +
+        info.serverId + ', \'' + n + '\', \'ws\', this, ' + gb +
+        ');closeActionModal()">Copy Vless-W</button>' +
+        '<div style="height:10px"></div>' +
+        '<button class="btn block" onclick="copyVlessLink(' +
+        info.serverId + ', \'' + n + '\', \'xhttp\', this, ' + gb +
+        ');closeActionModal()">Copy Vless-X</button>' +
+        '<div style="height:10px"></div>' +
+        '<button class="btn ghost block" ' +
+        'onclick="closeActionModal()">Cancel</button>');
+    } else if (all.length === 1) {
+      await copyText(withGbFragment(all[0], info.serverId,
+        info.name, gb), 'Vless link copied');
+    } else if (all.length > 1) {
+      const n = esc(info.name).replace(/'/g, "\\'");
+      openActionModal('Vless — ' + info.name,
+        all.map((l, i) =>
+          '<button class="btn block" onclick="copyText(\'' +
+          esc(withGbFragment(l, info.serverId, info.name, gb)) +
+          '\', \'Vless link copied\');closeActionModal()">' +
+          'Copy Vless ' + (i + 1) + '</button>').join(
+          '<div style="height:10px"></div>') +
+        '<div style="height:10px"></div>' +
+        '<button class="btn ghost block" ' +
+        'onclick="closeActionModal()">Cancel</button>');
+    } else {
+      toast('This server has no Vless key');
+    }
+  } catch (e) {
+    if (/client not found|no VLESS inbound|VLESS is 3X-UI only/i
+        .test(e.message || '')) toast('This server has no Vless key');
+    else toast('Failed: ' + e.message);
+  }
+}
+function swipeBackStep() {
+  const m = document.querySelector('.modal-back.open');
+  if (m) { m.classList.remove('open'); return; }
+  onSystemBack();
+}
+function bindSwipeGestures() {
+  if (bindSwipeGestures._bound) return;
+  bindSwipeGestures._bound = true;
+  let sx = null, sy = null, st0 = 0, card = null, dead = false;
+  document.addEventListener('touchstart', function (ev) {
+    sx = sy = null; card = null; dead = false;
+    if (!LOGGED_IN) return;
+    if (!ev.touches || ev.touches.length !== 1) return;
+    const t = ev.target;
+    if (!t || !t.closest) return;
+    if (t.closest('input, select, textarea, .move-picker')) return;
+    card = t.closest('.card.client');
+    if (card && t.closest('button, a')) { card = null; return; }
+    if (!card && t.closest('input, select, textarea')) return;
+    sx = ev.touches[0].clientX; sy = ev.touches[0].clientY;
+    st0 = Date.now();
+  }, {passive: true});
+  document.addEventListener('touchmove', function (ev) {
+    if (sx === null || !ev.touches || ev.touches.length !== 1) return;
+    const dx = ev.touches[0].clientX - sx;
+    const dy = ev.touches[0].clientY - sy;
+    if (Math.abs(dy) > 40 && Math.abs(dy) > Math.abs(dx)) {
+      dead = true; // a scroll, never a swipe
+      if (card) card.style.transform = '';
+      if (typeof stopBackBLanding === 'function') stopBackBLanding();
+      return;
+    }
+    if (card && !dead && dx < 0)
+      card.style.transform = 'translateX(' + Math.max(dx / 3, -60) + 'px)';
+  }, {passive: true});
+  document.addEventListener('touchend', function (ev) {
+    if (sx === null) return;
+    const t = ev.changedTouches && ev.changedTouches[0];
+    const dx = t ? t.clientX - sx : 0;
+    const dy = t ? t.clientY - sy : 0;
+    const c = card;
+    sx = sy = null; card = null;
+    if (c) c.style.transform = '';
+    if (dead || Date.now() - st0 > 900) return;
+    if (dx > -60 || Math.abs(dy) > 50 ||
+        Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    SWIPE_SUPPRESS_CLICK_UNTIL = Date.now() + 500;
+    if (c) swipeCopyKey(c);
+    else swipeBackStep();
+  }, {passive: true});
+  document.addEventListener('click', function (ev) {
+    if (Date.now() < SWIPE_SUPPRESS_CLICK_UNTIL) {
+      ev.preventDefault(); ev.stopPropagation();
+    }
+  }, true);
+}
+bindSwipeGestures();
+document.addEventListener('wheel', function () {
+  if (typeof stopBackBLanding === 'function') stopBackBLanding();
+}, {passive: true});
 /* v6.2.49 (item 8): FLOATING refresh button — a lime circle,
    fixed bottom-right on the server page ONLY (the dashboard
    already has pull-to-refresh + the 60s auto-refresh), always
@@ -3098,7 +3225,7 @@ function onlineRowHtml(s) {
   const right = (pso != null)
     ? '<span class="srv-online"><div class="n"><span class="dot on"></span>' + pso + ' online</div></span>'
     : '<span class="muted small">checking…</span>';
-  return '<div class="server" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
+  return '<div class="server" data-server-row="' + s.id + '" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
     '<div class="flag">' + flagFor(s.country) + '</div>' +
     '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) + '</b>' +
     '<div class="muted small">' + type + ' • ' + esc(countryName(s.country)) + owner + '</div></div>' +
@@ -5122,7 +5249,7 @@ function serverRowHtml(s) {
     ? '<div class="srv-online"><div class="n"><span class="dot on"></span>' +
       pso + ' online</div><div class="lbl">of ' + h.clients + ' keys</div></div>'
     : '';
-  return '<div class="server" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
+  return '<div class="server" data-server-row="' + s.id + '" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
     '<div class="flag">' + flagFor(s.country) + '</div>' +
     '<div class="grow"><b style="font-size:15px">' + esc(serverLabel(s)) + badges + '</b>' +
     '<div class="muted small">' + sub + '</div></div>' +
@@ -5317,10 +5444,11 @@ function serversCardRowHtml(s, showPin) {
   // (they are already pinned — unpin from the expanded list).
   const pin = (showPin && !VIEW_AS) ?
     '<button type="button" class="servers-pin" title="' + (pinned ? 'Unpin' : 'Pin') + '" onclick="event.stopPropagation();togglePin(' + s.id + ', event)">' + serversPinSVG(pinned) + '</button>' : '';
-  return '<div class="servers-row" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
+  return '<div class="servers-row' + (pinned ? ' pinned-sale' : '') + '" data-server-row="' + s.id + '" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
     pin +
     '<span class="servers-flag">' + flagFor(s.country || '') + '</span>' +
     '<span class="servers-name">' + esc(s.name) + '</span>' +
+    (pinned ? '<span class="servers-sale-badge">SALE</span>' : '') +
     keys +
     '<span class="dot ' + (online ? 'on' : 'off') + '"></span></div>';
 }
@@ -5941,13 +6069,36 @@ function backBPending() {
   } catch (e) { return false; }
 }
 function clearBackB() {
+  if (typeof stopBackBLanding === 'function') stopBackBLanding();
   BACK_B_AT = false; BACK_B_Y = null;
   try {
     sessionStorage.removeItem(backBStorageKey());
     sessionStorage.removeItem('khp_back_b_pending');
   } catch (e) {}
 }
-function captureBackB(kind) {
+function backBAnchorFor(sel) {
+  // v6.3.05: the exact element he tapped / the section he was
+  // in, with its viewport offset — scrollY alone landed at the
+  // top while late feeds re-rendered and grew the page.
+  try {
+    let el = sel ? document.querySelector(sel) : null;
+    if (!el) {
+      const secs = document.querySelectorAll(
+        '.servers-card, h2.sec, .summary-bar, .sold-box, .credit-box');
+      for (let i = secs.length - 1; i >= 0; i--) {
+        if (secs[i].getBoundingClientRect().top <= 140) { el = secs[i]; break; }
+      }
+    }
+    if (!el) return null;
+    let aSel = sel || null;
+    if (!aSel && el.dataset && el.dataset.serversKey)
+      aSel = '[data-servers-key="' + el.dataset.serversKey + '"]';
+    if (!aSel && el.id) aSel = '#' + el.id;
+    if (!aSel) return null;
+    return {sel: aSel, top: Math.round(el.getBoundingClientRect().top)};
+  } catch (e) { return null; }
+}
+function captureBackB(kind, anchorSel) {
   // kind 'list': B is a dashboard list (next back after B is A).
   // kind 'place': B is the dashboard place itself (settings /
   // messages entry — returning there IS A, no extra step).
@@ -5994,6 +6145,7 @@ function captureBackB(kind) {
       expanded: [...EXPANDED], ls: ls, viewAs: VIEW_AS || null,
       summaryOwner: SUMMARY_OWNER, summaryDate: SUMMARY_DATE,
       soldDate: SOLD_DATE,
+      anchor: backBAnchorFor(anchorSel),
       q: q ? (q.value || '') : '',
       findOpen: !!(findBox && findBox.classList &&
                    findBox.classList.contains('open')),
@@ -6048,27 +6200,71 @@ function applyBackBState(st) {
   } catch (e) {}
   try { SEC_ALL = new Set(st.secAll || []); } catch (e) {}
 }
+let BACK_B_LANDING = null;
+function stopBackBLanding() {
+  if (BACK_B_LANDING) { clearInterval(BACK_B_LANDING); BACK_B_LANDING = null; }
+}
+function startBackBLanding(st, final) {
+  // v6.3.05: land on B and STAY there while late feeds
+  // re-render and grow the page (the live 6.3.04 failure: the
+  // one-shot scroll ran before the overview landed, the page
+  // was still short, and he was dumped at the top). Re-land
+  // every 80ms on the captured anchor (or scrollY) until the
+  // anchor sits at its captured offset AND the dashboard data
+  // has landed; give up after 12s; his own touch/wheel wins.
+  stopBackBLanding();
+  BACK_B_AT = st.kind !== 'place';
+  BACK_B_Y = st.scrollY || 0;
+  let stable = 0, ticks = 0;
+  const tick = () => {
+    ticks++;
+    let landed = false;
+    try {
+      const a = st.anchor && document.querySelector(st.anchor.sel);
+      if (a) {
+        const delta = a.getBoundingClientRect().top - (st.anchor.top || 0);
+        if (Math.abs(delta) > 2) window.scrollBy(0, delta);
+        landed = Math.abs(a.getBoundingClientRect().top -
+          (st.anchor.top || 0)) <= 4;
+      } else if ((document.documentElement.scrollHeight || 0) >=
+                 BACK_B_Y + (window.innerHeight || 0) - 4) {
+        if (Math.abs((window.scrollY || 0) - BACK_B_Y) > 2)
+          window.scrollTo(0, BACK_B_Y);
+        landed = Math.abs((window.scrollY || 0) - BACK_B_Y) <= 4;
+      }
+    } catch (e) {}
+    const dataIn = final || (SERVERS && SERVERS.length &&
+      !dashboardListLoading());
+    stable = (landed && dataIn) ? stable + 1 : 0;
+    if (stable >= 3 || ticks > 150) {
+      stopBackBLanding();
+      BACK_B_Y = null;
+      try { sessionStorage.removeItem('khp_back_b_pending'); } catch (e) {}
+      if (st.kind === 'place') clearBackB();
+    }
+  };
+  tick();
+  BACK_B_LANDING = setInterval(tick, 80);
+}
 function maybeRestoreBackB(final) {
   if (!backBPending()) return false;
   if (!document.getElementById('server-list')) return false;
   const st = readBackB();
   if (!st) { clearBackB(); return false; }
-  if (!final && dashboardListLoading() && !SERVERS.length) {
-    return true; // pending: the loadDashboard landing restores
-  }
   const wantView = (BODY_USER === 'www93' && st.viewAs === 'sbh04')
     ? 'sbh04' : null;
   if (wantView !== VIEW_AS) {
-    // B was in the SBH view (or out of it): switch scope first,
-    // the scoped load's final landing applies B. Pending stays.
     VIEW_AS = wantView;
     try { resetDashboardStateForViewSwitch(); } catch (e) {}
     try { updateSbhBanner(); } catch (e) {}
     try { applyMyChannelLabel(); } catch (e) {}
     applyBackBState(st);
     loadDashboard(true);
+    startBackBLanding(st, false);
     return true;
   }
+  // v6.3.05: apply B at once, even while data loads — never
+  // wait for the slow overview to show his place again.
   applyBackBState(st);
   try { updateSbhBanner(); } catch (e) {}
   try { renderAdminDashRows(); } catch (e) {}
@@ -6083,36 +6279,12 @@ function maybeRestoreBackB(final) {
   } else if (st.overlay === 'online') {
     try { openOnlineView(null, true); } catch (e) {}
   }
-  BACK_B_AT = st.kind !== 'place';
-  BACK_B_Y = st.scrollY || 0;
-  try { window.scrollTo(0, BACK_B_Y); } catch (e) {}
-  // Late feeds re-render under us; re-land on B's exact scroll
-  // unless he has already scrolled away himself.
-  [150, 600].forEach(ms => setTimeout(() => {
-    if (BACK_B_Y == null) return;
-    if (Math.abs((window.scrollY || 0) - BACK_B_Y) > 60) {
-      BACK_B_Y = null; return;
-    }
-    try { window.scrollTo(0, BACK_B_Y); } catch (e) {}
-  }, ms));
-  if (final || st.kind === 'place') {
-    try {
-      sessionStorage.removeItem('khp_back_b_pending');
-    } catch (e) {}
-    if (st.kind === 'place') clearBackB();
-  } else {
-    // Quiet-snapshot arrival: no loadDashboard final is coming,
-    // so the pending flag must not linger into a later arrival.
-    setTimeout(() => {
-      try {
-        sessionStorage.removeItem('khp_back_b_pending');
-      } catch (e) {}
-    }, 1600);
-  }
+  startBackBLanding(st, final);
   return true;
 }
 function backBToA() {
   // The B -> A step: every section closed, dashboard top.
+  if (typeof stopBackBLanding === 'function') stopBackBLanding();
   clearBackB();
   try { collapseAllDashboardSections(); } catch (e) {}
   try { renderServers(); } catch (e) {}
@@ -6123,7 +6295,7 @@ function backBToA() {
    row, down-servers row, search result, sold/moved/expired row).
    suffix is e.g. '?key=<name>' for the ?key= search highlight. */
 function openServer(id, country, owner, suffix) {
-  captureBackB('list'); // v6.3.04: B whole, not just the group
+  captureBackB('list', '[data-server-row="' + id + '"]'); // v6.3.05 anchor
   rememberServerReturn(country, owner);
   location.href = '/server/' + id + (suffix || '');
 }
