@@ -17,6 +17,17 @@
      unreadable on light backgrounds, so light mode overrides this to
      #00a050. Emerald FILLS (buttons, findbox, pills) keep --emerald. */
   --emerald-ink: #00ff81;
+  /* v6.2.97 (items 1+2): ONE colour token per Gemini dashboard
+     tile — the tile, and anything that must match it (the top
+     Expiring stat, the From badge, Change Server), read the SAME
+     token, so they can never drift apart again. */
+  --tile-credit: #7C3AED;   /* purple */
+  --tile-check: #2563EB;    /* blue */
+  --tile-moved: #14B8A6;    /* bright teal */
+  --tile-exp3: #9A3412;     /* dark orange */
+  --tile-reminder: #16A34A; /* green */
+  --tile-lowgb: #F97316;    /* orange */
+  --tile-expired: #DC2626;  /* red */
 }
 html { color-scheme: dark; }
 
@@ -1380,7 +1391,9 @@ nav.bottom a.nav-circle { flex: none; width: 64px; height: 64px;
    themes — the light-theme overrides below stay dead. */
 .stat.stat-green { background: #16A34A; border-color: #16A34A; box-shadow: none; }
 .stat.stat-blue { background: #2563EB; border-color: #2563EB; box-shadow: none; }
-.stat.stat-yellow { background: #D97706; border-color: #D97706; box-shadow: none; }
+/* v6.2.97 (item 1): the top Expiring stat is the SAME dark
+   orange as the EXPIRING IN 3 DAYS tile — one token. */
+.stat.stat-yellow { background: var(--tile-exp3); border-color: var(--tile-exp3); box-shadow: none; }
 .stat.stat-red { background: #DC2626; border-color: #DC2626; box-shadow: none; }
 .stat b.stat-green, .stat b.stat-blue, .stat b.stat-yellow, .stat b.stat-red { color: #fff; }
 .stat.stat-green span, .stat.stat-blue span, .stat.stat-yellow span, .stat.stat-red span { color: rgba(255, 255, 255, 0.85); }
@@ -1887,12 +1900,12 @@ button, .nav-pill, .sale-badge,
 }
 /* v6.2.22 W2: change server + moved keys */
 /* Item 2 — Change Server: full-width button, ROW 4 under the
-   3-row .actions grid. v6.2.96 (item 9): TEAL #0D9488, white
-   text (was blue). Hidden with the grid when the card is
+   3-row .actions grid. v6.2.97 (item 2): the MOVED KEYS tile's
+   bright teal token, white text. Hidden with the grid when the card is
    collapsed, so the collapsed card still ends after the usage
    bar + Show strip. */
 .move-btn { display: block; width: 100%; margin-top: 8px; padding: 10px 6px;
-  font-size: 15px; font-weight: 800; color: #fff; background: #0D9488;
+  font-size: 15px; font-weight: 800; color: #fff; background: var(--tile-moved);
   border: 0; border-radius: 10px; cursor: pointer; }
 .card.client.collapsed .move-btn { display: none; }
 /* The picker drops in under the button: a bordered panel with one
@@ -3053,13 +3066,13 @@ h2.sec.gem-tile .sold-title-wrap { flex: 1 1 auto; min-width: 0; }
 h2.sec.gem-tile .gem-pill { flex: none; margin-left: auto;
   background: #fff; color: #000; font-size: 13px; font-weight: 800;
   border-radius: 999px; padding: 2px 10px; line-height: 1.35; }
-h2.sec-credit.gem-tile { background: #7C3AED; }   /* purple */
-h2.sec-check.gem-tile { background: #2563EB; }    /* blue */
-h2.sec-moved.gem-tile { background: #0F766E; }    /* teal */
-h2.sec-exp3.gem-tile { background: #9A3412; }     /* dark orange */
-h2.sec-reminder.gem-tile { background: #16A34A; } /* green */
-h2.sec-lowgb.gem-tile { background: #F97316; }    /* orange */
-h2.sec-expired.gem-tile { background: #DC2626; }  /* red */
+h2.sec-credit.gem-tile { background: var(--tile-credit); }
+h2.sec-check.gem-tile { background: var(--tile-check); }
+h2.sec-moved.gem-tile { background: var(--tile-moved); }
+h2.sec-exp3.gem-tile { background: var(--tile-exp3); }
+h2.sec-reminder.gem-tile { background: var(--tile-reminder); }
+h2.sec-lowgb.gem-tile { background: var(--tile-lowgb); }
+h2.sec-expired.gem-tile { background: var(--tile-expired); }
 @media (max-width: 560px) {
   h2.sec.gem-tile { font-size: 15px; padding: 10px; gap: 7px; }
   h2.sec.gem-tile .gem-ico { width: 20px; height: 20px; }
@@ -3085,11 +3098,72 @@ h2.sec-expired.gem-tile { background: #DC2626; }  /* red */
   border-radius: 999px; }
 .grace-count span { flex: none; white-space: nowrap; }
 /* (8) Arrived key: teal frame + teal From <CC> badge. */
-.card.client.frame-from { border-color: #14B8A6;
+.card.client.frame-from { border-color: var(--tile-moved);
   box-shadow: 0 0 10px rgba(20, 184, 166, 0.28); }
-.pill-from { background: #0F766E; color: #fff; font-size: 12px;
+.pill-from { background: var(--tile-moved); color: #fff; font-size: 12px;
   font-weight: 800; padding: 3px 9px; border-radius: 12px;
-  white-space: nowrap; text-align: center; }
+  white-space: nowrap; text-align: center; cursor: pointer; }
 .client .cc-life .pill-from,
 .badges .pill-from, .badges.compact .pill-from {
   width: 84px; box-sizing: border-box; flex: none; }
+
+/* ---- v6.2.97 frontend ---- */
+/* (9) Dashboard floating Refresh: the server page's lime circle,
+   smaller (44px, not oversized), with a BOLDER black circular
+   arrow (inline SVG stroke, not the thin ↻ glyph). Fixed
+   bottom-right above the bottom nav; hidden while Messages owns
+   the screen (body.msg-open), like the stat tiles. */
+.dash-float-refresh { position: fixed; right: 16px; bottom: 84px; z-index: 30;
+  width: 44px; height: 44px; border-radius: 50%; border: none;
+  background: #BFFF00; color: #000; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .45);
+  -webkit-tap-highlight-color: transparent; }
+.dash-float-refresh svg { width: 24px; height: 24px; display: block; }
+.dash-float-refresh.spinning svg { animation: dash-refresh-spin .8s linear infinite; }
+@keyframes dash-refresh-spin { to { transform: rotate(360deg); } }
+body.msg-open .dash-float-refresh { display: none; }
+/* (11) SBH dashboard view banner (www93 only): SBH blue, white
+   text, a clear Back-to-WWW pill — the way back is never hidden. */
+.sbh-view-banner { display: flex; align-items: center; gap: 10px;
+  background: #2563EB; color: #fff; border-radius: 12px;
+  padding: 10px 12px; margin: 0 0 10px; }
+.sbh-view-banner .sbh-view-text { flex: 1 1 auto; min-width: 0;
+  font-size: 15px; font-weight: 800; line-height: 1.3; }
+.sbh-view-banner .sbh-view-sub { display: block; font-size: 12px;
+  font-weight: 600; color: rgba(255, 255, 255, .85); }
+.sbh-view-back { flex: none; background: #fff; color: #000; border: none;
+  border-radius: 999px; padding: 7px 14px; font-size: 14px;
+  font-weight: 800; cursor: pointer; }
+.stat.stat-blue.sbh-tappable { cursor: pointer; }
+/* (4) From-badge popup: origin server + moved date/time. */
+.from-info-server { font-size: 18px; font-weight: 800;
+  color: var(--text); word-break: break-word; margin: 4px 0 2px; }
+.from-info-when { font-size: 14px; font-weight: 600; color: var(--muted); }
+/* (12) MOVED KEYS last-30-days expansion: numbered keys under the
+   tapped day — white number in an aligned column, origin server
+   orange -> target server green, date+time under it. */
+.moved-day-keys { margin: 2px 0 8px; }
+.moved-day-key { display: flex; align-items: flex-start; gap: 8px;
+  padding: 8px 10px; margin: 0 0 6px; border-radius: 10px;
+  background: var(--surface2); cursor: pointer;
+  -webkit-tap-highlight-color: transparent; }
+.moved-day-num { flex: none; width: 30px; text-align: right;
+  color: #fff; font-size: 15px; font-weight: 800; line-height: 1.35; }
+html[data-theme="light"] .moved-day-num { color: #0b1220; }
+.moved-day-main { flex: 1 1 auto; min-width: 0; display: flex;
+  flex-direction: column; gap: 1px; }
+.moved-day-main .sold-name { overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.moved-day-route { font-size: 13px; font-weight: 700;
+  word-break: break-word; line-height: 1.35; }
+.moved-from-srv { color: #F97316; }
+.moved-route-arrow { color: var(--muted); }
+.moved-to-srv { color: #22C55E; }
+.moved-day-when { font-size: 12px; font-weight: 600; color: var(--muted); }
+.moved-day-loading, .moved-day-empty, .moved-day-error {
+  font-size: 13px; font-weight: 600; color: var(--muted);
+  padding: 6px 10px 10px 48px; }
+.moved-day-error { color: #F87171; }
+.sold-row.sold-day.is-open { outline: 2px solid var(--tile-moved);
+  outline-offset: -2px; }
