@@ -1293,7 +1293,8 @@ function bindClientListTap() {
    button .dash-float-refresh) — tap reloads the dashboard data
    in place (the quiet refresh: health + overview + sales + fast
    bars; in the SBH view the api() wrapper scopes them as=sbh04).
-   The arrow spins while it runs; a second tap mid-refresh is a
+   The arrow makes ONE rotation per tap and is still when idle
+   (v6.3.03 item 2); a second tap mid-refresh is a
    no-op, never a stacked double fetch. */
 let DASH_FAB_REFRESHING = false;
 async function refreshDashboardFab(btn) {
@@ -1302,7 +1303,10 @@ async function refreshDashboardFab(btn) {
   const b = btn || document.getElementById('dash-float-refresh');
   if (b && b.classList) b.classList.add('spinning');
   try {
-    await refreshDashboardQuiet();
+    // v6.3.03 (item 2): one full rotation per tap — hold the
+    // spinning class for the .8s turn even if data lands fast.
+    await Promise.all([refreshDashboardQuiet(),
+      new Promise(r => setTimeout(r, 800))]);
     toast('Dashboard refreshed');
   } catch (e) { toast('Refresh failed: ' + e.message); }
   if (b && b.classList) b.classList.remove('spinning');
@@ -7460,9 +7464,13 @@ function creditListHtml(rows) {
   // (wraps, never truncates), 'SERVER - 1M - 5,000 Ks', issued
   // date+time + waiting ('16 Dec 2026, 9:15 AM - today' /
   // '15 Dec 2026, 3:30 PM - 1 day waiting'). Paid sits at the
-  // BOTTOM of the card (bottom-right row, lime). CRITICAL: ONLY
-  // the Paid button marks paid — the card itself has NO onclick
-  // at all (no goSoldKey jump, no paid on a card tap).
+  // BOTTOM of the card (bottom-right row, lime).
+  // v6.3.03 (item 1): tapping the card anywhere EXCEPT Paid
+  // jumps to the key to check it (goSoldKey); ONLY the Paid
+  // button itself marks paid (it stopPropagation()s, so a card
+  // tap can never pay). Colours exactly as the approved
+  // sample: server-months-money cyan, date yellow, Paid lime
+  // (style.css .credit-sub/.credit-when/.credit-paid).
   const inner = rows.map((r, i) => {
     const n = esc(r.name || '').replace(/'/g, "\\'");
     const wait = r.days_waiting == null ? ''
@@ -7472,7 +7480,8 @@ function creditListHtml(rows) {
     const issued = creditIssuedText(r);
     const whenLine = issued && wait ? issued + ' - ' + wait
       : (issued || wait);
-    return '<div class="sold-row credit-row">' +
+    return '<div class="sold-row credit-row tappable" onclick="goSoldKey(' +
+      r.server_id + ', \'' + n + '\', event)">' +
       '<span class="credit-num">' + (i + 1) + '.</span>' +
       '<span class="credit-main">' +
       '<span class="sold-name">' + esc(r.name || '') + '</span>' +
@@ -7580,21 +7589,44 @@ function checkRowsFor(owner) {
   if (OV_CHECK_KEYS) return OV_CHECK_KEYS.keys || [];
   return [];
 }
-function checkKeysListHtml(rows) {
+function checkIssueHtml(w) {
+  // v6.3.03 (item 4): sample colours — 'GB 250 / 39d' yellow,
+  // 'standard 30d (1M tier)' pink/red. Other warnings stay
+  // yellow whole (no standard part to split).
+  const m = String(w || '').match(/^(GB .*?d) \u2014 (standard .*)$/);
+  if (m) {
+    return '<span class="check-gb">' + esc(m[1]) + '</span>' +
+      '<span class="check-std"> - ' + esc(m[2]) + '</span>';
+  }
+  return '<span class="check-gb">' + esc(w) + '</span>';
+}
+function checkKeysListHtml(rows, boxOwner, total) {
   if (!rows || !rows.length) {
     return '<div class="sold-list check-list"><div class="sold-empty">No keys to check.</div></div>';
   }
-  // v6.2.99: two lines, numbered — '1. FullName' (dates
-  // visible, wraps, never truncates), line 2
-  // 'Owner - Server - reason'. Tap opens the key.
+  // v6.2.99: numbered — '1. FullName' (dates visible, wraps,
+  // never truncates), then owner/server and reason. Tap opens
+  // the key. v6.3.03 (items 4+5): sample colours (owner
+  // orange, server cyan, GB/days yellow, standard pink/red)
+  // and the redundant owner prefix is dropped on the owner's
+  // OWN dashboard (WWW - on WWW's dashboard; same for every
+  // reseller, incl. WWW's SBH view) — admin and TOTAL keep it.
+  const ownDash = !total && !IS_ADMIN &&
+    (VIEW_AS || BODY_USER) === boxOwner;
   const inner = rows.map((r, i) => {
     const n = esc(r.key).replace(/'/g, "\\'");
+    const showOwner = !(ownDash && r.owner === boxOwner);
     return '<div class="sold-row check-row tappable" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
       '<span class="check-num">' + (i + 1) + '.</span>' +
       '<span class="check-main"><span class="sold-name">' + esc(r.name) + '</span>' +
-      '<span class="check-issues">' + esc(ownerShort(r.owner)) +
-      ' - ' + esc(r.server) + ' - ' +
-      r.issues.map(w => esc(w)).join(' \u2022 ') +
+      '<span class="check-issues">' +
+      (showOwner
+        ? '<span class="check-owner">' + esc(ownerShort(r.owner)) +
+          '</span> - ' : '') +
+      '<span class="check-server-name">' + esc(r.server) + '</span>' +
+      '</span>' +
+      '<span class="check-issues">' +
+      r.issues.map(checkIssueHtml).join(' \u2022 ') +
       '</span></span></div>';
   }).join('');
   return '<div class="sold-list check-list">' + inner +
@@ -7628,7 +7660,7 @@ function checkKeysBoxHtml(owner, total) {
   if (open) {
     html += loading
       ? '<div class="sold-list check-list"><div class="sold-empty">Loading…</div></div>'
-      : checkKeysListHtml(rows);
+      : checkKeysListHtml(rows, owner, total);
   }
   return html + '</div>';
 }
