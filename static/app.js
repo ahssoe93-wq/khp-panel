@@ -11,15 +11,53 @@ function debounce(fn, ms) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
+/* v6.2.97 (item 11): SBH dashboard view — www93 only. VIEW_AS is
+   'sbh04' while WWW is viewing SBH's dashboard (read-only), null
+   on his own. It lives ABOVE api() so the wrapper can scope the
+   dashboard GETs with ?as=sbh04; it is only ever set by
+   toggleSbhView(), which gates on BODY_USER === 'www93', so no
+   other session (SBH's own, the admin's, any reseller's) can
+   ever send it. Declared here, not with the dashboard state,
+   because api() runs before that block on some paths. */
+let VIEW_AS = null;
+const DASH_AS_PATHS = ['/api/servers', '/api/health',
+  '/api/key-overview', '/api/key-overview/lists', '/api/today-sales',
+  '/api/credits', '/api/moves', '/api/moved-keys', '/api/check-keys',
+  '/api/search'];
+function dashAsPath(path, opts) {
+  // The scoped URL for a dashboard GET while viewing SBH, else the
+  // path untouched. Writes are NEVER scoped (the view is
+  // read-only; a write from it must fail as WWW, not act as SBH),
+  // and neither are messages / me / version / server-page calls.
+  if (!VIEW_AS) return path;
+  const method = ((opts && opts.method) || 'GET').toUpperCase();
+  if (method !== 'GET') return path;
+  const base = String(path).split('?')[0];
+  if (DASH_AS_PATHS.indexOf(base) < 0) return path;
+  if (/[?&]as=/.test(path)) return path;
+  return path + (path.indexOf('?') >= 0 ? '&' : '?') +
+    'as=' + encodeURIComponent(VIEW_AS);
+}
 async function api(path, opts) {
   // v6.2.48: auto-lock is removed — no X-KHP-Active activity
   // signal any more. Every fetch is a plain fetch; a 401 still
   // means the session died (revoked token / server restart) and
   // shows the re-login bar via onSessionExpired().
+  const viewAtStart = VIEW_AS;
   let r;
   try {
-    r = await fetch(path, opts || {});
+    r = await fetch(dashAsPath(path, opts), opts || {});
   } catch (e) { throw e; }
+  /* v6.2.97 (item 11): the view switched (WWW <-> SBH) while this
+     dashboard GET was in flight — its payload belongs to the OLD
+     view and must never paint over the new one. Re-issue the
+     same call under the new view instead of returning stale
+     data (the 60s tick / a slow overview can straddle the tap). */
+  if (VIEW_AS !== viewAtStart &&
+      DASH_AS_PATHS.indexOf(String(path).split('?')[0]) >= 0 &&
+      (((opts && opts.method) || 'GET').toUpperCase() === 'GET')) {
+    return api(path, opts);
+  }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     if (r.status === 401) { try { onSessionExpired(); } catch (e) {} }
@@ -142,6 +180,12 @@ let SERVERS = [], HEALTH = {};
 const BODY_ROLE = (document.body && document.body.dataset.role) || '';
 const BODY_USER = (document.body && document.body.dataset.user) || '';
 let IS_ADMIN = BODY_ROLE === 'admin';
+/* v6.2.97 (item 11): whose dashboard is on screen — SBH ('sbh04')
+   while www93 views it, else the logged-in user. Owner-scoped
+   rendering (summary rows, expired tile, drill-in) reads THIS,
+   never BODY_USER directly; device prefs / storage keys keep
+   BODY_USER (they are this device's, whoever is being viewed). */
+function effectiveOwner() { return VIEW_AS || BODY_USER; }
 /* v6.2.18 (item 6): Android SYSTEM back button — the history guard.
    LOGGED_IN is true on every page the session serves (the login
    page has no role, so it never arms the guard and back there
@@ -433,6 +477,10 @@ function applyPins(j) {
   if (document.getElementById('server-list')) renderServers();
 }
 async function loadPins() {
+  // v6.2.97 (item 11): pins are WWW's own — never apply them to
+  // SBH's servers, and never fetch them in the SBH view. They
+  // reload on the way back to WWW's dashboard.
+  if (VIEW_AS) { PINS = []; PIN_SET = new Set(); return PINS; }
   try {
     const j = await api('/api/server-pins');
     applyPins(j);
@@ -642,6 +690,10 @@ function armTabCacheFlush() {
 }
 armTabCacheFlush();
 function persistTabCache() {
+  // v6.2.97 (item 11): never persist the SBH view as www93's own
+  // snapshot — a restore would paint SBH's servers/numbers as
+  // WWW's dashboard. His own last snapshot stays untouched.
+  if (VIEW_AS) return;
   try {
     const json = JSON.stringify({
       user: BODY_USER,
@@ -859,7 +911,10 @@ async function loadDashboard(force) {
        the slowest backend scan. Live health/overview below replace
        them the moment each lands. Never overwrite fresher data
        already on screen (snapshot restore / a landed feed). */
-    const lk = sj.last_known;
+    // v6.2.97 (item 11): in the SBH view never paint last_known —
+    // if the backend scopes it, it is SBH's; if it does not, it is
+    // WWW's numbers under SBH's banner. Live feeds paint instead.
+    const lk = VIEW_AS ? null : sj.last_known;
     if (lk && (lk.checked_at || 0) >= CHECKED_AT) {
       if (lk.health) applyHealth({health: lk.health,
         checked_at: lk.health_checked_at || lk.checked_at});
@@ -1234,6 +1289,25 @@ function bindClientListTap() {
    anywhere on the page. Tapping it runs the same real re-fetch
    as the header ↻ Refresh button. Created once; the element
    survives renderClients (it is not inside #client-list). */
+/* v6.2.97 (item 9): the DASHBOARD floating Refresh (template
+   button .dash-float-refresh) — tap reloads the dashboard data
+   in place (the quiet refresh: health + overview + sales + fast
+   bars; in the SBH view the api() wrapper scopes them as=sbh04).
+   The arrow spins while it runs; a second tap mid-refresh is a
+   no-op, never a stacked double fetch. */
+let DASH_FAB_REFRESHING = false;
+async function refreshDashboardFab(btn) {
+  if (DASH_FAB_REFRESHING) return;
+  DASH_FAB_REFRESHING = true;
+  const b = btn || document.getElementById('dash-float-refresh');
+  if (b && b.classList) b.classList.add('spinning');
+  try {
+    await refreshDashboardQuiet();
+    toast('Dashboard refreshed');
+  } catch (e) { toast('Refresh failed: ' + e.message); }
+  if (b && b.classList) b.classList.remove('spinning');
+  DASH_FAB_REFRESHING = false;
+}
 function bindFloatingRefresh() {
   if (document.getElementById('float-refresh')) return;
   const b = document.createElement('button');
@@ -1351,6 +1425,13 @@ function applyMyChannelLabel() {
   try { fitHeaderTitle(); } catch (e) { /* header fit is best-effort */ }
 }
 async function loadMyLabelsAndNotes() {
+  // v6.2.97 (item 11): WWW's labels/channel name never paint
+  // over SBH's dashboard — canonical names + header there.
+  if (VIEW_AS) {
+    MY_LABELS = {channel: null, servers: {}};
+    applyMyChannelLabel();
+    return;
+  }
   try {
     const j = await api('/api/me/labels');
     if (j.labels) MY_LABELS = j.labels;
@@ -1593,7 +1674,7 @@ function summaryDataFromPayload(p, viewIso) {
     const m = p.today_money;
     let rows = m.rows.slice();
     if (!IS_ADMIN) {
-      rows = rows.filter(r => r.owner === BODY_USER);
+      rows = rows.filter(r => r.owner === effectiveOwner());
       if (!rows.length && m.rows.length === 1) rows = m.rows.slice();
     }
     d.rows = rows.map(r => ({owner: r.owner, short: summaryShort(r.owner),
@@ -1617,7 +1698,7 @@ function summaryDataFromPayload(p, viewIso) {
     // the ?day= response (W1, item 1) — so the rows below take
     // their money from it (see the block after the totals).
     const owners = [];
-    if (!IS_ADMIN) owners.push(BODY_USER);
+    if (!IS_ADMIN) owners.push(effectiveOwner());
     else {
       TOTAL_SOLD_ORDER.forEach(o => owners.push(o));
       if (d.soldByOwner) Object.keys(d.soldByOwner).forEach(o => {
@@ -1766,7 +1847,7 @@ function summaryOwnerPrevMonths(owner, viewIso) {
     // read off the caller's history. Admin path untouched: the
     // admin's SOLD_BY_OWNER is populated, and 'admin' takes the
     // first branch above.
-    if (!idx && owner === BODY_USER) idx = (SOLD_HIST && SOLD_HIST.index) || null;
+    if (!idx && owner === effectiveOwner()) idx = (SOLD_HIST && SOLD_HIST.index) || null;
   }
   if (!idx) return null;
   const ent = idx.find(x => x.date === prevIso);
@@ -2032,7 +2113,7 @@ function summaryDrillInHtml(data, viewIso, isToday) {
    Admin: does nothing — admin Today tap stays unwired (unchanged). */
 function openOwnSummaryBuyers(ev) {
   if (IS_ADMIN) return;
-  openSummaryOwner(BODY_USER, ev);
+  openSummaryOwner(effectiveOwner(), ev);
 }
 
 function openSummaryOwner(owner, ev) {
@@ -2246,7 +2327,7 @@ function resellerSoldBoxHtml(data, viewIso, isToday) {
   const fmtKs = n => (n || 0).toLocaleString('en-US') + ' Ks';
   const title = esc(fmtSoldDate(viewIso)).toUpperCase() + ' - SUMMARY';
   const money = resellerSoldMoney(data, viewIso);
-  const prevMo = summaryOwnerPrevMonths(BODY_USER, viewIso);
+  const prevMo = summaryOwnerPrevMonths(effectiveOwner(), viewIso);
   const delta = (prevMo === null || prevMo === undefined) ? null : data.totalMonths - prevMo;
   const chg = delta === null ? '<span class="reseller-sold-change reseller-sold-change-zero">—</span>'
     : delta > 0 ? '<span class="reseller-sold-change tvy-change-up">▲ +' + delta + '</span>'
@@ -2807,20 +2888,84 @@ function closeDownView() {
    the endpoint never sends buyer names, so no name can ever leak
    into this view. */
 let SPOUSE_DATE = null;
-function openSpouseDay(ev) {
+/* v6.2.97 (item 11): the blue Active Keys tile is WWW's door to
+   SBH's dashboard. www93 ONLY — SBH's own login and the admin
+   keep the dead tile exactly as before (no behaviour rendered
+   for them at all). Tap on WWW's dashboard -> SBH dashboard
+   view (every dashboard GET scoped ?as=sbh04 by api(), banner
+   shows SBH + a Back pill); tap again in the SBH view -> back
+   to WWW's dashboard. This replaces the v6.2.69 spouse-day
+   summary the tile used to open. */
+function updateSbhBanner() {
+  const banner = document.getElementById('sbh-view-banner');
+  const tile = document.getElementById('stat-keys-box');
+  if (tile && tile.classList) {
+    const tappable = BODY_USER === 'www93';
+    tile.classList.toggle('sbh-tappable', tappable);
+    tile.title = !tappable ? 'Active keys'
+      : (VIEW_AS ? 'Tap to go back to your (WWW) dashboard'
+                 : "Tap to see SBH's dashboard");
+  }
+  if (!banner) return;
+  if (!VIEW_AS) { banner.innerHTML = ''; return; }
+  banner.innerHTML = '<div class="sbh-view-banner">' +
+    '<span class="sbh-view-text">SBH dashboard' +
+    '<span class="sbh-view-sub">SBH - NET SHIELD \u2022 read-only \u2022 tap Active Keys to go back</span></span>' +
+    '<button type="button" class="sbh-view-back" ' +
+    'onclick="toggleSbhView(event)">\u2039 WWW</button></div>';
+}
+function resetDashboardStateForViewSwitch() {
+  // Nothing from the old view may paint under the new banner:
+  // servers, stats, sections, bars, summary, search all reset
+  // to their loading state, then loadDashboard() refills them
+  // scoped to the new view.
+  SERVERS = []; HEALTH = {}; CHECKED_AT = 0;
+  OV_BY_OWNER = {}; OV_TOTAL = null; OV_STATS = null;
+  OVERVIEW_LOADED = false; OV_PER_SERVER_ONLINE = null;
+  OV_EXP_BY_SERVER = null; EXP_COUNTS = {}; SEC_FULL = {};
+  OV_TVY = null; OV_TODAY_MONEY = null; OV_OVER90 = null;
+  OV_RESELLERS_ONLINE = null; OV_UNASSIGNED = null;
+  SOLD = null; SOLD_LOADED = false; SOLD_HIST = null;
+  SOLD_BY_OWNER = null; SOLD_BY_OWNER_LOADED = false;
+  SUMMARY_DATE = null; SUMMARY_OWNER = null; SUMMARY_DAY_CACHE = {};
+  CREDITS = null; CREDITS_LOADED = false;
+  MOVES = null; MOVES_HIST = null; MOVES_TOTAL = null;
+  MOVES_TOTAL_HIST = null; MOVES_BY_OWNER = null;
+  MOVES_LOADED = false; MOVES_BY_OWNER_LOADED = false;
+  OV_CHECK_KEYS = null; OV_CHECK_KEYS_BY_OWNER = null;
+  CHECK_KEYS_LOADED = false;
+  SALES = []; SALES_LOADED = false;
+  PINS = []; PIN_SET = new Set();
+  REM_OPEN = {};
+  try { MOVED_DAY_OPEN = null; MOVED_DAY_CACHE = {}; } catch (e) {}
+  try { LAST_SEARCH = []; } catch (e) {}
+  lastServersHtml = null;
+  ['stat-servers', 'stat-keys', 'stat-expiring3', 'stat-expired',
+   'stat-online', 'stat-down'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '\u2013';
+  });
+  const sr = document.getElementById('search-results');
+  if (sr) sr.innerHTML = '';
+  const sl = document.getElementById('server-list');
+  if (sl) sl.innerHTML = '<div class="spin">Loading servers\u2026</div>';
+  renderAdminDashRows();
+  renderUnassigned();
+}
+function toggleSbhView(ev) {
   if (ev) ev.stopPropagation();
-  /* v6.2.72: WWW ONLY (user order 2026-12-11 02:44) — the admin's
-     blue tile must not open the spouse view. */
   if (BODY_USER !== 'www93') return false;
-  const main = document.getElementById('dash-view');
-  const view = document.getElementById('spouse-view');
-  if (!main || !view) return false;
-  SPOUSE_DATE = yangonTodayIso();
-  main.hidden = true;
-  view.hidden = false;
-  window.scrollTo(0, 0);
-  loadSpouseDay();
+  VIEW_AS = VIEW_AS ? null : 'sbh04';
+  resetDashboardStateForViewSwitch();
+  updateSbhBanner();
+  try { window.scrollTo(0, 0); } catch (e) {}
+  loadDashboard(true);
   return false;
+}
+function openSpouseDay(ev) {
+  // Template onclick name kept; the tile now toggles the SBH
+  // dashboard view (v6.2.97 item 11).
+  return toggleSbhView(ev);
 }
 async function loadSpouseDay() {
   const card = document.getElementById('spouse-card');
@@ -2951,7 +3096,7 @@ function goExpiredSection(ev, owner) {
   // though it showed his own 7 — the tap landed on TOTAL
   // EXPIRED KEY instead of his own list. A tap from a TOTAL
   // context passes 'total' explicitly; no such caller exists yet.
-  const o = owner || BODY_USER;
+  const o = owner || effectiveOwner();
   const k = secKey(o, 'expired');
   // v6.2.62 (item 2): the section head only exists in the DOM while
   // its OWNER GROUP is expanded — ownerGroupHtml returns early
@@ -5096,7 +5241,7 @@ function serversCardRowHtml(s, showPin) {
   // The pin button shows ONLY in the expanded list (the approved
   // samples): on the collapsed card the pinned rows have no pin
   // (they are already pinned — unpin from the expanded list).
-  const pin = showPin ?
+  const pin = (showPin && !VIEW_AS) ?
     '<button type="button" class="servers-pin" title="' + (pinned ? 'Unpin' : 'Pin') + '" onclick="event.stopPropagation();togglePin(' + s.id + ', event)">' + serversPinSVG(pinned) + '</button>' : '';
   return '<div class="servers-row" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
     pin +
@@ -5116,7 +5261,8 @@ function serversCardHtml(servers, f, keyPrefix) {
   const k = esc(key).replace(/'/g, "\\'");
   let html = '<div class="servers-card" data-servers-key="' + esc(key) + '">' +
     '<div class="servers-head" onclick="toggleServersCard(\'' + k + '\')">' +
-    '<div class="servers-head-row"><span class="servers-title">MY SERVERS</span>' +
+    '<div class="servers-head-row"><span class="servers-title">' +
+    (VIEW_AS && key === 'own' ? 'SBH SERVERS' : 'MY SERVERS') + '</span>' +
     '<span class="servers-chev">' + chev + '</span></div>' +
     '<div class="servers-sub">' + serversCardSub(servers) + '</div></div>';
   if (shown.length) html += '<div class="servers-list">' + shown.map(s => serversCardRowHtml(s, open)).join('') + '</div>';
@@ -5436,11 +5582,11 @@ function secBodyHtml(owner, which, list, total) {
   // v6.1.2: bulk delete on EXPIRED sections only — Select all +
   // Delete selected above the rows, checkboxes on the rows. Expiring
   // / Low keys are still active, so they never get a delete bar.
-  if (which === 'expired') body += expSelBarHtml(owner, list, total);
+  if (which === 'expired' && !VIEW_AS) body += expSelBarHtml(owner, list, total);
   // v6.1.3: bulk renew on EXPIRING sections only — Select all +
   // month picker + Renew selected above the rows, checkboxes on the
   // rows. Expired / Low keys never get a renew bar.
-  if (which === 'exp3') body += renSelBarHtml(owner, list, total);
+  if (which === 'exp3' && !VIEW_AS) body += renSelBarHtml(owner, list, total);
   body += shown.map(m.row).join('');
   if (!showingAll && total > 5) {
     body += '<button class="see-all" onclick="toggleOwnerSectionAll(\'' + esc(owner) + '\', \'' + which + '\', true)">See all ' + total + ' →</button>';
@@ -5528,6 +5674,7 @@ function reminderBoxHtml(owner) {
       const n = esc(x.name).replace(/'/g, "\\'");
       return '<label class="rem-row' + (done ? ' rem-done' : '') + '">' +
         '<input type="checkbox" class="rem-check"' +
+        (VIEW_AS ? ' disabled' : '') +
         (done ? ' checked' : '') +
         ' onchange="toggleReminderMark(\'' + o + '\', \'' + n +
         '\', \'' + esc(x.expiry_date || r.date || '') +
@@ -6722,6 +6869,12 @@ function totalSectionsHtml() {
    v6.2.62 W4 item 5 — see the MOVES declarations there.) */
 let MOVED_TOTAL_DATE = null;  // viewed ISO date for the TOTAL bar
 let MOVED_DATE = {};          // owner -> viewed ISO date for owner bars
+/* v6.2.97 (item 12): the expanded Last-30-days day inside a
+   MOVED KEYS bar — {key: 'total'|owner, day: 'YYYY-MM-DD'} or
+   null; MOVED_DAY_CACHE['key|day'] = {loading, keys, error}
+   from GET /api/moved-keys?day=YYYY-MM-DD. */
+let MOVED_DAY_OPEN = null;
+let MOVED_DAY_CACHE = {};
 let MOVE_SERVERS = null;      // cached /api/servers list for the picker
 let MOVE_ARMED_KEY = null;    // 'serverId|name|targetId' awaiting 2nd tap
 // v6.2.62 (W2, item 3): the armed state is keyed by that STRING, never
@@ -6777,9 +6930,61 @@ function movedOldOf(c) { return (c && c.moved_old) || null; }
 function fromCountryOf(c) {
   return (c && (c.from_country || c.moved_from_country)) || '';
 }
+function fmtMovedDateTime(ts) {
+  // "16 Dec 2026, 4:23 AM" — local time, the From-badge popup
+  // and the MOVED KEYS day rows share this one format.
+  const t = graceTs(ts);
+  if (!t) return '';
+  const d = new Date(t * 1000);
+  let h = d.getHours();
+  const ap = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return d.getDate() + ' ' + MONTHS_SHORT[d.getMonth()] + ' ' +
+    d.getFullYear() + ', ' + h + ':' + min + ' ' + ap;
+}
+function fromBadgeInfoText(serverName, cc, movedAt) {
+  // Exact origin when the backend sent it; country only as the
+  // fallback when from_server_name / moved_at are absent.
+  const when = fmtMovedDateTime(movedAt);
+  const origin = serverName || cc || '';
+  return 'From ' + origin + (when ? ' \u2022 ' + when : '');
+}
+function showFromBadge(el) {
+  const ds = (el && el.dataset) || {};
+  const serverName = ds.fromServer || '';
+  const cc = ds.fromCountry || '';
+  const when = fmtMovedDateTime(ds.movedAt || '');
+  const text = fromBadgeInfoText(serverName, cc, ds.movedAt || '');
+  try {
+    if (document.getElementById('action-modal')) {
+      openActionModal('Moved from',
+        '<div class="from-info-server">' +
+        esc(serverName || cc) + '</div>' +
+        (when ? '<div class="from-info-when">' + esc(when) + '</div>' : '') +
+        '<div style="height:14px"></div>' +
+        '<button class="btn ghost block" onclick="closeActionModal()">Close</button>');
+      return text;
+    }
+  } catch (e) { /* fall through to the toast */ }
+  try { toast(text); } catch (e) { /* no toast host (tests) */ }
+  return text;
+}
 function fromBadgeHtml(c) {
   const cc = countryCode(fromCountryOf(c));
-  return cc ? '<span class="pill-from">From ' + esc(cc) + '</span>' : '';
+  const serverName = (c && c.from_server_name) || '';
+  if (!cc && !serverName) return '';
+  // v6.2.97 (item 4): tap = popup with the EXACT origin server
+  // (from_server_name) + moved date/time (moved_at); absent
+  // fields fall back to the country only. Data rides data-*
+  // attributes (esc()d), never inline JS strings.
+  return '<span class="pill-from" role="button" ' +
+    'title="Tap to see where this key came from" ' +
+    'data-from-server="' + esc(serverName) + '" ' +
+    'data-from-country="' + esc(cc) + '" ' +
+    'data-moved-at="' + esc(c.moved_at == null ? '' : c.moved_at) + '" ' +
+    'onclick="event.stopPropagation();showFromBadge(this)">From' +
+    (cc ? ' ' + esc(cc) : '') + '</span>';
 }
 function graceTs(v) {
   // delete_at / moved_at may arrive as epoch seconds, epoch ms,
@@ -6882,9 +7087,88 @@ function movedRowHtml(m, i) {
     ' • moved by ' + esc(m.moved_by_display || m.moved_by) + ' • ' + when + '</span></span>' +
     '<span class="sold-chev">›</span></div>';
 }
-function movedListHtml(day, hist, viewIso, isToday, dayClick) {
-  // dayClick(dateISO) -> the onclick JS for a "Last 30 days" row
-  // (total bar: viewTotalMovedDate; owner bar: viewMovedDate).
+function movedDayCacheKey(ctxKey, dayIso) { return ctxKey + '|' + dayIso; }
+function movedDayKeyRowHtml(k, i) {
+  // v6.2.97 (item 12): '1. Name' (white number, aligned column),
+  // origin server orange -> target server green, date+time.
+  // Tap jumps to the key on its target server (goSoldKey).
+  const n = esc(k.name).replace(/'/g, "\\'");
+  const tap = k.to_server_id
+    ? ' onclick="goSoldKey(' + k.to_server_id + ', \'' + n + '\', event)"'
+    : '';
+  return '<div class="moved-day-key tappable"' + tap + '>' +
+    '<span class="moved-day-num">' + (i + 1) + '.</span>' +
+    '<span class="moved-day-main">' +
+    '<span class="sold-name">' + esc(k.name) + '</span>' +
+    '<span class="moved-day-route">' +
+    '<span class="moved-from-srv">' + esc(k.from_server || '') + '</span>' +
+    ' <span class="moved-route-arrow">\u2192</span> ' +
+    '<span class="moved-to-srv">' + esc(k.to_server || '') + '</span></span>' +
+    '<span class="moved-day-when">' +
+    esc(fmtMovedDateTime(k.moved_at)) + '</span>' +
+    '</span><span class="sold-chev">\u203a</span></div>';
+}
+function movedDayKeysHtml(ctxKey, dayIso) {
+  const ent = MOVED_DAY_CACHE[movedDayCacheKey(ctxKey, dayIso)];
+  if (!ent || (ent.loading && !ent.keys)) {
+    return '<div class="moved-day-keys"><div class="moved-day-loading">' +
+      'Loading moved keys\u2026</div></div>';
+  }
+  if (ent.error && !ent.keys) {
+    return '<div class="moved-day-keys"><div class="moved-day-error">' +
+      'Could not load: ' + esc(ent.error) + '</div></div>';
+  }
+  const keys = ent.keys || [];
+  if (!keys.length) {
+    return '<div class="moved-day-keys"><div class="moved-day-empty">' +
+      'No moved keys on ' + esc(fmtSoldDate(dayIso)) + '.</div></div>';
+  }
+  return '<div class="moved-day-keys">' +
+    keys.map(movedDayKeyRowHtml).join('') + '</div>';
+}
+async function fetchMovedDay(ctxKey, ctxOwner, dayIso) {
+  const ck = movedDayCacheKey(ctxKey, dayIso);
+  const prev = MOVED_DAY_CACHE[ck];
+  MOVED_DAY_CACHE[ck] = {loading: true,
+    keys: prev ? prev.keys : null, error: null};
+  try {
+    // Owner bars on the admin dashboard pass their owner too;
+    // a backend that scopes by session simply ignores it, and
+    // rows carrying owner/moved_by are filtered below either way.
+    let url = '/api/moved-keys?day=' + encodeURIComponent(dayIso);
+    if (ctxOwner && IS_ADMIN) {
+      url += '&owner=' + encodeURIComponent(ctxOwner);
+    }
+    const j = await api(url);
+    let keys = (j && j.keys) || [];
+    if (ctxOwner && IS_ADMIN) {
+      keys = keys.filter(k => {
+        const o = k.owner || k.moved_by;
+        return !o || o === ctxOwner;
+      });
+    }
+    MOVED_DAY_CACHE[ck] = {loading: false, keys: keys, error: null};
+  } catch (e) {
+    MOVED_DAY_CACHE[ck] = {loading: false,
+      keys: prev ? prev.keys : null, error: e.message};
+  }
+  try { renderServers(); } catch (e) { /* off-dashboard */ }
+}
+function toggleMovedDay(ctxKey, ctxOwner, dayIso, ev) {
+  if (ev) ev.stopPropagation();
+  if (MOVED_DAY_OPEN && MOVED_DAY_OPEN.key === ctxKey &&
+      MOVED_DAY_OPEN.day === dayIso) {
+    MOVED_DAY_OPEN = null;
+    renderServers();
+    return;
+  }
+  MOVED_DAY_OPEN = {key: ctxKey, day: dayIso};
+  renderServers();
+  fetchMovedDay(ctxKey, ctxOwner, dayIso);
+}
+function movedListHtml(day, hist, viewIso, isToday, ctxKey, ctxOwner) {
+  // ctxKey/ctxOwner identify this bar ('total' or the owner) for
+  // the Last-30-days day expansion (v6.2.97 item 12).
   let inner = '';
   const rows = day ? (day.rows || []) : [];
   if (!rows.length) {
@@ -6904,12 +7188,24 @@ function movedListHtml(day, hist, viewIso, isToday, dayClick) {
   if (days.length) {
     inner += '<div class="sold-divider"></div>' +
       '<div class="sold-label">Last 30 days</div>' +
-      days.map(dy => '<div class="sold-row sold-day' +
-        (dy.date === viewIso ? ' is-viewing' : '') +
-        '" onclick="' + dayClick(dy.date) + '">' +
-        '<span class="sold-name">' + fmtSoldDate(dy.date) + '</span>' +
-        '<span class="sold-count">' + dy.total +
-        ' key' + (dy.total === 1 ? '' : 's') + '</span></div>').join('') +
+      days.map(dy => {
+        const dayOpen = MOVED_DAY_OPEN &&
+          MOVED_DAY_OPEN.key === ctxKey &&
+          MOVED_DAY_OPEN.day === dy.date;
+        const kk = esc(ctxKey).replace(/'/g, "\\'");
+        const oo = esc(ctxOwner || '').replace(/'/g, "\\'");
+        return '<div class="sold-row sold-day tappable' +
+          (dy.date === viewIso ? ' is-viewing' : '') +
+          (dayOpen ? ' is-open' : '') +
+          '" onclick="toggleMovedDay(\'' + kk + '\', \'' + oo +
+          '\', \'' + dy.date + '\', event)">' +
+          '<span class="sold-name">' + fmtSoldDate(dy.date) + '</span>' +
+          '<span class="sold-count">' + dy.total +
+          ' key' + (dy.total === 1 ? '' : 's') + '</span>' +
+          '<span class="sold-chev">' + (dayOpen ? '\u2304' : '\u203a') +
+          '</span></div>' +
+          (dayOpen ? movedDayKeysHtml(ctxKey, dy.date) : '');
+      }).join('') +
       '<div class="sold-row sold-total"><span class="sold-name">30 days total</span>' +
       '<span class="sold-count">' + total30 + ' key' + (total30 === 1 ? '' : 's') +
       '</span></div>';
@@ -6943,7 +7239,7 @@ function totalMovedBoxHtml() {
     html += loading
       ? '<div class="sold-list moved-list"><div class="sold-empty">Loading…</div></div>'
       : movedListHtml(day, MOVES_TOTAL_HIST, todayIso, true,
-          d => "viewTotalMovedDate('" + d + "', event)");
+          'total', null);
   }
   return html + '</div>';
 }
@@ -6982,8 +7278,7 @@ function movedBoxHtml(owner) {
   if (open) {
     html += loading
       ? '<div class="sold-list moved-list"><div class="sold-empty">Loading…</div></div>'
-      : movedListHtml(day, hist, viewIso, isToday,
-          d => "viewMovedDate('" + k + "', '" + d + "', event)");
+      : movedListHtml(day, hist, viewIso, isToday, owner, owner);
   }
   return html + '</div>';
 }
@@ -7023,8 +7318,9 @@ function creditListHtml(rows) {
       '<span class="credit-sub">' + esc(r.server_name) + ' • ' + r.months + 'M • issued ' +
       esc(fmtSoldDate(r.created_date)) + ' • ' + wait + '</span></span>' +
       '<span class="credit-amt">' + fmtKs(r.price_ks) + '</span>' +
+      (VIEW_AS ? '' :
       '<button type="button" class="btn sm credit-paid" onclick="event.stopPropagation();markCreditPaid(' +
-      r.server_id + ', \'' + n + '\', this)">Paid</button></div>';
+      r.server_id + ', \'' + n + '\', this)">Paid</button>') + '</div>';
   }).join('');
   return '<div class="sold-list credit-list">' + inner + '</div>';
 }
@@ -7394,11 +7690,14 @@ async function doMoveKey(serverId, name, targetId, el) {
 function keyRowActions(c) {
   // v6.2.96: a grace old key has NO action buttons.
   if (movedOldOf(c)) return '';
+  // v6.2.97 (item 11): the SBH view is read-only — no Edit / GB
+  // Reset / copy actions on SBH's keys from WWW's session.
+  if (VIEW_AS) return '';
   const n = esc(c.name).replace(/'/g, "\\'");
   const proto = c.protocol || 'outline';
-  return '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button>' +
+  return '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Outline</button>' +
     '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">GB Reset</button>' +
-    '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
+    '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Sub-info</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>';
 }
 function expiringRowHtml(c) {
@@ -7464,9 +7763,9 @@ function expiredRowHtml(c) {
     (movedOldOf(c) ? '<div class="badges">' + movedGraceBadgeHtml(c) + onlinePillHtml(c) + '</div>'
       : '<span class="status expired">Expired</span>' + fromBadgeHtml(c)) + '</div>' +
     graceCountdownHtml(c) +
-    (movedOldOf(c) ? '' :
+    (movedOldOf(c) || VIEW_AS ? '' :
     '<div class="actions">' +
-    '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Outline</button>' +
+    '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Outline</button>' +
     '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">GB Reset</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>' +
     '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Delete</button>' +
@@ -7796,7 +8095,7 @@ function renderSearchResults() {
       onlinePillHtml(c) + newBadgeHtml(c) + fromBadgeHtml(c) +
       // v6.2.8: the protocol pill is a solid box too — Outline blue,
       // VLESS purple (pill-proto-outline / pill-proto-vless).
-      '<button class="pill-proto ' + (proto === 'vless' ? 'pill-proto-vless' : 'pill-proto-outline') + '" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>');
+      '<button class="pill-proto ' + (proto === 'vless' ? 'pill-proto-vless' : 'pill-proto-outline') + '" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">' + (proto === 'vless' ? 'VLESS' : 'Outline') + '</button></div></div></div>');
     }).join('') +
     // v6.2.85: cached hits are on screen while the live pass
     // finishes — say so, never present a partial list as final.
@@ -8677,7 +8976,7 @@ async function submitBulkCreate() {
     const j = await api('/api/server/' + SERVER_ID + '/bulk-add-key', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body)});
-    BULK_LAST_LINKS = j.created.map(k => k.link);
+    BULK_LAST_LINKS = j.created.map(k => withGbFragment(k.link, SERVER_ID, k.name, j.gb));
     document.getElementById('bulk-form').style.display = 'none';
     const res = document.getElementById('bulk-result');
     res.style.display = '';
@@ -8686,7 +8985,8 @@ async function submitBulkCreate() {
       ' keys</b> • ' + esc(String(j.gb)) + ' GB • exp ' + esc(j.expiry_h) + '</p>' +
       j.created.map(k =>
         '<div class="linkbox" style="margin:6px 0">' + esc(k.name) +
-        '<br><span class="muted small">' + esc(k.link) + '</span></div>'
+        '<br><span class="muted small">' +
+        esc(withGbFragment(k.link, SERVER_ID, k.name, j.gb)) + '</span></div>'
       ).join('') +
       '<button class="btn block" onclick="copyBulkLinks()">Copy all links</button>' +
       '<div style="height:10px"></div>' +
@@ -8734,7 +9034,15 @@ function nameFromPastedKey(text) {
   if (!frag) return null;
   try { frag = decodeURIComponent(frag); } catch (e) { /* keep raw */ }
   const m = frag.match(/^Outline-(.+)-\d+GB/);
-  return m ? m[1] : frag;
+  if (m) return m[1];
+  // v6.2.97 (item 10): this panel's GB fragment
+  // (#Name_200GB_D_M_YYYY) maps back to the real key name
+  // (Name__D_M_YYYY) so a pasted copied link still finds its key.
+  const g = frag.match(/^(.+?)_\d+GB_(\d{1,2})_(\d{1,2})_(\d{4})$/);
+  if (g) return g[1] + '__' + g[2] + '_' + g[3] + '_' + g[4];
+  const g2 = frag.match(/^(.+?)_\d+GB$/);
+  if (g2) return g2[1];
+  return frag;
 }
 /* v6.2.25 (item i): the result of a pasted WHOLE key link, matched
    server-side (see onClientFilterInput + /api/server/<id>/match-link
@@ -8912,7 +9220,10 @@ function clientCardHtml(c) {
     const grace = movedOldOf(c);
     const statusHtml = grace ? movedGraceBadgeHtml(c)
       : '<span class="status ' + c.status + '">' + statusText(c.status) + '</span>';
-    const lifeHtml = grace ? ''
+    // v6.2.97 (item 6): the grace card's empty slot under
+    // Online/Offline carries the same month badge as a normal
+    // card (New-6M / 1Month / Nd-left, lifecycleBadgeHtml).
+    const lifeHtml = grace ? lifecycleBadgeHtml(c)
       : lifecycleBadgeHtml(c) +
         (fromCountryOf(c) ? fromBadgeHtml(c) : movedTagHtml(c));
     const checkHtml = grace ? ''
@@ -8963,19 +9274,28 @@ function clientCardHtml(c) {
     '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
     '<div class="cc-hide">' + srcHtml + '<button class="btn sm hide-btn" onclick="event.stopPropagation();toggleCardCollapse(this, ' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">▲ Hide</button></div>' +
     '</div>' +
-    // v6.2.96 (item 6): expanded grace card ends here — Hide is
-    // its only button (no Outline/Vless/Sub-info/GB Reset/Edit/
-    // Disable/Change/Delete).
-    (grace ? '</div>' :
+    // v6.2.97 (item 5): expanded grace card — copy buttons
+    // (Outline / Vless / Sub-info) + Delete (deleteKey's two-tap
+    // confirm, the existing delete endpoint). Still NO Edit /
+    // GB Reset / Disable / Change Server on the grace card.
+    (grace ?
+    '<div class="actions">' +
+    '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Outline</button>' +
+    '<button class="btn ghost sm" onclick="event.stopPropagation();handleVlessBtn(' + c.server_id + ', \'' + n + '\', this, ' + Math.round((c.limit || 0) / 1073741824) + ')">Vless</button>' +
+    '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Sub-info</button>' +
+    '</div>' +
+    '<div class="vless-row" style="display:none"></div>' +
+    '<button class="btn delete-btn" onclick="deleteKey(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Delete</button>' +
+    '</div>' :
     // v6.2.26 (item 13): FIXED 2-row grid — same order for every
     // protocol. Row 1: Outline | Vless | Sub-info. Row 2:
     // GB Reset | Edit | Disable. The Vless row (Vless-W / Vless-X
     // copy buttons) drops in under the grid when handleVlessBtn
     // finds two links; it starts empty and hidden.
     '<div class="actions">' +
-    '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">Outline</button>' +
-    '<button class="btn ghost sm" onclick="event.stopPropagation();handleVlessBtn(' + c.server_id + ', \'' + n + '\', this)">Vless</button>' +
-    '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\')">Sub-info</button>' +
+    '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Outline</button>' +
+    '<button class="btn ghost sm" onclick="event.stopPropagation();handleVlessBtn(' + c.server_id + ', \'' + n + '\', this, ' + Math.round((c.limit || 0) / 1073741824) + ')">Vless</button>' +
+    '<button class="btn ghost sm" onclick="openSubInfo(' + c.server_id + ', \'' + n + '\', \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Sub-info</button>' +
     '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + n + '\', this, \'' + proto + '\')">GB Reset</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + n + '\', null, \'\', \'' + proto + '\')">Edit</button>' +
     '<button class="btn ghost sm" onclick="toggleKey(' + c.server_id + ', \'' + n + '\', ' + (!c.enable) + ', this, \'' + proto + '\')">' + toggleLabel + '</button>' +
@@ -9070,27 +9390,63 @@ function bindLoadMoreObserver() {
   LOAD_MORE_OBSERVER.observe(btn);
 }
 function filterClients() { SHOWN = PAGE_SIZE; renderClients(); }
-async function copyLink(serverId, name, btn, proto) {
+/* v6.2.97 (item 10): every copied link's fragment carries the
+   GB — #Name_200GB_D_M_YYYY. Name + date come from the REAL key
+   name (strip its __D_M_YYYY suffix, re-add it after the GB);
+   the real key name itself never changes. A name without a date
+   suffix gets #Name_200GB; an unknown/zero limit gets the name
+   (and date) with no GB segment — never a fake 0GB. */
+function keyFragment(name, gbInt) {
+  const raw = String(name || '');
+  const m = raw.match(/^(.*?)__(\d{1,2})[_-](\d{1,2})[_-](\d{4})$/);
+  const base = m ? m[1] : raw;
+  const gb = Math.round(Number(gbInt) || 0);
+  let frag = base + (gb > 0 ? '_' + gb + 'GB' : '');
+  if (m) frag += '_' + m[2] + '_' + m[3] + '_' + m[4];
+  return frag;
+}
+function resolveGbInt(serverId, name, gb) {
+  // Explicit GB from the render site / result payload wins; else
+  // the key record this page already holds (server list, overview
+  // buckets, search hits — findClientRecord).
+  const g = Math.round(Number(gb) || 0);
+  if (g > 0) return g;
+  try {
+    const c = findClientRecord(serverId, name);
+    if (c && c.limit) return Math.round(c.limit / 1073741824);
+    if (c && c.limit_h) {
+      const n = parseFloat(String(c.limit_h).replace(/[^0-9.]/g, ''));
+      if (n > 0) return Math.round(n);
+    }
+  } catch (e) { /* no record: fragment without GB */ }
+  return 0;
+}
+function withGbFragment(link, serverId, name, gb) {
+  if (!link || !name) return link;
+  const frag = keyFragment(name, resolveGbInt(serverId, name, gb));
+  return String(link).split('#')[0] + '#' + encodeURIComponent(frag);
+}
+async function copyLink(serverId, name, btn, proto, gb) {
   btn.disabled = true;
   try {
     if (proto === 'vless') {
       // vless: copy the WS link (primary); the XHTTP link is on the key card.
       const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
-      await copyText(j.links.ws || j.link, 'WS link copied');
+      await copyText(withGbFragment(j.links.ws || j.link, serverId, name, gb), 'WS link copied');
     } else {
       const j = await api('/api/server/' + serverId + '/link/' + encodeURIComponent(name));
-      await copyText(j.link, 'Link copied');
+      await copyText(withGbFragment(j.link, serverId, name, gb), 'Link copied');
     }
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false;
 }
-async function copyVlessLink(serverId, name, which, btn) {
+async function copyVlessLink(serverId, name, which, btn, gb) {
   btn.disabled = true;
   try {
     const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
     const link = j.links[which];
     if (!link) throw new Error('no ' + which.toUpperCase() + ' link on this server');
-    await copyText(link, which.toUpperCase() + ' link copied');
+    await copyText(withGbFragment(link, serverId, name, gb), which.toUpperCase() + ' link copied');
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false;
 }
@@ -9104,7 +9460,7 @@ async function copyVlessLink(serverId, name, which, btn) {
    lands under its own network key in j.links). 0 links, or the
    panel saying the server has no VLESS at all -> the toast.
    The row is transient DOM: the next renderClients() wipes it. */
-async function handleVlessBtn(serverId, name, btn) {
+async function handleVlessBtn(serverId, name, btn, gb) {
   const card = btn.closest ? btn.closest('.card') : null;
   const row = card ? card.querySelector('.vless-row') : null;
   const n = esc(name).replace(/'/g, "\\'");
@@ -9124,17 +9480,17 @@ async function handleVlessBtn(serverId, name, btn) {
     if (ws && xh) {
       if (row) {
         row.innerHTML =
-          '<button class="btn ghost sm" onclick="copyVlessLink(' + serverId + ', \'' + n + '\', \'ws\', this)">Vless-W</button>' +
-          '<button class="btn ghost sm" onclick="copyVlessLink(' + serverId + ', \'' + n + '\', \'xhttp\', this)">Vless-X</button>';
+          '<button class="btn ghost sm" onclick="copyVlessLink(' + serverId + ', \'' + n + '\', \'ws\', this, ' + resolveGbInt(serverId, name, gb) + ')">Vless-W</button>' +
+          '<button class="btn ghost sm" onclick="copyVlessLink(' + serverId + ', \'' + n + '\', \'xhttp\', this, ' + resolveGbInt(serverId, name, gb) + ')">Vless-X</button>';
         row.style.display = '';
       }
     } else if (all.length === 1) {
-      await copyText(all[0], 'Vless link copied');
+      await copyText(withGbFragment(all[0], serverId, name, gb), 'Vless link copied');
     } else if (all.length > 1) {
       if (row) {
         row.innerHTML = all.map(l =>
           '<button class="btn ghost sm" onclick="copyText(\'' +
-          esc(l) + '\', \'Vless link copied\')">Vless</button>').join('');
+          esc(withGbFragment(l, serverId, name, gb)) + '\', \'Vless link copied\')">Vless</button>').join('');
         row.style.display = '';
       }
     } else {
@@ -9285,9 +9641,19 @@ function findClientRecord(serverId, name) {
     ['expiring', 'low_gb', 'expired'].forEach(k =>
       (OV_TOTAL[k] || []).forEach(c => buckets.push(c)));
   }
-  return buckets.find(c => c.server_id === serverId && c.name === name) || null;
+  const hit = buckets.find(c => c.server_id === serverId && c.name === name);
+  if (hit) return hit;
+  // v6.2.97 (item 10): dashboard search hits carry the limit too —
+  // a copy from a search row resolves its GB from here.
+  try {
+    if (typeof LAST_SEARCH !== 'undefined' && LAST_SEARCH) {
+      return LAST_SEARCH.find(c => c.server_id === serverId &&
+        c.name === name) || null;
+    }
+  } catch (e) { /* no search state on this page */ }
+  return null;
 }
-function openSubInfo(serverId, name, proto) {
+function openSubInfo(serverId, name, proto, gb) {
   const c = findClientRecord(serverId, name);
   if (!c) { toast('Could not load this key — refresh the page and try again'); return; }
   const exp = c.expiry || 0;
@@ -9315,13 +9681,13 @@ function openSubInfo(serverId, name, proto) {
   // v6.2.6: the client's SUBSCRIPTION link only — what 3xui shows in
   // Sub-info. The ss:// / vless:// key links already have their own
   // copy buttons on the key card, so they do NOT belong here.
-  loadSubInfoLinks(serverId, name);
+  loadSubInfoLinks(serverId, name, resolveGbInt(serverId, name, gb));
 }
 /* v6.2.6: fetch the client's subscription link for the Sub-info
    dialog — one link, one Copy button. When the server has no
    subscription link for this key, say so plainly (never a guessed
    or broken link). */
-async function loadSubInfoLinks(serverId, name) {
+async function loadSubInfoLinks(serverId, name, gb) {
   const box = document.getElementById('subinfo-links');
   if (!box) return;
   try {
@@ -9329,7 +9695,8 @@ async function loadSubInfoLinks(serverId, name) {
     if (!j.url) throw new Error(j.error || 'No subscription link for this key');
     box.innerHTML =
       '<div class="muted small" style="margin-top:10px">Subscription link:</div>' +
-      '<div class="linkbox" id="subinfo-link">' + esc(j.url) + '</div>' +
+      '<div class="linkbox" id="subinfo-link">' +
+      esc(withGbFragment(j.url, serverId, name, gb)) + '</div>' +
       '<button class="btn block" onclick="copyText(document.getElementById(\'subinfo-link\').textContent, \'Subscription link copied\')">Copy subscription link</button>';
   } catch (e) {
     box.innerHTML = '<div class="muted small" style="margin-top:10px">No subscription link available for this key.</div>';
@@ -9350,14 +9717,16 @@ async function swapKey(serverId, name, btn, proto) {
         {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
       if (proto === 'vless') {
         showActionResult(j.name, j.links.ws || j.link,
-          'Swapped — new UUID, same name / expiry / GB', j.links.xhttp);
+          'Swapped — new UUID, same name / expiry / GB', j.links.xhttp,
+          j.gb || Math.round((j.limit || 0) / 1073741824));
       } else {
         // v6.1.5: a dual customer also swapped its VLESS side (new
         // UUID) — show its XHTTP link as the second link.
         showActionResult(j.name, j.link,
           j.links ? 'Swapped — new password + new UUID, same name / expiry / GB'
                   : 'Swapped — new password, same name / expiry / GB',
-          j.links ? j.links.xhttp : undefined);
+          j.links ? j.links.xhttp : undefined,
+          j.gb || Math.round((j.limit || 0) / 1073741824));
       }
       toast('Swapped ' + name);
       // fresh password/UUID => used traffic resets to 0; it is a new key now
@@ -9395,7 +9764,11 @@ function openActionModal(title, bodyHtml) {
 function closeActionModal() {
   document.getElementById('action-modal').classList.remove('open');
 }
-function showActionResult(name, link, note, link2) {
+function showActionResult(name, link, note, link2, gb) {
+  // v6.2.97 (item 10): the displayed (and copied) links carry
+  // the GB fragment, like every other copy path.
+  link = withGbFragment(link, null, name, gb);
+  link2 = withGbFragment(link2, null, name, gb);
   document.getElementById('action-result-name').textContent =
     name + (note ? '  •  ' + note : '');
   const lb = document.getElementById('action-result-link');
@@ -9457,13 +9830,13 @@ async function submitRenew(serverId, name, months, btn, proto) {
        body: JSON.stringify({months})});
     if (proto === 'vless') {
       showActionResult(j.name, j.links.ws || j.link,
-        'renewed +' + months + 'M • ' + j.gb + ' GB • exp ' + j.expiry_h, j.links.xhttp);
+        'renewed +' + months + 'M • ' + j.gb + ' GB • exp ' + j.expiry_h, j.links.xhttp, j.gb);
     } else {
       // v6.1.5: a dual customer also renewed its VLESS side — show
       // its XHTTP link as the second link.
       showActionResult(j.name, j.link,
         'renewed +' + months + 'M • ' + j.gb + ' GB • exp ' + j.expiry_h,
-        j.links ? j.links.xhttp : undefined);
+        j.links ? j.links.xhttp : undefined, j.gb);
     }
     toast('Renewed → ' + j.name);
     applyKeyPatch(serverId, name, {name: j.name, expiry: j.expiry,
@@ -9713,12 +10086,12 @@ async function submitEdit(serverId, name, btn, proto) {
       if (proto === 'vless') {
         showActionResult(j.name, j.links.ws || j.link,
           'edited • ' + j.gb + ' GB • exp ' + j.expiry_h +
-          (j.credit ? ' • Credit — not counted as a sale until Paid' : ''), j.links.xhttp);
+          (j.credit ? ' • Credit — not counted as a sale until Paid' : ''), j.links.xhttp, j.gb);
       } else {
         // v6.1.5: a dual customer also edited its VLESS side.
         showActionResult(j.name, j.link, 'edited • ' + j.gb + ' GB • exp ' + j.expiry_h +
           (j.credit ? ' • Credit — not counted as a sale until Paid' : ''),
-          j.links ? j.links.xhttp : undefined);
+          j.links ? j.links.xhttp : undefined, j.gb);
       }
     } else {
       toast('Updated • ' + j.gb + ' GB • exp ' + j.expiry_h + (j.credit ? ' • Credit' : ''));
@@ -9980,11 +10353,15 @@ async function submitAddKey() {
     document.getElementById('add-result-name').textContent =
       j.name + '  •  ' + j.summary +
       (j.credit ? '  •  Credit — not counted as a sale until Paid' : '');
-    const link = proto === 'vless' ? (j.links.ws || j.link) : j.link;
+    const _addGb = j.gb || Math.round((j.limit || 0) / 1073741824);
+    const link = withGbFragment(
+      proto === 'vless' ? (j.links.ws || j.link) : j.link,
+      SERVER_ID, j.name, _addGb);
     document.getElementById('add-result-link').textContent = link;
     const xw = document.getElementById('add-result-xhttp-wrap');
     if (proto === 'vless' && j.links && j.links.xhttp) {
-      document.getElementById('add-result-xhttp').textContent = j.links.xhttp;
+      document.getElementById('add-result-xhttp').textContent =
+        withGbFragment(j.links.xhttp, SERVER_ID, j.name, _addGb);
       xw.style.display = '';
     } else if (xw) {
       xw.style.display = 'none';
@@ -10066,6 +10443,9 @@ function prefetchTab(url) {
    "Loading servers…" spinners. The template HTML in NAV_CACHE is only
    a first-visit fallback; the snapshot replaces it. */
 function snapshotTab(url) {
+  // v6.2.97 (item 11): same guard as persistTabCache — the SBH
+  // view's HTML never becomes the dashboard snapshot.
+  if (VIEW_AS) return;
   const main = document.querySelector('main');
   if (!main) return;
   // v6.2.18 (item 2): never snapshot while the Messages view is
@@ -10178,6 +10558,7 @@ function closeFindBox(which) {
   box.classList.remove('open');
 }
 function bindDashboardInputs() {
+  updateSbhBanner(); // v6.2.97 (item 11): tile + banner per view
   const q = document.getElementById('q');
   if (q) q.addEventListener('input', debounce(globalSearch, 200));
   if (location.hash === '#search') {
@@ -10228,7 +10609,11 @@ function initDashboardQuiet() {
   // re-fetch on entry. The snapshot is shown as-is; a background
   // refresh runs only when the snapshot is stale (see
   // maybeBackgroundRefresh). The 60s timer above still runs.
-  maybeBackgroundRefresh();
+  // v6.2.97 (item 11): a tab-swap return while viewing SBH must
+  // NOT paint the restored WWW snapshot under the SBH banner —
+  // reload scoped at once instead of the quiet stale check.
+  if (VIEW_AS) loadDashboard(true);
+  else maybeBackgroundRefresh();
   setTimeout(() => prefetchTab('/settings'), 800);
   // v6.2.26 (W5, item 16): snapshot-restore arrival from the
   // Settings ‹ Back button lands at the dashboard BOTTOM.
