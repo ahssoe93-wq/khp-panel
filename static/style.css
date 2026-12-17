@@ -3365,3 +3365,59 @@ body.msg-open .scroll-arrow { display: none !important; }
 #srv-usage { text-align: left; margin-top: 4px; font-size: 15px; }
 .btn.add-key-btn { background: #00C853; color: #052e16;
   border: 0; font-weight: 800; }
+
+/* ---- v6.3.16 (10 fixes from his v6.3.15 phone-check) ---- */
+/* item 1: Offline dot has NO motion — motion is Online only */
+.last-online-bar.offline .lo-dot { animation: none !important; }
+.pill-offline { animation: none !important; }
+/* item 2: Settings/Messages pills ONLY on the Dashboard
+   (settings page keeps its Back-to-Home bar); server pages clean */
+body:not(.dashboard-page):not(.settings-page) nav.bottom {
+  display: none !important; }
+/* item 3: page-number boxes much smaller (approved sample) */
+.pager-row { gap: 6px; }
+.pager-btn { min-width: 34px; height: 34px; padding: 0 6px;
+  border-radius: 10px; font-size: 14px; }
+.pager-info { font-size: 14px; margin-bottom: 6px; }
+/* item 4: refresh arrow — big clean white circular arrow,
+   large triangular head pointing right (his photo 2);
+   lime circle stays */
+.float-refresh, .dash-float-refresh {
+  display: flex; align-items: center; justify-content: center;
+  -webkit-text-stroke: 0; }
+.refresh-arrow-svg { width: 34px; height: 34px; display: block;
+  filter: drop-shadow(0 1px 1px rgba(0,0,0,.35)); }
+.dash-refresh-glyph { display: flex; }
+.dash-float-refresh.spinning .dash-refresh-glyph {
+  animation: dash-refresh-spin .8s linear 1; }
+/* item 5: server names were TOO big — sensible size,
+   thick frame stays prominent */
+.srv-head-card #srv-name { font-size: 20px; }
+.srv-active { font-size: 17px; }
+/* item 8: REMINDER header ONE line; card red date aligned
+   evenly at the right, two lines (approved sample) */
+.rem-sub { white-space: nowrap; font-size: 14px; overflow: hidden;
+  text-overflow: ellipsis; }
+.rem-line1 { align-items: flex-start; }
+.rem-name { min-width: 0; overflow-wrap: anywhere; }
+.rem-date { flex: none; width: 92px; text-align: right;
+  line-height: 1.4; }
+/* item 10: "Online Now" runs one lap around the card frame,
+   then folds away. offset-path inset follows the card size. */
+.card.client { position: relative; }
+.online-runner { position: absolute; left: 0; top: 0; z-index: 5;
+  display: flex; align-items: center; gap: 6px;
+  background: #22C55E; color: #052e16; font-size: 13px;
+  font-weight: 800; padding: 4px 12px; border-radius: 999px;
+  box-shadow: 0 3px 10px rgba(0,0,0,.4); pointer-events: none;
+  white-space: nowrap; transition: opacity .3s ease;
+  offset-path: inset(4px round 16px);
+  offset-rotate: 0deg;
+  animation: online-lap 2.9s linear 1 forwards; }
+.online-runner .lo-dot { width: 8px; height: 8px; border-radius: 50%;
+  background: currentColor; flex: none;
+  animation: lo-pulse 1s ease-in-out infinite; }
+.online-runner.hide { opacity: 0; }
+@keyframes online-lap {
+  from { offset-distance: 0%; }
+  to { offset-distance: 100%; } }
