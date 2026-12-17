@@ -1386,25 +1386,96 @@ function lastOnlineBar(pill, text, online) {
   card.querySelectorAll('.last-online-bar, .online-runner')
     .forEach(el => el.remove());
   if (online) {
-    // v6.3.19: "Online Now" snake — one bead per letter (head
+    // v6.3.20: "Online Now" snake — one bead per letter (head
     // dot first), each bead follows the same frame path a beat
     // behind the one ahead, so the body BENDS around corners
     // like a snake instead of cutting them stiff like a stick.
+    // v6.3.19 drove this with CSS offset-path + a keyframe
+    // animation from opacity:0 — on the user's phone (MIUI
+    // Remove animations / reduced motion, the same thing that
+    // froze the Online badge in v6.3.10) that animation never
+    // ran, so the beads stayed at opacity:0 and tapping Online
+    // showed NOTHING (his video မနက် ၆:၂၄). The snake is now
+    // driven by JS (requestAnimationFrame + transform), beads
+    // are opacity:1 and positioned synchronously on creation,
+    // so it is visible even if no animation ever runs.
     const run = document.createElement('div');
     run.className = 'online-runner';
     const chars = ['●'].concat(String(text).split(''));
-    chars.forEach((ch, i) => {
+    const beads = chars.map((ch, i) => {
       const bead = document.createElement('span');
       bead.className = 'snake-bead' + (i === 0 ? ' snake-head' : '');
-      bead.style.setProperty('--i', i);
       bead.textContent = (i === 0 || ch === ' ') ? '' : ch;
       run.appendChild(bead);
+      return bead;
     });
     card.appendChild(run);
+    // Rounded-rect path 10px inside the frame (bead radius
+    // 7.5px, so the snake never crosses the border or touches
+    // the next card). Clockwise from the top edge.
+    const W = card.clientWidth, H = card.clientHeight;
+    const IN = 10, R = 12;
+    const x0 = IN, y0 = IN, x1 = Math.max(IN + 1, W - IN),
+      y1 = Math.max(IN + 1, H - IN);
+    const sw = Math.max(0, (x1 - x0) - 2 * R),
+      sh = Math.max(0, (y1 - y0) - 2 * R);
+    const arc = Math.PI * R / 2;
+    const PER = 2 * sw + 2 * sh + 4 * arc;
+    function pointAt(s) {
+      s = ((s % PER) + PER) % PER;
+      if (s < sw) return [x0 + R + s, y0];               // top →
+      s -= sw;
+      if (s < arc) { const a = -Math.PI / 2 + s / R;     // TR corner
+        return [x1 - R + R * Math.cos(a), y0 + R + R * Math.sin(a)]; }
+      s -= arc;
+      if (s < sh) return [x1, y0 + R + s];               // right ↓
+      s -= sh;
+      if (s < arc) { const a = s / R;                    // BR corner
+        return [x1 - R + R * Math.cos(a), y1 - R + R * Math.sin(a)]; }
+      s -= arc;
+      if (s < sw) return [x1 - R - s, y1];               // bottom ←
+      s -= sw;
+      if (s < arc) { const a = Math.PI / 2 + s / R;      // BL corner
+        return [x0 + R + R * Math.cos(a), y1 - R + R * Math.sin(a)]; }
+      s -= arc;
+      if (s < sh) return [x0, y1 - R - s];               // left ↑
+      s -= sh;
+      const a = Math.PI + s / R;                         // TL corner
+      return [x0 + R + R * Math.cos(a), y0 + R + R * Math.sin(a)];
+    }
+    const GAP = 16; // bead spacing along the path
+    const LAP_MS = 3400;
+    // Head starts one body-length in, so the WHOLE snake is
+    // already visible along the top edge on the first paint.
+    const startD = GAP * (beads.length - 1);
+    function place(headD) {
+      beads.forEach((bead, i) => {
+        const p = pointAt(headD - i * GAP);
+        bead.style.transform = 'translate(' +
+          (p[0] - bead.offsetWidth / 2) + 'px,' +
+          (p[1] - bead.offsetHeight / 2) + 'px)';
+      });
+    }
+    place(startD);
+    const t0 = (window.performance && performance.now)
+      ? performance.now() : Date.now();
+    // Interval, not requestAnimationFrame: rAF can be throttled
+    // or suppressed by battery-saver / animation-off settings,
+    // and this snake must move on his phone regardless.
+    const tick = () => {
+      if (!run.isConnected) { clearInterval(run._timer); return; }
+      const now = (window.performance && performance.now)
+        ? performance.now() : Date.now();
+      const f = Math.min(1, (now - t0) / LAP_MS);
+      place(startD + f * PER);
+      if (f >= 1) clearInterval(run._timer);
+    };
+    run._timer = setInterval(tick, 30);
     setTimeout(() => {
+      clearInterval(run._timer);
       run.classList.add('hide');
       setTimeout(() => run.remove(), 350);
-    }, 4050);
+    }, LAP_MS + 650);
     return;
   }
   const bar = document.createElement('div');
