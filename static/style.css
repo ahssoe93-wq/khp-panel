@@ -3303,3 +3303,7 @@ html[data-theme="light"] .moved-day-num { color: #0b1220; }
 @keyframes lo-pulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.45);opacity:.55}}
 .notice-edit{border:1px solid var(--border,#334155);border-radius:12px;padding:12px;margin-bottom:12px}
 .notice-edit textarea{width:100%}
+
+/* v6.3.14 items 4+5: Back return Box highlight */
+.return-highlight { outline: 4px solid #8B5CF6 !important; outline-offset: 2px; border-radius: 14px; }
+.cc-exp.tappable { cursor: pointer; }
