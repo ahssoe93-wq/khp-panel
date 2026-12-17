@@ -1,8 +1,11 @@
 /* KHP Panel v1 — frontend helpers (no framework, plain fetch). */
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, kind) {
   const t = document.getElementById('toast');
   t.textContent = msg;
+  /* v6.3.08: copy-success toast is Gold (stands out among the
+     greens); every other toast keeps the emerald. */
+  t.classList.toggle('copy', kind === 'copy');
   t.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
@@ -87,7 +90,8 @@ async function copyText(text, msg) {
       ta.remove();
     } catch (e2) { ok = false; }
   }
-  toast(msg || (ok ? 'Copied' : 'Copy failed — tap Copy to try again'));
+  toast(msg || (ok ? 'Copied' : 'Copy failed — tap Copy to try again'),
+        ok ? 'copy' : undefined);
   return ok;
 }
 function esc(s) {
