@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.12"
+APP_VERSION = "6.3.13"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -7820,6 +7820,98 @@ def notice_set_for(username, text, posted_by, recipients=None):
 def notice_set(text, posted_by, recipients=None):
     return notice_set_for("admin", text, posted_by, recipients)
 
+# v6.3.13 item 4: admin notices are a LIST (different text per
+# recipient group, e.g. WWW vs SBH new-server notices), controlled
+# ONLY from Admin Settings — text + ticks visible there, clearable
+# there. Stored meta "khp_admin_notices": [{text,recipients,
+# updated_at,posted_by}]. Legacy single khp_notice folds in.
+def admin_notices_get():
+    _migrate_admin_notices()
+    try:
+        d = json.loads(meta_get("khp_admin_notices") or "[]")
+    except (TypeError, ValueError):
+        d = []
+    out = []
+    if isinstance(d, list):
+        for n in d:
+            if isinstance(n, dict) and (n.get("text") or "").strip():
+                out.append({"text": n["text"].strip(),
+                            "recipients": n.get("recipients"),
+                            "updated_at": n.get("updated_at") or 0,
+                            "posted_by": "admin"})
+    if not out:
+        legacy = notice_get_for("admin")
+        if legacy.get("text"):
+            out = [legacy]
+    return out
+
+def admin_notices_set(items):
+    clean = []
+    for n in (items or [])[:20]:
+        text = ((n or {}).get("text") or "").strip()
+        if not text:
+            continue
+        clean.append({"text": text[:500],
+                      "recipients": _resolve_notice_recipients(
+                          "admin", (n or {}).get("recipients")),
+                      "updated_at": int(time.time()),
+                      "posted_by": "admin"})
+    meta_set("khp_admin_notices", json.dumps(clean))
+    meta_set("khp_notice", json.dumps({"text": ""}))
+    return clean
+
+def _migrate_admin_notices():
+    """One-time: WWW/SBH new-server notices were inserted into
+    their OWN slots (2026-12-17 morning), invisible in Admin
+    Settings. Move those exact notices into the admin list,
+    ticked only that reseller, and clear their slot."""
+    if meta_get("khp_admin_notices_migrated_v6313"):
+        return
+    meta_set("khp_admin_notices_migrated_v6313", "1")
+    try:
+        existing = json.loads(meta_get("khp_admin_notices") or "[]")
+    except (TypeError, ValueError):
+        existing = []
+    if not isinstance(existing, list):
+        existing = []
+    changed = False
+    for user in ("sbh04", "www93"):
+        n = notice_get_for(user)
+        text = n.get("text") or ""
+        if text and ("ဆာဗာအသစ်" in text or "PREMIUM10" in text
+                     or "PREMIUM8" in text or "WWW+SBH-JP2" in text):
+            if not any((x or {}).get("text") == text for x in existing):
+                existing.append({"text": text, "recipients": [user],
+                                 "updated_at": n.get("updated_at") or int(time.time()),
+                                 "posted_by": "admin"})
+            meta_set(_notice_meta_key(user), json.dumps({"text": ""}))
+            changed = True
+    if changed:
+        meta_set("khp_admin_notices", json.dumps(existing))
+
+# v6.3.13 item 11: KEYS TO CHECK "Checked" — per-user persisted
+# dismissals (server_id|name). List-only: key untouched.
+def check_checked_get(username):
+    try:
+        d = json.loads(meta_get("check_checked_" + username) or "[]")
+    except (TypeError, ValueError):
+        d = []
+    return set(d) if isinstance(d, list) else set()
+
+def check_checked_add(username, server_id, name):
+    cur = check_checked_get(username)
+    cur.add("%s|%s" % (server_id, name))
+    meta_set("check_checked_" + username, json.dumps(sorted(cur)[-2000:]))
+
+def _filter_checked(rows, username):
+    if not rows:
+        return rows
+    done = check_checked_get(username)
+    if not done:
+        return rows
+    return [r for r in rows
+            if "%s|%s" % (r.get("server_id"), r.get("key") or r.get("name")) not in done]
+
 
 def _notice_visible_to(notice, writer, viewer):
     if viewer == writer:
@@ -7835,9 +7927,17 @@ def visible_notices_for(viewer):
     first. The writer's own notices carry their recipients (so the
     editor can restore the picker); anyone else's never do — the
     recipient list is the writer's business, not the reader's."""
-    writers = ["admin"] + [u["username"] for u in list_users()
+    writers = [u["username"] for u in list_users()
                            if u["username"] != "admin"]
     out, rest = [], []
+    for n in admin_notices_get():
+        if _notice_visible_to(n, "admin", viewer):
+            item = {"text": n["text"], "updated_at": n["updated_at"],
+                    "posted_by": "admin",
+                    "posted_by_label": _notice_short_label("admin")}
+            if viewer == "admin":
+                item["recipients"] = n.get("recipients")
+            out.append(item)
     for w in writers:
         n = notice_get_for(w)
         if not n.get("text"):
@@ -7849,7 +7949,7 @@ def visible_notices_for(viewer):
                 "posted_by_label": _notice_short_label(n["posted_by"])}
         if viewer == w:
             item["recipients"] = n.get("recipients")
-        (out if w == "admin" else rest).append(item)
+        rest.append(item)
     rest.sort(key=lambda x: x["updated_at"], reverse=True)
     return out + rest
 
@@ -12209,10 +12309,37 @@ def api_check_keys():
                         "check_keys": None,
                         "check_keys_by_owner": None})
     main = ent[1] or {}
+    me = current_user()["username"]
+    ck = main.get("check_keys")
+    if isinstance(ck, dict) and isinstance(ck.get("keys"), list):
+        ck = dict(ck); ck["keys"] = _filter_checked(ck["keys"], me)
+        ck["count"] = len(ck["keys"])
+    by_owner = main.get("check_keys_by_owner")
+    if isinstance(by_owner, dict):
+        by_owner = {o: (dict(b, keys=_filter_checked(b.get("keys") or [], me),
+                             count=len(_filter_checked(b.get("keys") or [], me)))
+                        if isinstance(b, dict) else b)
+                    for o, b in by_owner.items()}
     return jsonify({"ok": True, "loading": False,
-                    "check_keys": main.get("check_keys"),
-                    "check_keys_by_owner":
-                        main.get("check_keys_by_owner")})
+                    "check_keys": ck,
+                    "check_keys_by_owner": by_owner})
+
+
+@app.route("/api/check-keys/checked", methods=["POST"])
+@key_api_auth
+def api_check_keys_checked():
+    """v6.3.13 item 11: mark one KEYS TO CHECK row Checked —
+    removes it from THIS user's list only; key never deleted."""
+    data = request.get_json(force=True, silent=True) or {}
+    name = data.get("name")
+    try:
+        sid = int(data.get("server_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "server_id required"}), 400
+    if not isinstance(name, str) or not name:
+        return jsonify({"ok": False, "error": "name required"}), 400
+    check_checked_add(current_user()["username"], sid, name)
+    return jsonify({"ok": True})
 
 
 @app.route("/api/server/<int:server_id>/clients/<path:name>/toggle",
@@ -17908,11 +18035,11 @@ def api_notice():
     everyone when recipients is all/legacy). A reseller the admin
     did not pick gets an empty notice, never the text."""
     me = current_user()
-    n = notice_get()
-    if n.get("text") and not _notice_visible_to(n, "admin",
-                                               me["username"]):
-        n = {"text": "", "updated_at": 0, "posted_by": ""}
-    return jsonify({"ok": True, "notice": n})
+    notices = [n for n in admin_notices_get()
+               if _notice_visible_to(n, "admin", me["username"])]
+    n = notices[0] if notices else {"text": "", "updated_at": 0,
+                                    "posted_by": ""}
+    return jsonify({"ok": True, "notice": n, "notices": notices})
 
 
 @app.route("/api/notice", methods=["PUT"])
@@ -17925,6 +18052,15 @@ def api_notice_put():
     anything else is rejected. The existing notice keeps working
     as recipients=all by default."""
     data = request.get_json(force=True, silent=True) or {}
+    if isinstance(data.get("notices"), list):
+        for n in data["notices"]:
+            if not isinstance(n, dict) or not isinstance(n.get("text", ""), str):
+                return jsonify({"ok": False, "error": "text must be text"}), 400
+            if len((n.get("text") or "").strip()) > 500:
+                return jsonify({"ok": False, "error": "notice too long"}), 400
+        saved = admin_notices_set(data["notices"])
+        return jsonify({"ok": True, "notices": saved,
+                        "notice": saved[0] if saved else {"text": ""}})
     text = data.get("text")
     if not isinstance(text, str):
         return jsonify({"ok": False, "error": "text must be text"}), 400
@@ -17935,9 +18071,10 @@ def api_notice_put():
             and not isinstance(recipients, list)):
         return jsonify({"ok": False,
                         "error": "recipients must be 'all' or a list"}), 400
-    return jsonify({"ok": True,
-                    "notice": notice_set(
-                        text, current_user()["username"], recipients)})
+    saved = admin_notices_set(
+        [{"text": text, "recipients": recipients}] if text.strip() else [])
+    return jsonify({"ok": True, "notices": saved,
+                    "notice": saved[0] if saved else {"text": ""}})
 
 
 @app.route("/api/notices")
