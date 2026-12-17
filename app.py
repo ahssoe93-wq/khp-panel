@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.11"
+APP_VERSION = "6.3.12"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -881,6 +881,24 @@ def _ensure_v6298_columns(db):
                    "ON moved_grace(to_server_id, key_name)")
 
 
+def _ensure_v6312_columns(db):
+    """v6.3.12 columns (migration-safe, SQLite 3.31): panel_keys
+    gains display_name (the key-card name WITHOUT the GB segment
+    for a 3X-UI -> Marzban Change whose Marzban username carries
+    Name_<GB>GB_D_M_YYYY; '' = show the backend name as before)
+    and panel_moves gains target_name (the name the key actually
+    landed under on the target when it differs from key_name, so
+    the From badge / carried usage still find the arrived key).
+    Idempotent; no-op when a table does not exist yet."""
+    for table, col in (("panel_keys", "display_name"),
+                       ("panel_moves", "target_name")):
+        cols = [r[1] for r in
+                db.execute("PRAGMA table_info(%s)" % table)]
+        if cols and col not in cols:
+            db.execute("ALTER TABLE %s ADD COLUMN %s TEXT NOT NULL "
+                       "DEFAULT ''" % (table, col))
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -897,6 +915,7 @@ def ensure_schema():
             _ensure_v6296_tables(db)
             _ensure_v6297_columns(db)
             _ensure_v6298_columns(db)
+            _ensure_v6312_columns(db)
             db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
                               server_id INTEGER NOT NULL,
                               name TEXT NOT NULL,
@@ -1822,6 +1841,7 @@ def init_db():
     _ensure_v6296_tables(db)
     _ensure_v6297_columns(db)
     _ensure_v6298_columns(db)
+    _ensure_v6312_columns(db)
     _seed_telegram_mapping(db)
     db.commit()
     migrate_legacy_admin(db)
@@ -1951,7 +1971,8 @@ def meta_set(key, value):
 # ---------------------------------------------------------------- panel_keys (v4)
 def note_key_created(server_id, name, created_at=None, source="add",
                      issuer=None, channel=None, dont_count=None,
-                     actual_price_ks=None, renewed_at=None):
+                     actual_price_ks=None, renewed_at=None,
+                     display_name=None):
     """v6.2.53 (item 3): issuer = the panel username that ISSUED the
     key (Add) or moved it (Move, passed through). Recorded on the
     panel row so the scan can bucket the sale to its issuer ONLY.
@@ -1994,6 +2015,12 @@ def note_key_created(server_id, name, created_at=None, source="add",
         _extra_cols += ", renewed_at"
         _extra_vals += (int(renewed_at or 0),)
         _extra_upd += ", renewed_at=excluded.renewed_at"
+    # v6.3.12: a 3X-UI -> Marzban Change records the card display
+    # name (no GB segment) beside the Marzban username.
+    if display_name is not None:
+        _extra_cols += ", display_name"
+        _extra_vals += (display_name or "",)
+        _extra_upd += ", display_name=excluded.display_name"
     if issuer is None:
         db.execute("INSERT INTO panel_keys(server_id, name, created_at, "
                    "source" + _extra_cols +
@@ -2358,6 +2385,23 @@ def channel_map(server_id):
         "panel_keys WHERE server_id=? AND COALESCE(channel, '') != ''",
         (server_id,)).fetchall()
     return {r["name"]: r["channel"] for r in rows}
+
+
+def display_name_map(server_id):
+    """v6.3.12: backend name -> key-card display name for rows
+    that recorded one (3X-UI -> Marzban Change: the Marzban
+    username carries the GB segment, the card shows the name
+    without it). Only recorded rows are in the map — a missing
+    name means show the backend name, exactly as before."""
+    try:
+        rows = get_db().execute(
+            "SELECT name, COALESCE(display_name, '') AS dn FROM "
+            "panel_keys WHERE server_id=? "
+            "AND COALESCE(display_name, '') != ''",
+            (server_id,)).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {r["name"]: r["dn"] for r in rows}
 
 
 def dont_count_map(server_id):
@@ -2726,7 +2770,8 @@ def sold_created_map(server_id):
 # ---------------------------------------------------------------- v6.2.22 (W2, items 2+4): moved keys
 def note_move(key_name, from_server, to_server, moved_by,
               orig_created_at=None, months=None,
-              carried_used_bytes=0, orig_limit_bytes=0, proto=""):
+              carried_used_bytes=0, orig_limit_bytes=0, proto="",
+              target_name=""):
     """One panel_moves row per move. from_server / to_server are
     server DB rows (dicts); the move time is now. History is kept
     forever — moving the same key again adds another row, and the
@@ -2741,8 +2786,8 @@ def note_move(key_name, from_server, to_server, moved_by,
         "INSERT INTO panel_moves(key_name, from_server_id, "
         "to_server_id, from_country, to_country, from_server_name, "
         "to_server_name, moved_by, moved_at, orig_created_at, months, "
-        "carried_used_bytes, orig_limit_bytes, proto) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "carried_used_bytes, orig_limit_bytes, proto, target_name) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (key_name, from_server["id"], to_server["id"],
          from_server.get("country") or "",
          to_server.get("country") or "",
@@ -2750,7 +2795,7 @@ def note_move(key_name, from_server, to_server, moved_by,
          to_server.get("name") or "",
          moved_by, int(time.time()), orig_created_at, months,
          int(carried_used_bytes or 0), int(orig_limit_bytes or 0),
-         proto or ""))
+         proto or "", target_name or ""))
     db.commit()
 
 
@@ -2780,8 +2825,12 @@ def latest_move_for_server(server_id):
     out = {}
     for r in rows:
         d = dict(r)
-        if d["key_name"] not in out:
-            out[d["key_name"]] = d
+        # v6.3.12: the arrived key may live under a different
+        # backend name (3X-UI -> Marzban sanitized + GB segment);
+        # index by the name it landed under so the card finds it.
+        _landed = d.get("target_name") or d["key_name"]
+        if _landed not in out:
+            out[_landed] = d
     # v6.2.98: attach the old key's grace state for the From badge
     # — from_old_server_id (origin entry), from_old_delete_at
     # (pending grace delete_at, else None), from_old_deleted_at
@@ -2800,7 +2849,8 @@ def latest_move_for_server(server_id):
                 grace_by_name.setdefault(g["key_name"], []).append(g)
         except sqlite3.Error:
             grace_by_name = {}
-        for name, d in out.items():
+        for _landed_name, d in out.items():
+            name = d["key_name"]
             d["from_old_server_id"] = d.get("from_server_id")
             d["from_old_delete_at"] = None
             d["from_old_deleted_at"] = (
@@ -3103,7 +3153,8 @@ def gb_change_backend(server_id, name, intended_bytes):
     return backend, carried_before, had
 
 
-def move_credit_row(db, from_server_id, to_server_id, name):
+def move_credit_row(db, from_server_id, to_server_id, name,
+                    new_name=None):
     """v6.2.96 (item 11): a credit key changed to another server —
     its panel_credits row MOVES to the target (same name, owner,
     months, price, dates), so the CREDIT tile shows the target
@@ -3128,11 +3179,13 @@ def move_credit_row(db, from_server_id, to_server_id, name):
         "protocol=excluded.protocol, "
         "created_at=excluded.created_at, "
         "created_by=excluded.created_by",
-        (to_server_id, name, row["owner"], row["months"],
+        (to_server_id, new_name or name, row["owner"], row["months"],
          row["gb"], row["price_ks"], row["protocol"],
          row["created_at"], row["created_by"]))
     db.commit()
     row["server_id"] = to_server_id
+    if new_name:
+        row["name"] = new_name
     return row
 
 
@@ -9508,7 +9561,7 @@ def server_all_clients(server):
 
 def public_client(server_id, c, created=None, is_new=False, moved=None,
                   actual_price_ks=None, is_credit=None, channel=None,
-                  dont_count=None, moved_old=None):
+                  dont_count=None, moved_old=None, display_name=None):
     """Client dict safe for JSON (no password, no raw link unless asked).
     v6.2.22 (W3, U1): the panel's per-client subId is deliberately NOT
     copied here — it lives only in the server-side merged records and
@@ -9584,6 +9637,10 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
     # pre-fill the box checked or unchecked.
     if dont_count is not None:
         d["dont_count"] = bool(dont_count)
+    # v6.3.12: key-card display name (no GB segment) when the
+    # backend username carries one; absent = show name as before.
+    if display_name:
+        d["display_name"] = display_name
     # v6.2.22 (W2, item 2): the moved-key tag — the latest move
     # INTO this server for this key, if any. from/to are country
     # CODES only (the tag reads "SG → JP"); the full origin server
@@ -10154,6 +10211,7 @@ def api_clients(server_id):
         "SELECT name FROM panel_credits WHERE server_id=?",
         (server_id,)).fetchall()}
     _dont_count = dont_count_map(server_id)
+    _display_names = display_name_map(server_id)
     _clients_out = []
     for c in clients:
         # v6.2.57 (item 4): a moved key's card shows its LIFETIME
@@ -10172,7 +10230,9 @@ def api_clients(server_id):
                             channel=_channels.get(c["name"]),
                             dont_count=_dont_count.get(c["name"],
                                                        False),
-                            moved_old=_grace.get(c["name"]))
+                            moved_old=_grace.get(c["name"]),
+                            display_name=_display_names.get(
+                                c["name"]))
         if is_test_key(c["name"]):
             _pc["warnings"] = []
         else:
@@ -11091,6 +11151,46 @@ def api_swap_key(server_id, name):
 
 
 # ---------------------------------------------------------------- v6.2.22 (W2, items 2+4): change server + moved keys
+def marzban_move_names(name, gb_bytes, expiry):
+    """v6.3.12 (user 2026-12-17): a 3X-UI key name Marzban would
+    reject (parentheses, Burmese, spaces) must never block
+    Change Server. Returns (backend_name, display_name): the
+    Marzban username carries the original GB before the date
+    (AungAung_300GB_17_1_2027), the key card shows the name
+    without the GB segment (AungAung_17_1_2027). Sanitizing:
+    characters outside A-Z a-z 0-9 _ - . become '_', repeated
+    '_' collapse, leading/trailing separators strip, a trailing
+    D.M.YYYY / D-M-YYYY date normalizes to D_M_YYYY. A name with
+    no date gains the expiry date; a name that sanitizes to
+    nothing (all Burmese) falls back to Key. An unlimited key
+    (gb_bytes 0) gets no GB segment. An existing _<n>GB segment
+    is replaced, never doubled."""
+    s = re.sub(r"[^A-Za-z0-9_.-]", "_", name or "")
+    s = re.sub(r"_+", "_", s).strip("_.-")
+    s = re.sub(r"_\d+GB(?=_\d{1,2}[._-]\d{1,2}[._-]\d{4}$)", "", s)
+    s = re.sub(r"_\d+GB$", "", s)
+    m = re.search(r"^(.*?)[._-]?(\d{1,2})[._-](\d{1,2})[._-](\d{4})$", s)
+    if m:
+        base = m.group(1).strip("_.-")
+        date = "%d_%d_%d" % (int(m.group(2)), int(m.group(3)),
+                             int(m.group(4)))
+    else:
+        base = s
+        date = ""
+        if expiry:
+            _d = datetime.fromtimestamp(int(expiry), MM)
+            date = "%d_%d_%d" % (_d.day, _d.month, _d.year)
+    if not base:
+        base = "Key"
+    display = base + ("_" + date if date else "")
+    gb = int(round((gb_bytes or 0) / 1073741824.0))
+    if gb > 0:
+        backend = base + "_%dGB" % gb + ("_" + date if date else "")
+    else:
+        backend = display
+    return backend, display
+
+
 @app.route("/api/server/<int:server_id>/clients/<path:name>/move",
            methods=["POST"])
 @key_api_auth
@@ -11256,6 +11356,11 @@ def api_move_key(server_id, name):
         # before refusing, so a same-name key deleted moments ago
         # cannot false-positive; the error names the target server
         # and the side(s) found there.
+        # v6.3.12: only a 3X-UI -> Marzban Change renames (see
+        # marzban_move_names); every other direction keeps the
+        # name verbatim, exactly as before.
+        target_name = name
+        _display_name = ""
         tclient = make_client(target)
         if target["type"] == "xui":
             _existing = tclient.get_merged_client(name)
@@ -11288,8 +11393,19 @@ def api_move_key(server_id, name):
                                 "/".join(protocols) +
                                 " inbound for this key"}), 400
         else:
-            # Marzban get_user is a live read already (no cache).
-            if tclient.get_user(name):
+            if source["type"] == "xui":
+                # v6.3.12: sanitize + GB segment; a name already
+                # on the target takes _2, _3, ... — the Change
+                # never blocks on the name.
+                target_name, _display_name = marzban_move_names(
+                    name, _orig_limit, expiry)
+                _base_target = target_name
+                _suffix = 2
+                while tclient.get_user(target_name):
+                    target_name = "%s_%d" % (_base_target, _suffix)
+                    _suffix += 1
+            elif tclient.get_user(name):
+                # Marzban get_user is a live read already.
                 return jsonify({"ok": False,
                                 "error": target["name"] +
                                 " already has a key named " + name +
@@ -11329,15 +11445,16 @@ def api_move_key(server_id, name):
                 rec = _annotate_intended(rec, _orig_limit)
                 link, links = _merged_links(tclient, rec)
             else:
-                tclient.create_user(name, remaining, expiry,
+                tclient.create_user(target_name, remaining, expiry,
                                     password=_src_password)
                 created_sides.append("outline")
-                rec = tclient.get_user(name)
+                rec = tclient.get_user(target_name)
                 if not rec:
                     raise PanelError("move: key not found on target "
                                      "after create")
                 if not was_enabled:
-                    rec = tclient.update_user(name, status="disabled")
+                    rec = tclient.update_user(target_name,
+                                              status="disabled")
                 rec = _annotate_intended(rec, _orig_limit)
                 link = tclient.build_link(rec)
                 links = None
@@ -11353,7 +11470,7 @@ def api_move_key(server_id, name):
                                                  refresh=True):
                         tclient.delete_merged_client(name)
                 elif created_sides:
-                    tclient.delete_user(name)
+                    tclient.delete_user(target_name)
             except Exception:  # noqa: BLE001 - best effort only
                 pass
             return jsonify({"ok": False, "error": str(exc)[:300]}), 502
@@ -11426,16 +11543,21 @@ def api_move_key(server_id, name):
     # The target row carries EVERYTHING: issuer, channel,
     # Don't-count, recorded price, original created/renewed
     # stamps. source='move' — never a sale, on either server.
-    note_key_created(target_id, name, created_at=_moved_created,
+    note_key_created(target_id, target_name,
+                     created_at=_moved_created,
                      source="move", issuer=_moved_issuer,
                      channel=_moved_channel,
                      dont_count=_moved_dont_count,
                      actual_price_ks=_moved_price,
-                     renewed_at=_moved_renewed)
+                     renewed_at=_moved_renewed,
+                     display_name=(_display_name
+                                   if _display_name != target_name
+                                   else ""))
     # v6.2.96 (item 11): a credit key's debt row MOVES to the
     # target — CREDIT shows the target, Paid books there.
     if _credit_row:
-        move_credit_row(db, server_id, target_id, name)
+        move_credit_row(db, server_id, target_id, name,
+                        new_name=target_name)
     _proto = ("both" if len(carry) > 1 else carry[0]) if carry \
         else (cur.get("protocol") or "outline")
     # v6.3.00: orig_created_at records the true issue time even
@@ -11443,7 +11565,9 @@ def api_move_key(server_id, name):
     # re-add — which requires both — never double-counts).
     note_move(name, source, target, me,
               orig_created or _moved_created, orig_months,
-              _carried_total, _orig_limit, proto=_proto)
+              _carried_total, _orig_limit, proto=_proto,
+              target_name=(target_name
+                           if target_name != name else ""))
     # v6.2.96 (item 7): bought + changed the SAME day — today's
     # staged sale moves under the TARGET server/country. A later
     # change leaves the original sale exactly where it was.
@@ -11470,7 +11594,8 @@ def api_move_key(server_id, name):
     HEALTH_CACHE.pop(server_id, None)
     HEALTH_CACHE.pop(target_id, None)
     invalidate_overview()
-    resp = {"ok": True, "name": name, "link": link,
+    resp = {"ok": True, "name": target_name, "link": link,
+            "display_name": _display_name or target_name,
             "expiry": rec.get("expiry") or 0,
             "limit": remaining,
             "remaining_h": fmt_gb(remaining) if remaining else "∞",
