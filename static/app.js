@@ -1386,15 +1386,25 @@ function lastOnlineBar(pill, text, online) {
   card.querySelectorAll('.last-online-bar, .online-runner')
     .forEach(el => el.remove());
   if (online) {
+    // v6.3.19: "Online Now" snake — one bead per letter (head
+    // dot first), each bead follows the same frame path a beat
+    // behind the one ahead, so the body BENDS around corners
+    // like a snake instead of cutting them stiff like a stick.
     const run = document.createElement('div');
     run.className = 'online-runner';
-    run.innerHTML = '<span class="lo-dot"></span><span>' +
-      esc(text) + '</span>';
+    const chars = ['●'].concat(String(text).split(''));
+    chars.forEach((ch, i) => {
+      const bead = document.createElement('span');
+      bead.className = 'snake-bead' + (i === 0 ? ' snake-head' : '');
+      bead.style.setProperty('--i', i);
+      bead.textContent = (i === 0 || ch === ' ') ? '' : ch;
+      run.appendChild(bead);
+    });
     card.appendChild(run);
     setTimeout(() => {
       run.classList.add('hide');
       setTimeout(() => run.remove(), 350);
-    }, 3000);
+    }, 4050);
     return;
   }
   const bar = document.createElement('div');
