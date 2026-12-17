@@ -1278,21 +1278,40 @@ async function fetchLastOnline(serverId, name) {
   return api('/api/server/' + serverId + '/clients/' +
     encodeURIComponent(name) + '/last-online');
 }
+/* v6.3.10: last-online shows INSIDE the tapped key card only
+   (the bottom toast left him unsure whose key it was).
+   Offline tap -> grey bar "Last online: ..."; Online tap ->
+   green bar "Online Now". Auto-hides after a few seconds. */
+function lastOnlineBar(pill, text, online) {
+  const card = pill && pill.closest ? pill.closest('.card.client') : null;
+  if (!card) { toast(text, 'lastonline'); return; }
+  card.querySelectorAll('.last-online-bar').forEach(el => el.remove());
+  const bar = document.createElement('div');
+  bar.className = 'last-online-bar ' + (online ? 'online' : 'offline');
+  bar.textContent = text;
+  card.appendChild(bar);
+  setTimeout(() => {
+    bar.classList.add('hide');
+    setTimeout(() => bar.remove(), 350);
+  }, 3500);
+}
 async function showLastOnline(pill, serverId, name) {
+  const pillOnline = (pill && pill.dataset && pill.dataset.online)
+    ? (pill.dataset.online === 'online') : undefined;
   try {
     const j = await fetchLastOnline(serverId, name);
     let ts = j.last_seen || j.last_online || j.lastOnline || null;
-    // v6.2.29 (merge fix): the backend sends unix MILLISECONDS;
-    // fmtLastOnlineText wants seconds — normalise either unit.
     if (ts && ts > 1e12) ts = Math.floor(ts / 1000);
-    // v6.2.29 (merge fix): the backend sends no `online` flag — the
-    // pill itself carries it (data-online="online"/"offline", stamped
-    // by onlinePillHtml), so read it there first.
-    const online = (pill && pill.dataset && pill.dataset.online)
-      ? (pill.dataset.online === 'online')
+    const online = (pillOnline !== undefined) ? pillOnline
       : ((typeof j.online === 'boolean') ? j.online : undefined);
-    toast(fmtLastOnlineText(online, ts), 'lastonline');
-  } catch (e) { toast('Last online unavailable', 'lastonline'); }
+    lastOnlineBar(pill,
+      online === true ? 'Online Now' : fmtLastOnlineText(online, ts),
+      online === true);
+  } catch (e) {
+    lastOnlineBar(pill,
+      pillOnline === true ? 'Online Now' : 'Last online unavailable',
+      pillOnline === true);
+  }
 }
 function bindClientListTap() {
   const list = document.getElementById('client-list');
