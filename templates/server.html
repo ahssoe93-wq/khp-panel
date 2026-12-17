@@ -6,7 +6,6 @@
 {# v6.3.04 (item 2): ANY back steps C -> B — this top button,
    the bottom "‹ Back to servers" and the phone back all land
    on the exact list he came from; the next back is B -> A. #}
-<p class="back-link"><button type="button" class="btn main-back-btn" onclick="mainBackFromServer()">Back</button></p>
 <div class="card srv-head-card">
   <div class="row">
     <div class="flag">{{ flag(server.country) }}</div>
@@ -36,10 +35,7 @@
 <div class="sel-bar" id="sel-bar">
   <label class="sel-all"><input type="checkbox" id="sel-all" onchange="toggleSelectAll(this.checked)"> <span id="sel-all-label">Select all (0)</span></label>
   <button class="btn danger sm" id="del-sel-btn" style="display:none" onclick="deleteSelected()">Delete selected (0)</button>
-</div>
-
-<div class="searchbox">
-  <input id="client-filter" type="search" placeholder="Search keys on this server…" autocomplete="off">
+  <button type="button" class="btn exp-keys-btn" id="exp-keys-btn" onclick="toggleExpKeys(this)">Exp Keys (0)</button>
 </div>
 <div class="chips" id="sort-chips">
   <span class="muted small" style="align-self:center">Sort:</span>
@@ -215,7 +211,6 @@ let ALL_CLIENTS = [];
 // Create modals offer the Outline/VLESS switch.
 let HAS_VLESS = false;
 loadServerPage();
-document.getElementById('client-filter').addEventListener('input', () => { onClientFilterInput(); });
 document.querySelectorAll('#sort-chips .chip-btn').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('#sort-chips .chip-btn').forEach(x => x.classList.remove('sel'));
   b.classList.add('sel');
