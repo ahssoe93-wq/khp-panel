@@ -1353,10 +1353,26 @@ async function fetchLastOnline(serverId, name) {
 function lastOnlineBar(pill, text, online) {
   const card = pill && pill.closest ? pill.closest('.card.client') : null;
   if (!card) { toast(text, 'lastonline'); return; }
-  card.querySelectorAll('.last-online-bar').forEach(el => el.remove());
+  // v6.3.16 item 10: "Online Now" runs ONE lap around the card
+  // frame, then folds away. A refine call mid-lap must not
+  // restart it. Offline stays a still bar (item 1: no motion).
+  if (online && card.querySelector('.online-runner')) return;
+  card.querySelectorAll('.last-online-bar, .online-runner')
+    .forEach(el => el.remove());
+  if (online) {
+    const run = document.createElement('div');
+    run.className = 'online-runner';
+    run.innerHTML = '<span class="lo-dot"></span><span>' +
+      esc(text) + '</span>';
+    card.appendChild(run);
+    setTimeout(() => {
+      run.classList.add('hide');
+      setTimeout(() => run.remove(), 350);
+    }, 3000);
+    return;
+  }
   const bar = document.createElement('div');
-  // v6.3.13 items 7+8: Online Now motion; Offline same bar style.
-  bar.className = 'last-online-bar ' + (online ? 'online' : 'offline');
+  bar.className = 'last-online-bar offline';
   bar.innerHTML = '<span class="lo-dot"></span><span>' + esc(text) + '</span>';
   card.appendChild(bar);
   setTimeout(() => {
@@ -1395,6 +1411,8 @@ function bindClientListTap() {
     const card = ev.target && ev.target.closest
       ? ev.target.closest('.card.client') : null;
     if (!card) return;
+    if (window._khpLongPressFiredUntil &&
+        Date.now() < window._khpLongPressFiredUntil) return;
     if (ev.target.closest('button, input, a, select, textarea, .move-picker')) return;
     // v6.2.29 (W3, item 6): a pill tap shows last-online only —
     // never toggles.
@@ -1622,14 +1640,23 @@ function bindScrollArrows() {
   const onDash = !!document.getElementById('server-list');
   if (!onServer && !onDash) return;
   const b = scrollArrowBtn(onServer ? 'key-up-arrow' : 'dash-arrow');
+  const serversTop = () => {
+    const head = document.querySelector('.servers-card') ||
+      document.querySelector('.group-h[data-group="owner:admin"]');
+    if (!head) return 400;
+    return head.getBoundingClientRect().top + (window.scrollY || 0);
+  };
   const update = () => {
     const y = window.scrollY || 0;
     if (onServer) {
       b.style.display = y > 400 ? '' : 'none';
       b.classList.remove('down');
     } else {
+      // v6.3.16 item 5: flip BOTH ways — at/above MY SERVERS the
+      // arrow points Down, below it points Up. Recomputed on
+      // every scroll tick, so landing back up flips it again.
       b.style.display = '';
-      b.classList.toggle('down', y <= 400);
+      b.classList.toggle('down', y <= serversTop() + 8);
     }
   };
   if (!b._bound) {
@@ -1637,12 +1664,20 @@ function bindScrollArrows() {
     b.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (b.classList.contains('down')) {
-        // dashboard at top: go down to MY SERVERS
-        if (!scrollServersCardIntoView(null))
-          window.scrollBy({top: window.innerHeight, behavior: 'smooth'});
-      } else {
+        // v6.3.16 item 7: Down = ALL the way to the bottom
+        // (EXP / end of page), never stopping at REMINDER.
+        const h = Math.max(document.documentElement.scrollHeight,
+          document.body ? document.body.scrollHeight : 0);
+        window.scrollTo({top: h, behavior: 'smooth'});
+      } else if (onServer) {
         window.scrollTo({top: 0, behavior: 'smooth'});
+      } else {
+        // v6.3.16 item 6: Up = the main server place (MY
+        // SERVERS), NOT the dashboard very top.
+        if (!scrollServersCardIntoView(null, true))
+          window.scrollTo({top: 0, behavior: 'smooth'});
       }
+      setTimeout(update, 700);
     });
     window.addEventListener('scroll', update, {passive: true});
   }
@@ -1661,13 +1696,19 @@ function bindLongPressMyServers() {
     cancel();
     const t = ev.target;
     if (!t || !ev.touches || ev.touches.length !== 1) return;
+    // v6.3.16 item 9: long-press INSIDE a key card's empty area
+    // (between the GB text and the badges) -> MY SERVERS; other
+    // empty space barely exists. Buttons/badges/name still excluded.
     if (t.closest && t.closest('button, a, input, select, textarea, ' +
-        'label, .card, .servers-row, .sec-head, .sold-row, .rem-row, ' +
-        '.stat, .modal, .pager-btn, .findbox, header, nav, .chip-btn'))
+        'label, .card:not(.client), .servers-row, .sec-head, .sold-row, ' +
+        '.rem-row, .stat, .modal, .pager-btn, .findbox, header, nav, ' +
+        '.chip-btn, .badges, .pill-online, .pill-offline, .name-text, ' +
+        '.date-tap, .actions, .move-picker'))
       return;
     sx = ev.touches[0].clientX; sy = ev.touches[0].clientY;
     timer = setTimeout(() => {
       timer = null;
+      window._khpLongPressFiredUntil = Date.now() + 800;
       goMyServers();
     }, 600);
   }, {passive: true});
@@ -1708,7 +1749,7 @@ function bindFloatingRefresh() {
   b.id = 'float-refresh';
   b.className = 'float-refresh';
   b.setAttribute('aria-label', 'Refresh keys');
-  b.textContent = '↻';
+  b.innerHTML = '<svg class="refresh-arrow-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M16.8 5.2 A7.6 7.6 0 1 0 19.4 14.2" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/><path d="M12.6 1.6 L21.2 6.4 L13.2 10.4 Z" fill="#ffffff"/></svg>';
   b.addEventListener('click', (ev) => {
     ev.stopPropagation();
     refreshServerKeys(b);
@@ -5738,7 +5779,7 @@ function serversCardHtml(servers, f, keyPrefix) {
     : '<div class="servers-hint servers-hint-tap" onclick="toggleServersCard(\'' + k + '\')">Tap ▼ to see all ' + servers.length + ' servers</div>';
   return html + '</div>';
 }
-function scrollServersCardIntoView(key) {
+function scrollServersCardIntoView(key, smooth) {
   // v6.2.52 (items 1 + 6): land on the SERVERS card FULLY IN
   // VIEW — the card's top at the viewport top, never the page top
   // with the card cut off. key = the card key ('own',
@@ -5761,7 +5802,8 @@ function scrollServersCardIntoView(key) {
   } catch (e) { head = null; }
   if (!head) return false;
   try {
-    if (head.scrollIntoView) head.scrollIntoView({block: 'start'});
+    if (head.scrollIntoView) head.scrollIntoView({block: 'start',
+      behavior: smooth ? 'smooth' : 'auto'});
   } catch (e) {
     try { head.scrollIntoView(); } catch (e2) { return false; }
   }
@@ -6165,7 +6207,8 @@ function reminderBoxHtml(owner) {
     ? parseInt(dparts[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037' : '';
   html += '<div class="rem-list">' +
     // v6.3.15 fix C: his exact header wording.
-    '<div class="rem-sub">' + esc(dlabel) + ' - \u100a (12:00) \u1014\u102c\u101b\u102e \u101e\u1000\u103a\u1010\u1019\u103a\u1038\u1000\u102f\u1014\u103a\u1019\u101a\u1037\u101e\u1030 = ' + total + ' \u101a\u1031\u102c\u1000\u103a</div>';
+    // v6.3.16 item 8: ONE line, his exact wording.
+    '<div class="rem-sub">' + esc(dlabel) + ' - \u100a 12:00 \u1000\u102f\u1014\u103a\u1019\u100a\u1037\u103a\u101e\u1030 - (' + total + ') \u1026\u1038</div>';
   if (!total) {
     html += '<div class="empty">\u1012\u102e\u1014\u1031\u1037 Reminder \u1015\u102d\u102f\u1037\u101b\u1014\u103a \u1019\u101b\u103e\u102d\u1018\u1030\u1038</div>';
   } else {
