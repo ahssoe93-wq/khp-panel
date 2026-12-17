@@ -8398,7 +8398,7 @@ async function doMoveKey(serverId, name, targetId, el) {
     // the full load discards the action modal and the source
     // page's client list, so patching them is moot.
     location.href = '/server/' + destId + '?key=' +
-      encodeURIComponent(name);
+      encodeURIComponent((j && j.name) || name);
   } catch (e) { toast('Move failed: ' + e.message); if (el) el.disabled = false; }
 }
 /* Shared action buttons for a key row on the dashboard (Outline /
@@ -9965,7 +9965,7 @@ function clientCardHtml(c) {
       return cardOpen +
       '<div class="cc-grid">' +
       '<div class="cc-name">' + checkHtml +
-      '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
+      '<div class="name"><span class="name-text">' + esc(c.display_name || c.name) + '</span></div></div>' +
       '<div class="cc-status">' + statusHtml + '</div>' +
       '<div class="cc-gb">' + gbHtml + '</div>' +
       '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
@@ -9983,7 +9983,7 @@ function clientCardHtml(c) {
     return cardOpen +
     '<div class="cc-grid open-grid">' +
     '<div class="cc-name">' + checkHtml +
-    '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div></div>' +
+    '<div class="name"><span class="name-text">' + esc(c.display_name || c.name) + '</span></div></div>' +
     '<div class="cc-status">' + statusHtml + '</div>' +
     '<div class="cc-gb">' + gbHtml + '</div>' +
     '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
