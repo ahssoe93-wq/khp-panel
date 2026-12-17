@@ -141,7 +141,7 @@ function pagerHtml(key, total) {
       '\', ' + i + ', event)">' + i + '</button>';
     prev = i;
   }
-  return '<div class="pager-wrap"><div class="pager-info">Showing ' +
+  return '<div class="pager-wrap" data-pager-key="' + esc(key) + '"><div class="pager-info">Showing ' +
     start + '-' + end + ' of ' + total + ' keys</div>' +
     '<div class="pager-row">' +
     '<button type="button" class="pager-btn" ' +
@@ -155,9 +155,35 @@ function pagerHtml(key, total) {
 function setPager(key, page, ev) {
   if (ev) ev.stopPropagation();
   PAGER[key] = Math.max(1, page || 1);
-  if (key === 'clients') { renderClients(); return; }
-  if (key === 'search') { renderSearchResults(); return; }
-  renderServers();
+  if (key === 'clients') renderClients();
+  else if (key === 'search') renderSearchResults();
+  else renderServers();
+  // v6.3.18 item 5: page change shows that page from its START
+  // at once — scroll to the first row of the new page (the pager
+  // sits at the list bottom, so without this the new page
+  // renders above the viewport and looks vanished).
+  requestAnimationFrame(() => {
+    let t = null;
+    if (key === 'clients') t = document.getElementById('client-list');
+    else if (key === 'search') t = document.getElementById('search-results');
+    else {
+      const wrap = document.querySelector(
+        '.pager-wrap[data-pager-key="' + key.replace(/"/g, '\\"') + '"]');
+      if (wrap) {
+        // first of the contiguous row siblings above the pager
+        let el = wrap.previousElementSibling;
+        const rowSel = '.card.client,.sold-row,.rem-row,.check-row';
+        while (el && el.matches && el.matches(rowSel)) {
+          t = el; el = el.previousElementSibling;
+        }
+        if (!t) t = wrap.parentElement;
+      }
+    }
+    if (t) {
+      const y = t.getBoundingClientRect().top + window.scrollY - 76;
+      window.scrollTo({top: Math.max(0, y), behavior: 'auto'});
+    }
+  });
 }
 
 /* v6.1.18: Dark/Light mode — dark is the default (no data-theme
@@ -8272,13 +8298,13 @@ function creditListHtml(rows, pkey) {
   const inner = cpg.rows.map((r, i0) => {
     const i = cpg.start + i0;
     const n = esc(r.name || '').replace(/'/g, "\\'");
+    // v6.3.18 item 3: '1D Waiting' / '2D Waiting', in RED.
     const wait = r.days_waiting == null ? ''
-      : r.days_waiting === 0 ? 'today'
-      : r.days_waiting === 1 ? '1 day waiting'
-      : r.days_waiting + ' days waiting';
+      : r.days_waiting + 'D Waiting';
     const issued = creditIssuedText(r);
-    const whenLine = issued && wait ? issued + ' - ' + wait
-      : (issued || wait);
+    const whenLine = issued && wait
+      ? esc(issued) + ' - <span class="credit-wait">' + wait + '</span>'
+      : esc(issued || wait);
     return '<div class="sold-row credit-row tappable" onclick="goSoldKey(' +
       r.server_id + ', \'' + n + '\', event)">' +
       '<span class="credit-num">' + (i + 1) + '.</span>' +
@@ -8287,7 +8313,7 @@ function creditListHtml(rows, pkey) {
       '<span class="credit-sub">' + esc(r.server_name || '') + ' - ' +
       r.months + 'M - ' + fmtKs(r.price_ks) + '</span>' +
       (whenLine
-        ? '<span class="credit-when">' + esc(whenLine) + '</span>' : '') +
+        ? '<span class="credit-when">' + whenLine + '</span>' : '') +
       (VIEW_AS ? '' :
       '<span class="credit-paid-row">' +
       '<button type="button" class="btn sm credit-paid" onclick="event.stopPropagation();markCreditPaid(' +
@@ -8737,23 +8763,37 @@ function expiringRowHtml(c) {
   // v6.1.3: bulk-renew checkbox — same row, first child of .row.
   // The selection lives in REN_SEL (server|proto|name), so a key
   // checked in its owner's section is checked in Total too.
+  // v6.3.18 items 4+7: display as-is is enough, tapping the key
+  // ENTERS it (goSoldKey, Back box-highlights this row via
+  // data-check-*), and Show is included Gold under the Active
+  // badge, same style as EXPIRED KEY — actions open under Show.
   const proto = c.protocol || 'outline';
   const checked = REN_SEL.has(renSelKey(c.server_id, proto, c.name)) ? ' checked' : '';
-  return '<div class="card client' + frameClass(c) + '"><div class="row">' +
+  const expKey = 'exp3|' + expSelKey(c.server_id, proto, c.name);
+  const expOpen = EXP_OPEN.has(expKey);
+  const n = esc(c.name).replace(/'/g, "\\'");
+  return '<div class="card client exp-half' + frameClass(c) + (expOpen ? ' exp-open' : '') +
+    '" data-check-server="' + c.server_id + '" data-check-key="' + esc(c.name) + '"><div class="row">' +
     (movedOldOf(c) ? '' :
     '<input type="checkbox" class="key-check ren-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
     ' onchange="toggleRenSel(this)">') +
-    '<div class="grow">' +
+    '<div class="grow" style="cursor:pointer" title="Open this key" onclick="goSoldKey(' +
+    c.server_id + ', \'' + n + '\', event)">' +
     '<div class="name"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • expires ' + esc(c.expiry_h) +
     ' • ' + c.days_left + ' day' + (c.days_left === 1 ? '' : 's') + ' left</div></div>' +
     '<div class="badges">' + (movedOldOf(c)
       ? movedGraceBadgeHtml(c) + onlinePillHtml(c)
       : '<span class="status ' + c.status + '">' + statusText(c.status) + '</span>' +
-        newBadgeHtml(c) + fromBadgeHtml(c)) + '</div></div>' +
+        newBadgeHtml(c) + fromBadgeHtml(c) +
+        (VIEW_AS ? '' :
+        '<button type="button" class="btn sm exp-show-btn" onclick="event.stopPropagation();toggleExpOpen(this, \'' +
+        esc(expKey).replace(/'/g, "\\'") + '\')">' + (expOpen ? '▲ Hide' : '▼ Show') + '</button>')) +
+    '</div></div>' +
     graceCountdownHtml(c) +
-    (movedOldOf(c) ? '' : '<div class="actions">' + keyRowActions(c) + '</div>') + '</div>';
+    (movedOldOf(c) || VIEW_AS || !expOpen ? ''
+      : '<div class="actions">' + keyRowActions(c) + '</div>') + '</div>';
 }
 function lowGbRowHtml(c) {
   const proto = c.protocol || 'outline';
@@ -8784,7 +8824,10 @@ function expiredRowHtml(c) {
   const delFail = EXP_DEL_FAILED[expSelKey(c.server_id, proto, c.name)];
   const expKey = expSelKey(c.server_id, proto, c.name);
   const expOpen = EXP_OPEN.has(expKey);
-  return '<div class="card client exp-half' + frameClass(c) + (delFail ? ' exp-del-failed' : '') + (expOpen ? ' exp-open' : '') + '"><div class="row">' +
+  // v6.3.18 item 6: Show is GOLD (like the server-card Show) and
+  // sits under the Expired badge on the right, not bottom-left.
+  return '<div class="card client exp-half' + frameClass(c) + (delFail ? ' exp-del-failed' : '') + (expOpen ? ' exp-open' : '') +
+    '" data-check-server="' + c.server_id + '" data-check-key="' + esc(c.name) + '"><div class="row">' +
     (movedOldOf(c) ? '' :
     '<input type="checkbox" class="key-check exp-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
@@ -8795,17 +8838,21 @@ function expiredRowHtml(c) {
     '<div class="grow"><div class="name" style="cursor:pointer" title="Open this key" onclick="goSoldKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', event)"><span class="name-text">' + esc(c.name) + '</span></div>' +
     '<div class="muted small">' + esc(labelForServerId(c.server_id, c.server_name)) + ' • ' + reason + '</div>' +
     (delFail ? '<div class="exp-del-fail">Delete failed: ' + esc(delFail) + ' — still selected, try again</div>' : '') + '</div>' +
-    (movedOldOf(c) ? '<div class="badges">' + movedGraceBadgeHtml(c) + onlinePillHtml(c) + '</div>'
-      : '<span class="status expired">Expired</span>' + fromBadgeHtml(c)) + '</div>' +
+    '<div class="badges">' + (movedOldOf(c)
+      ? movedGraceBadgeHtml(c) + onlinePillHtml(c)
+      : '<span class="status expired">Expired</span>' + fromBadgeHtml(c) +
+        (VIEW_AS ? '' :
+        '<button type="button" class="btn sm exp-show-btn" onclick="event.stopPropagation();toggleExpOpen(this, \'' +
+        esc(expKey).replace(/'/g, "\\'") + '\')">' + (expOpen ? '▲ Hide' : '▼ Show') + '</button>')) +
+    '</div></div>' +
     graceCountdownHtml(c) +
-    (movedOldOf(c) || VIEW_AS ? '' :
-    '<button type="button" class="btn ghost sm exp-show-btn" onclick="toggleExpOpen(this, \'' + esc(expKey).replace(/'/g, "\\'") + '\')">' + (expOpen ? 'Hide' : 'Show') + '</button>' +
-    (expOpen ? '<div class="actions">' +
+    (movedOldOf(c) || VIEW_AS || !expOpen ? '' :
+    '<div class="actions">' +
     '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Outline</button>' +
     '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">GB Reset</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>' +
     '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Delete</button>' +
-    '</div>' : '')) + '</div>';
+    '</div>') + '</div>';
 }
 let EXP_OPEN = new Set();
 function toggleExpOpen(btn, key) {
