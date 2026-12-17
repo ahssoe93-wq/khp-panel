@@ -908,15 +908,21 @@ h2.sec-expired { color: #fff; background: var(--red); }
   font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 12px;
   background: #22C55E; color: #052e16; border: none; white-space: nowrap;
   /* v6.3.09: Online badge bounce + glow (approved 1+3 sample) —
-     transform/opacity only, so it stays light on the phone. */
-  display: inline-block; position: relative; overflow: hidden;
-  animation: pill-online-bounce 1.1s ease-in-out infinite;
+     transform/opacity only, so it stays light on the phone.
+     v6.3.11: inline-flex so transform always applies, and NO
+     prefers-reduced-motion kill — the user's phone reports
+     reduced motion (MIUI Remove animations), which froze the
+     badge completely in his v6.3.10 video. He explicitly wants
+     this badge moving, so the animation runs regardless. */
+  display: inline-flex; align-items: center; justify-content: center;
+  position: relative; overflow: hidden;
+  animation: pill-online-bounce 1.1s ease-in-out infinite !important;
   will-change: transform;
 }
 .pill-online::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit;
   background: #fff; opacity: 0; pointer-events: none;
-  animation: pill-online-glow 1.1s ease-in-out infinite;
+  animation: pill-online-glow 1.1s ease-in-out infinite !important;
 }
 @keyframes pill-online-bounce {
   0%, 100% { transform: translateY(0); }
@@ -925,9 +931,6 @@ h2.sec-expired { color: #fff; background: var(--red); }
 @keyframes pill-online-glow {
   0%, 100% { opacity: 0; }
   50% { opacity: .35; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .pill-online, .pill-online::after { animation: none; }
 }
 .pill-offline {
   font-size: 12px; font-weight: 800; padding: 3px 10px; border-radius: 12px;
