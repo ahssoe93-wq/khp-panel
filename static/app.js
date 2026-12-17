@@ -1314,23 +1314,33 @@ function bindClientListTap() {
     toggleCardCollapse(null, info.serverId, info.name, info.proto);
   });
 }
-/* v6.3.05 (items 2+3): SWIPE gestures, one finger RIGHT -> LEFT.
-   On a key card: copy the key (Outline/both = Outline link at
-   once; Vless one link = copy it; Vless two links = chooser
-   popup, tap Vless-W / Vless-X to copy). Anywhere else: Back —
-   the exact onSystemBack step (C -> B -> A). A mostly-vertical
-   move is a scroll and never fires; a swipe starting on a
-   button / input / link / checkbox / move picker never fires,
-   so Show, checkbox and every button keep working; the click
-   after a fired swipe is swallowed so nothing double-fires. */
+/* v6.3.07: SWIPE gestures, one finger, FAST.
+   RIGHT -> LEFT anywhere (key card too): Back — the exact
+   onSystemBack step (A -> B, Back B -> A).
+   LEFT -> RIGHT on a key card: copy the key (Outline at once;
+   Vless one link = copy it; Vless two links = chooser popup,
+   tap Vless-W / Vless-X to copy). Copy toast names the key:
+   "<Name>'s Outline Copied" / "<Name>'s Vless Copied" (name
+   root, no __date). The gesture fires the moment the finger
+   crosses 36px horizontally — no waiting for touchend — and
+   the card follows the finger 1:1 (translate3d, transition
+   off while dragging) then snaps back, so it feels instant
+   and adds no load. A mostly-vertical move is a scroll and
+   never fires; a swipe starting on an input / select /
+   textarea / move picker never fires; the click after a
+   fired swipe is swallowed so Show/buttons never double-fire. */
 let SWIPE_SUPPRESS_CLICK_UNTIL = 0;
+function copiedToast(name, kind) {
+  const root = String(name || '').split('__')[0] || String(name || '');
+  return root + "'s " + kind + ' Copied';
+}
 async function swipeCopyKey(card) {
   const info = cardFromTap(card);
   const rec = findClientForTap(info);
   const gb = rec && rec.limit ? Math.round(rec.limit / 1073741824) : 0;
   if (info.proto !== 'vless') {
     await copyLink(info.serverId, info.name, {disabled: false},
-      'outline', gb);
+      'outline', gb, copiedToast(info.name, 'Outline'));
     return;
   }
   try {
@@ -1344,29 +1354,31 @@ async function swipeCopyKey(card) {
       if (k !== 'ws' && k !== 'xhttp' && k !== 'primary' &&
           links[k] && all.indexOf(links[k]) < 0) all.push(links[k]);
     });
+    const msg = copiedToast(info.name, 'Vless');
+    const msgJs = esc(JSON.stringify(msg));
     if (ws && xh) {
       const n = esc(info.name).replace(/'/g, "\\'");
-      openActionModal('Vless — ' + info.name,
+      openActionModal('Vless \u2014 ' + info.name,
         '<button class="btn block" onclick="copyVlessLink(' +
         info.serverId + ', \'' + n + '\', \'ws\', this, ' + gb +
-        ');closeActionModal()">Copy Vless-W</button>' +
+        ', ' + msgJs + ');closeActionModal()">Copy Vless-W</button>' +
         '<div style="height:10px"></div>' +
         '<button class="btn block" onclick="copyVlessLink(' +
         info.serverId + ', \'' + n + '\', \'xhttp\', this, ' + gb +
-        ');closeActionModal()">Copy Vless-X</button>' +
+        ', ' + msgJs + ');closeActionModal()">Copy Vless-X</button>' +
         '<div style="height:10px"></div>' +
         '<button class="btn ghost block" ' +
         'onclick="closeActionModal()">Cancel</button>');
     } else if (all.length === 1) {
       await copyText(withGbFragment(all[0], info.serverId,
-        info.name, gb), 'Vless link copied');
+        info.name, gb), msg);
     } else if (all.length > 1) {
       const n = esc(info.name).replace(/'/g, "\\'");
-      openActionModal('Vless — ' + info.name,
+      openActionModal('Vless \u2014 ' + info.name,
         all.map((l, i) =>
           '<button class="btn block" onclick="copyText(\'' +
           esc(withGbFragment(l, info.serverId, info.name, gb)) +
-          '\', \'Vless link copied\');closeActionModal()">' +
+          '\', ' + msgJs + ');closeActionModal()">' +
           'Copy Vless ' + (i + 1) + '</button>').join(
           '<div style="height:10px"></div>') +
         '<div style="height:10px"></div>' +
@@ -1389,48 +1401,62 @@ function swipeBackStep() {
 function bindSwipeGestures() {
   if (bindSwipeGestures._bound) return;
   bindSwipeGestures._bound = true;
-  let sx = null, sy = null, st0 = 0, card = null, dead = false;
+  let sx = null, sy = null, card = null, dead = false, fired = false;
+  function snapBack(c) {
+    if (!c) return;
+    c.style.transition = 'transform .18s ease';
+    c.style.transform = '';
+    setTimeout(function () {
+      c.style.transition = ''; c.style.willChange = '';
+    }, 200);
+  }
   document.addEventListener('touchstart', function (ev) {
-    sx = sy = null; card = null; dead = false;
+    sx = sy = null; card = null; dead = false; fired = false;
     if (!LOGGED_IN) return;
     if (!ev.touches || ev.touches.length !== 1) return;
     const t = ev.target;
     if (!t || !t.closest) return;
     if (t.closest('input, select, textarea, .move-picker')) return;
     card = t.closest('.card.client');
-    if (card && t.closest('button, a')) { card = null; return; }
-    if (!card && t.closest('input, select, textarea')) return;
     sx = ev.touches[0].clientX; sy = ev.touches[0].clientY;
-    st0 = Date.now();
+    if (card) {
+      card.style.transition = 'none';
+      card.style.willChange = 'transform';
+    }
   }, {passive: true});
   document.addEventListener('touchmove', function (ev) {
-    if (sx === null || !ev.touches || ev.touches.length !== 1) return;
+    if (sx === null || fired || !ev.touches ||
+        ev.touches.length !== 1) return;
     const dx = ev.touches[0].clientX - sx;
     const dy = ev.touches[0].clientY - sy;
-    if (Math.abs(dy) > 40 && Math.abs(dy) > Math.abs(dx)) {
+    if (Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
       dead = true; // a scroll, never a swipe
-      if (card) card.style.transform = '';
+      snapBack(card); card = null; sx = sy = null;
       if (typeof stopBackBLanding === 'function') stopBackBLanding();
       return;
     }
-    if (card && !dead && dx < 0)
-      card.style.transform = 'translateX(' + Math.max(dx / 3, -60) + 'px)';
+    if (dead) return;
+    if (card)
+      card.style.transform = 'translate3d(' +
+        Math.max(-120, Math.min(120, dx)) + 'px,0,0)';
+    // Fire the instant the finger crosses 36px horizontally —
+    // no waiting for the finger to lift.
+    if (Math.abs(dx) >= 36 && Math.abs(dy) < 36 &&
+        Math.abs(dx) > Math.abs(dy) * 1.6) {
+      fired = true;
+      SWIPE_SUPPRESS_CLICK_UNTIL = Date.now() + 500;
+      const c = card;
+      snapBack(c);
+      if (dx < 0) swipeBackStep();       // R -> L: Back anywhere
+      else if (c) swipeCopyKey(c);       // L -> R on card: Copy
+    }
   }, {passive: true});
-  document.addEventListener('touchend', function (ev) {
-    if (sx === null) return;
-    const t = ev.changedTouches && ev.changedTouches[0];
-    const dx = t ? t.clientX - sx : 0;
-    const dy = t ? t.clientY - sy : 0;
-    const c = card;
-    sx = sy = null; card = null;
-    if (c) c.style.transform = '';
-    if (dead || Date.now() - st0 > 900) return;
-    if (dx > -60 || Math.abs(dy) > 50 ||
-        Math.abs(dx) < Math.abs(dy) * 1.5) return;
-    SWIPE_SUPPRESS_CLICK_UNTIL = Date.now() + 500;
-    if (c) swipeCopyKey(c);
-    else swipeBackStep();
-  }, {passive: true});
+  function endSwipe() {
+    if (card && !fired) snapBack(card);
+    sx = sy = null; card = null; dead = false; fired = false;
+  }
+  document.addEventListener('touchend', endSwipe, {passive: true});
+  document.addEventListener('touchcancel', endSwipe, {passive: true});
   document.addEventListener('click', function (ev) {
     if (Date.now() < SWIPE_SUPPRESS_CLICK_UNTIL) {
       ev.preventDefault(); ev.stopPropagation();
@@ -10094,27 +10120,27 @@ function withGbFragment(link, serverId, name, gb) {
   const frag = keyFragment(name, resolveGbInt(serverId, name, gb));
   return String(link).split('#')[0] + '#' + encodeURIComponent(frag);
 }
-async function copyLink(serverId, name, btn, proto, gb) {
+async function copyLink(serverId, name, btn, proto, gb, msg) {
   btn.disabled = true;
   try {
     if (proto === 'vless') {
       // vless: copy the WS link (primary); the XHTTP link is on the key card.
       const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
-      await copyText(withGbFragment(j.links.ws || j.link, serverId, name, gb), 'WS link copied');
+      await copyText(withGbFragment(j.links.ws || j.link, serverId, name, gb), msg || 'WS link copied');
     } else {
       const j = await api('/api/server/' + serverId + '/link/' + encodeURIComponent(name));
-      await copyText(withGbFragment(j.link, serverId, name, gb), 'Link copied');
+      await copyText(withGbFragment(j.link, serverId, name, gb), msg || 'Link copied');
     }
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false;
 }
-async function copyVlessLink(serverId, name, which, btn, gb) {
+async function copyVlessLink(serverId, name, which, btn, gb, msg) {
   btn.disabled = true;
   try {
     const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
     const link = j.links[which];
     if (!link) throw new Error('no ' + which.toUpperCase() + ' link on this server');
-    await copyText(withGbFragment(link, serverId, name, gb), which.toUpperCase() + ' link copied');
+    await copyText(withGbFragment(link, serverId, name, gb), msg || (which.toUpperCase() + ' link copied'));
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false;
 }
