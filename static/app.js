@@ -100,6 +100,66 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+/* v6.3.15 item 16: pagination — 20 per page, EVERY list, exactly
+   the approved sample (Showing 1-20 of 106 keys, < 1 2 3 > with
+   the current page lime). One helper for all lists; page state
+   per list key, kept across re-renders. */
+const PAGER_SIZE = 20;
+let PAGER = {};
+function pagerPage(key, total) {
+  const pages = Math.max(1, Math.ceil((total || 0) / PAGER_SIZE));
+  let p = PAGER[key] || 1;
+  if (p > pages) p = pages;
+  if (p < 1) p = 1;
+  PAGER[key] = p;
+  return p;
+}
+function pagerSlice(key, rows) {
+  const total = rows.length;
+  const page = pagerPage(key, total);
+  const start = (page - 1) * PAGER_SIZE;
+  return {rows: rows.slice(start, start + PAGER_SIZE),
+          page: page, start: start, total: total};
+}
+function pagerHtml(key, total) {
+  if (!total || total <= PAGER_SIZE) return '';
+  const page = pagerPage(key, total);
+  const pages = Math.ceil(total / PAGER_SIZE);
+  const start = (page - 1) * PAGER_SIZE + 1;
+  const end = Math.min(total, page * PAGER_SIZE);
+  const k = esc(key).replace(/'/g, "\\'");
+  let nums = '';
+  // window of page numbers around the current page (sample shows
+  // every number when they fit; long lists keep first/last + window)
+  const show = new Set([1, pages, page - 1, page, page + 1]);
+  let prev = 0;
+  for (let i = 1; i <= pages; i++) {
+    if (pages > 7 && !show.has(i)) continue;
+    if (prev && i - prev > 1) nums += '<span class="pager-gap">…</span>';
+    nums += '<button type="button" class="pager-btn' +
+      (i === page ? ' sel' : '') + '" onclick="setPager(\'' + k +
+      '\', ' + i + ', event)">' + i + '</button>';
+    prev = i;
+  }
+  return '<div class="pager-wrap"><div class="pager-info">Showing ' +
+    start + '-' + end + ' of ' + total + ' keys</div>' +
+    '<div class="pager-row">' +
+    '<button type="button" class="pager-btn" ' +
+    (page <= 1 ? 'disabled ' : '') + 'onclick="setPager(\'' + k +
+    '\', ' + (page - 1) + ', event)">&lt;</button>' + nums +
+    '<button type="button" class="pager-btn" ' +
+    (page >= pages ? 'disabled ' : '') + 'onclick="setPager(\'' + k +
+    '\', ' + (page + 1) + ', event)">&gt;</button>' +
+    '</div></div>';
+}
+function setPager(key, page, ev) {
+  if (ev) ev.stopPropagation();
+  PAGER[key] = Math.max(1, page || 1);
+  if (key === 'clients') { renderClients(); return; }
+  if (key === 'search') { renderSearchResults(); return; }
+  renderServers();
+}
+
 /* v6.1.18: Dark/Light mode — dark is the default (no data-theme
    attribute on <html>); light sets html[data-theme="light"]. The
    choice persists per device in localStorage ('khp_theme'). An
@@ -543,6 +603,13 @@ try {
 // a fake number. Refreshed with the overview every 60s.
 let OV_PER_SERVER_ONLINE = null;
 let OV_PER_SERVER_ACTIVE = null; // v6.3.14 item 8
+try { // v6.3.15 fix B: last-known active counts survive a
+  // server-page trip, so Back-return never blanks them while
+  // the overview scan is still in flight.
+  const _ac = JSON.parse(localStorage.getItem(
+    'khp_active_counts_' + BODY_USER) || 'null');
+  if (_ac && typeof _ac === 'object') OV_PER_SERVER_ACTIVE = _ac;
+} catch (e) {}
 // v6.2.2: TODAY'S SALES (renamed from "TODAY'S SALES VPS" in v6.2.3)
 // — the reseller's picks for today (Asia/Yangon date, from
 // /api/today-sales). SALES is the pick list; applySalesToServers()
@@ -1529,6 +1596,111 @@ async function refreshDashboardFab(btn) {
   if (b && b.classList) b.classList.remove('spinning');
   DASH_FAB_REFRESHING = false;
 }
+
+/* v6.3.15 items 6+7: scroll arrows. Key list (server page): a
+   thick black Up arrow in a yellow circle above the lime
+   refresh, appears ONLY after scrolling down, tap = smooth top.
+   Dashboard: ONE fixed spot (same place), direction flips —
+   at top a Down arrow (tap = down to MY SERVERS), scrolled
+   down an Up arrow (tap = top). */
+function scrollArrowBtn(id) {
+  let b = document.getElementById(id);
+  if (b) return b;
+  b = document.createElement('button');
+  b.type = 'button';
+  b.id = id;
+  b.className = 'scroll-arrow';
+  b.setAttribute('aria-label', 'Scroll');
+  b.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+    '<path d="M12 3 L21 13 L15.5 13 L15.5 21 L8.5 21 L8.5 13 ' +
+    'L3 13 Z" fill="#111827"/></svg>';
+  document.body.appendChild(b);
+  return b;
+}
+function bindScrollArrows() {
+  const onServer = !!document.getElementById('client-list');
+  const onDash = !!document.getElementById('server-list');
+  if (!onServer && !onDash) return;
+  const b = scrollArrowBtn(onServer ? 'key-up-arrow' : 'dash-arrow');
+  const update = () => {
+    const y = window.scrollY || 0;
+    if (onServer) {
+      b.style.display = y > 400 ? '' : 'none';
+      b.classList.remove('down');
+    } else {
+      b.style.display = '';
+      b.classList.toggle('down', y <= 400);
+    }
+  };
+  if (!b._bound) {
+    b._bound = true;
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (b.classList.contains('down')) {
+        // dashboard at top: go down to MY SERVERS
+        if (!scrollServersCardIntoView(null))
+          window.scrollBy({top: window.innerHeight, behavior: 'smooth'});
+      } else {
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      }
+    });
+    window.addEventListener('scroll', update, {passive: true});
+  }
+  update();
+}
+/* v6.3.15 item 13: long-press on EMPTY space -> MY SERVERS.
+   No double-tap (mixes with 1-tap Show/Hide), no circle
+   (mixes with scroll). Fires only when the press starts on a
+   non-interactive area and the finger stays still ~600ms. */
+function bindLongPressMyServers() {
+  if (window._khpLongPressBound) return;
+  window._khpLongPressBound = true;
+  let timer = null, sx = 0, sy = 0;
+  const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  document.addEventListener('touchstart', (ev) => {
+    cancel();
+    const t = ev.target;
+    if (!t || !ev.touches || ev.touches.length !== 1) return;
+    if (t.closest && t.closest('button, a, input, select, textarea, ' +
+        'label, .card, .servers-row, .sec-head, .sold-row, .rem-row, ' +
+        '.stat, .modal, .pager-btn, .findbox, header, nav, .chip-btn'))
+      return;
+    sx = ev.touches[0].clientX; sy = ev.touches[0].clientY;
+    timer = setTimeout(() => {
+      timer = null;
+      goMyServers();
+    }, 600);
+  }, {passive: true});
+  document.addEventListener('touchmove', (ev) => {
+    if (!timer || !ev.touches || !ev.touches.length) return;
+    if (Math.abs(ev.touches[0].clientX - sx) > 12 ||
+        Math.abs(ev.touches[0].clientY - sy) > 12) cancel();
+  }, {passive: true});
+  document.addEventListener('touchend', cancel, {passive: true});
+  document.addEventListener('touchcancel', cancel, {passive: true});
+}
+function goMyServers() {
+  // On the dashboard: open MY SERVERS card + scroll to it.
+  // Elsewhere: go to the dashboard with the card open.
+  if (document.getElementById('server-list')) {
+    try {
+      const key = IS_ADMIN ? 'owner:admin' : 'own';
+      if (IS_ADMIN && !EXPANDED.has('owner:admin')) {
+        EXPANDED.add('owner:admin');
+      }
+      localStorage.setItem('khp_servers_' + BODY_USER + '_open', key);
+      renderServers();
+      scrollServersCardIntoView(key);
+    } catch (e) {}
+    return;
+  }
+  try {
+    sessionStorage.setItem('khp_servers_open',
+      IS_ADMIN ? 'owner:admin' : 'own');
+  } catch (e) {}
+  goTab('/dashboard');
+}
+
 function bindFloatingRefresh() {
   if (document.getElementById('float-refresh')) return;
   const b = document.createElement('button');
@@ -1572,7 +1744,11 @@ function applyOverview(j, opts) {
   if (j.sold_by_owner) { SOLD_BY_OWNER = j.sold_by_owner; SOLD_BY_OWNER_LOADED = true; }
   // v6.1.4: per-server online counts (same scan as the strip).
   if (j.per_server_online) OV_PER_SERVER_ONLINE = j.per_server_online;
-  if (j.per_server_active) OV_PER_SERVER_ACTIVE = j.per_server_active;
+  if (j.per_server_active) {
+    OV_PER_SERVER_ACTIVE = j.per_server_active;
+    try { localStorage.setItem('khp_active_counts_' + BODY_USER,
+      JSON.stringify(OV_PER_SERVER_ACTIVE)); } catch (e) {}
+  }
   // v6.2.25 (W4, q/m): admin-dashboard additions ride this payload.
   if (j.over90) OV_OVER90 = j.over90;
   if (j.resellers_online) OV_RESELLERS_ONLINE = j.resellers_online;
@@ -2985,6 +3161,7 @@ function fitSummaryTotalChips() {
 }
 function initDashboard() {
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
+  bindScrollArrows(); bindLongPressMyServers(); // v6.3.15 items 7+13
   loadDashboard();
   bindDashPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   DASH_TIMER = setInterval(refreshDashboardQuiet, 60000);
@@ -5399,6 +5576,7 @@ function renderServers() {
   // identical markup every 60s is what made the list visibly flicker.
   if (lastServersHtml !== html) { el.innerHTML = html; lastServersHtml = html; }
   fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
+  try { bindScrollArrows(); bindLongPressMyServers(); } catch (e) {}
 }
 /* v6.1.1: admin owner grouping — nested drill-down.
    MY SERVERS (his 12) expanded by default; OTHERS' (the 42 reseller
@@ -5739,7 +5917,7 @@ function secCollapsed(owner, which) {
   }
   return SEC_COLLAPSED[k];
 }
-function toggleOwnerSection(owner, which) {
+async function toggleOwnerSection(owner, which) {
   // v6.2.29 (W2, item 9): accordion everywhere — opening a section
   // closes every other dashboard section first.
   const k = secKey(owner, which);
@@ -5749,6 +5927,11 @@ function toggleOwnerSection(owner, which) {
   SEC_COLLAPSED[k] = v;
   localStorage.setItem('khp_sec_' + BODY_USER + '_' + owner + '_' + which + '_collapsed', v ? '1' : '0');
   renderServers();
+  // v6.3.15 item 16: pagination needs the whole list in hand.
+  if (!wasOpen) {
+    await ensureFullSecList(owner, which);
+    renderServers();
+  }
 }
 async function toggleOwnerSectionAll(owner, which, showAll) {
   const k = secKey(owner, which);
@@ -5855,14 +6038,12 @@ function secBodyHtml(owner, which, list, total) {
   if (!list.length) {
     return '<div class="empty">' + m.empty + '</div>';
   }
-  const all = SEC_ALL.has(secKey(owner, which));
-  // v6.2.34 (W2, item 3): "all" only counts when the full list is
-  // actually in hand — after a fresh overview drops the cache, an
-  // expanded section falls back to its 5-row preview + "See all".
-  // The button gates on the TRUE total, never the list length (the
-  // preview is only 5 rows now, so list.length > 5 is never true).
-  const showingAll = all && (secKey(owner, which) in SEC_FULL);
-  const shown = showingAll ? list : list.slice(0, 5);
+  // v6.3.15 item 16: 20 per page like every list. The full
+  // list is fetched on open (toggleOwnerSection); until it
+  // lands the 5-row preview shows with a loading note.
+  const pkey = 'sec:' + owner + ':' + which;
+  const pg = pagerSlice(pkey, list);
+  const shown = pg.rows;
   let body = '';
   // v6.1.2: bulk delete on EXPIRED sections only — Select all +
   // Delete selected above the rows, checkboxes on the rows. Expiring
@@ -5873,13 +6054,12 @@ function secBodyHtml(owner, which, list, total) {
   // rows. Expired / Low keys never get a renew bar.
   if (which === 'exp3' && !VIEW_AS) body += renSelBarHtml(owner, list, total);
   body += shown.map(m.row).join('');
-  if (!showingAll && total > 5) {
-    body += '<button class="see-all" onclick="toggleOwnerSectionAll(\'' + esc(owner) + '\', \'' + which + '\', true)">See all ' + total + ' →</button>';
-  } else if (showingAll && total > 5) {
-    body += '<button class="see-all" onclick="toggleOwnerSectionAll(\'' + esc(owner) + '\', \'' + which + '\', false)">Show less ↑</button>';
-  }
-  if (showingAll && list.length < total) {
-    body += '<div class="muted small" style="text-align:center;padding:6px 0">Showing ' + list.length + ' of ' + total + '</div>';
+  body += pagerHtml(pkey, list.length);
+  if (list.length < total) {
+    body += '<div class="muted small" style="text-align:center;padding:6px 0">' +
+      (secKey(owner, which) in SEC_FULL
+        ? 'Showing ' + list.length + ' of ' + total
+        : 'Loading…') + '</div>';
   }
   return body;
 }
@@ -5938,8 +6118,9 @@ function reminderRowHtml(owner, x, marked) {
   const done = marked.has(x.name);
   const n = esc(x.name).replace(/'/g, "\\'");
   const dp = (x.expiry_date || '').split('-');
+  // v6.3.15 fix C: red date on TWO lines in the card.
   const dlabel = dp.length === 3
-    ? parseInt(dp[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037 \u100a 12:00' : ''; // v6.3.14 item 15
+    ? parseInt(dp[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037<br>\u100a ( 12:00 )' : '';
   const srv = x.server_id
     ? '<span class="rem-server tappable" onclick="goSoldKey(' +
       x.server_id + ', \'' + n + '\', event)">' +
@@ -5954,7 +6135,7 @@ function reminderRowHtml(owner, x, marked) {
     '\', this.checked, this)">' +
     '<span class="rem-main"><span class="rem-line1">' +
     '<span class="rem-name">' + esc(x.name) + '</span>' +
-    '<span class="rem-date">' + esc(dlabel) + '</span></span>' +
+    '<span class="rem-date">' + dlabel + '</span></span>' +
     srv + '</span></div>';
 }
 function toggleReminderPast(owner, date) {
@@ -5983,12 +6164,15 @@ function reminderBoxHtml(owner) {
   const dlabel = dparts.length === 3
     ? parseInt(dparts[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037' : '';
   html += '<div class="rem-list">' +
-    '<div class="rem-sub">' + esc(dlabel) + ' \u100a 12:00 \u2014 ' + total + ' \u101a\u1031\u102c\u1000\u103a</div>'; // v6.3.14 item 15
+    // v6.3.15 fix C: his exact header wording.
+    '<div class="rem-sub">' + esc(dlabel) + ' - \u100a (12:00) \u1014\u102c\u101b\u102e \u101e\u1000\u103a\u1010\u1019\u103a\u1038\u1000\u102f\u1014\u103a\u1019\u101a\u1037\u101e\u1030 = ' + total + ' \u101a\u1031\u102c\u1000\u103a</div>';
   if (!total) {
     html += '<div class="empty">\u1012\u102e\u1014\u1031\u1037 Reminder \u1015\u102d\u102f\u1037\u101b\u1014\u103a \u1019\u101b\u103e\u102d\u1018\u1030\u1038</div>';
   } else {
-    html += (r.rows || []).map(x =>
-      reminderRowHtml(owner, x, marked)).join('');
+    const rpg = pagerSlice('rem:' + owner, r.rows || []);
+    html += rpg.rows.map(x =>
+      reminderRowHtml(owner, x, marked)).join('') +
+      pagerHtml('rem:' + owner, (r.rows || []).length);
   }
   html += '<div class="rem-tomorrow">\u1019\u1014\u1000\u103a\u1016\u103c\u1014\u103a Reminder ' +
     (r.tomorrow || 0) + ' \u101a\u1031\u102c\u1000\u103a</div>';
@@ -6011,8 +6195,11 @@ function reminderBoxHtml(owner) {
           ' key' + (g.total === 1 ? '' : 's') + '</span>' +
           '<span class="sold-chev">' + (open ? '\u2304' : '\u203a') +
           '</span></div>' +
-          (open ? (g.rows || []).map(x =>
-            reminderRowHtml(owner, x, gmarked)).join('') : '');
+          (open ? pagerSlice('rempast:' + owner + ':' + g.date,
+              g.rows || []).rows.map(x =>
+              reminderRowHtml(owner, x, gmarked)).join('') +
+            pagerHtml('rempast:' + owner + ':' + g.date,
+              (g.rows || []).length) : '');
       }).join('');
   }
   return html + '</div>';
@@ -6738,15 +6925,10 @@ function closeAllDashboardSectionsExcept(kind, key) {
       } catch (e) {}
     });
   } catch (e) {}
-  try {
-    dashboardOwners().forEach(o => {
-      if (!(kind === 'sales' && key === o)) {
-        try {
-          localStorage.setItem('khp_sales_' + BODY_USER + '_' + o + '_collapsed', '1');
-        } catch (e) {}
-      }
-    });
-  } catch (e) {}
+  // v6.3.15 item 9: the SALE box is NEVER closed by the
+  // accordion — opening MY SERVERS (or anything else) must not
+  // cover/hide the SALE servers, his main work place. Only its
+  // own tap toggles it.
   try {
     dashboardOwners().forEach(o => {
       if (!(kind === 'moved' && key === o)) {
@@ -7023,7 +7205,8 @@ function channelSoldBoxHtml(owner) {
     } else {
       inner = '<div class="sold-label">' + (isToday ? "Today's buyers"
           : fmtSoldDate(viewIso) + ' buyers') + '</div>' +
-        buyers.map(soldBuyerRowHtml).join('') +
+        pagerSlice('sold:' + owner, buyers).rows.map(soldBuyerRowHtml).join('') +
+        pagerHtml('sold:' + owner, buyers.length) +
         (total > buyers.length
           ? '<div class="sold-more">+ ' + (total - buyers.length) + ' more buyers ' +
             (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
@@ -7880,8 +8063,10 @@ function movedListHtml(day, hist, viewIso, isToday, ctxKey, ctxOwner) {
   } else {
     inner = '<div class="sold-label">' + (isToday ? "Today's moved keys"
         : fmtSoldDate(viewIso) + ' moved keys') + '</div>' +
-      rows.map((r, idx) => movedRowHtml(r, idx,
+      pagerSlice('moved:' + ctxKey, rows).rows.map((r, idx) =>
+        movedRowHtml(r, idx,
         isToday ? 'Today' : fmtSoldDate(viewIso))).join('') +
+      pagerHtml('moved:' + ctxKey, rows.length) +
       ((day.total || 0) > rows.length
         ? '<div class="sold-more">+ ' + ((day.total || 0) - rows.length) + ' more moved keys ' +
           (isToday ? 'today' : 'on ' + fmtSoldDate(viewIso)) + '</div>'
@@ -8020,7 +8205,7 @@ function creditIssuedText(r) {
   }
   return iso ? String(iso) : '';
 }
-function creditListHtml(rows) {
+function creditListHtml(rows, pkey) {
   if (!rows.length) {
     return '<div class="sold-list credit-list"><div class="sold-empty">No pending credit — nothing owed.</div></div>';
   }
@@ -8035,7 +8220,9 @@ function creditListHtml(rows) {
   // tap can never pay). Colours exactly as the approved
   // sample: server-months-money cyan, date yellow, Paid lime
   // (style.css .credit-sub/.credit-when/.credit-paid).
-  const inner = rows.map((r, i) => {
+  const cpg = pagerSlice(pkey || 'credit', rows);
+  const inner = cpg.rows.map((r, i0) => {
+    const i = cpg.start + i0;
     const n = esc(r.name || '').replace(/'/g, "\\'");
     const wait = r.days_waiting == null ? ''
       : r.days_waiting === 0 ? 'today'
@@ -8059,7 +8246,8 @@ function creditListHtml(rows) {
       r.server_id + ', \'' + n + '\', this)">Paid</button></span>') +
       '</span></div>';
   }).join('');
-  return '<div class="sold-list credit-list">' + inner + '</div>';
+  return '<div class="sold-list credit-list">' + inner +
+    pagerHtml(pkey || 'credit', rows.length) + '</div>';
 }
 function creditBoxHtml(owner, total) {
   // Purple CREDIT bar, right after TODAY'S SALES. ALWAYS visible,
@@ -8097,7 +8285,7 @@ function creditBoxHtml(owner, total) {
   if (open) {
     html += loading
       ? '<div class="sold-list credit-list"><div class="sold-empty">Loading…</div></div>'
-      : creditListHtml(rows);
+      : creditListHtml(rows, 'credit:' + key);
   }
   return html + '</div>';
 }
@@ -8182,7 +8370,9 @@ function checkKeysListHtml(rows, boxOwner, total) {
   // reseller, incl. WWW's SBH view) — admin and TOTAL keep it.
   const ownDash = !total && !IS_ADMIN &&
     (VIEW_AS || BODY_USER) === boxOwner;
-  const inner = rows.map((r, i) => {
+  const kpg = pagerSlice('check:' + (total ? 'total' : boxOwner), rows);
+  const inner = kpg.rows.map((r, i0) => {
+    const i = kpg.start + i0;
     const n = esc(r.key).replace(/'/g, "\\'");
     const showOwner = !(ownDash && r.owner === boxOwner);
     return '<div class="sold-row check-row tappable" data-check-server="' + r.server_id + '" data-check-key="' + esc(r.key) + '" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
@@ -8200,6 +8390,7 @@ function checkKeysListHtml(rows, boxOwner, total) {
       '</span></span></div>';
   }).join('');
   return '<div class="sold-list check-list">' + inner +
+    pagerHtml('check:' + (total ? 'total' : boxOwner), rows.length) +
     '<div class="check-hint">Tap a row to open the key on its server page.</div></div>';
 }
 async function markCheckChecked(serverId, name, btn) {
@@ -8870,7 +9061,7 @@ function renderSearchResults() {
       ? '<div class="spin">Searching all servers…</div>' : '';
     return;
   }
-  el.innerHTML = LAST_SEARCH.map(c => {
+  el.innerHTML = pagerSlice('search', LAST_SEARCH).rows.map(c => {
       const n = esc(c.name).replace(/'/g, "\\'");
       const proto = c.protocol || 'outline';
       return '<div class="card client' + frameClass(c) + '" data-server="' + c.server_id + '" data-name="' + esc(c.name) +
@@ -8900,6 +9091,7 @@ function renderSearchResults() {
     }).join('') +
     // v6.2.85: cached hits are on screen while the live pass
     // finishes — say so, never present a partial list as final.
+    pagerHtml('search', LAST_SEARCH.length) +
     (SEARCH_PENDING
       ? '<div class="spin">Searching all servers…</div>' : '');
   fitKeyNames(el); // v6.2.12: key names shrink to fit, never "…"
@@ -8930,6 +9122,7 @@ async function globalSearch() {
   // complete result. Sequence guard: a stale answer for an older
   // query never overwrites a newer one.
   const seq = ++SEARCH_SEQ;
+  PAGER['search'] = 1;
   SEARCH_PENDING = true;
   let liveDone = false;
   el.innerHTML = '<div class="spin">Searching all servers…</div>';
@@ -8980,6 +9173,7 @@ function resetListToNewest() {
   SORT_BY = 'newest';
   FILTER_BY = 'all';
   SHOWN = PAGE_SIZE;
+  PAGER['clients'] = 1;
   clearHighlight();
   PASTED_MATCH = null; // v6.2.25 (item i): drop any pasted-link match
   const f = document.getElementById('client-filter');
@@ -9523,6 +9717,12 @@ function stampClientCounts() {
   if (ca) ca.textContent = ALL_CLIENTS.length;
   const ss = document.getElementById('srv-status');
   if (ss) ss.textContent = (TOTAL_CLIENTS || ALL_CLIENTS.length) + ' clients';
+  const sa = document.getElementById('srv-active');
+  if (sa) {
+    const n = ALL_CLIENTS.filter(c => c.status === 'active').length;
+    sa.textContent = 'Active ' + n + ' keys';
+    sa.style.display = '';
+  }
 }
 function applyClientsPayload(j) {
   ALL_CLIENTS = j.clients;
@@ -9545,6 +9745,7 @@ async function loadServerPage() {
   bindServerPtr(); // v6.2.20 (item e): pull-to-refresh, in place
   bindClientListTap(); // v6.2.49 (items 3 + 8): instant 1-tap Show/Hide
   bindFloatingRefresh(); // v6.2.49 (item 8): lime refresh button
+  bindScrollArrows(); bindLongPressMyServers(); // v6.3.15 items 6+13
   // v6.2.60 (item 2): the Actual price pre-fill is GONE — a
   // Preset pick leaves ALL custom fields empty (blank = the
   // preset's values, see submitAddKey). No listener refills the
@@ -9857,6 +10058,7 @@ let PASTED_MATCH_SEQ = 0;
 async function onClientFilterInput() {
   clearHighlight();
   SHOWN = PAGE_SIZE;
+  PAGER['clients'] = 1;
   const inp = document.getElementById('client-filter');
   const raw = (inp ? inp.value : '').trim();
   const low = raw.toLowerCase();
@@ -10066,7 +10268,7 @@ function clientCardHtml(c) {
       '<div class="cc-status">' + statusHtml + '</div>' +
       '<div class="cc-gb">' + gbHtml + '</div>' +
       '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
-      '<div class="cc-exp muted small tappable" onclick="showCreatedTime(' + (c.created_exact || 0) + ', \'' + (c.server_type || '') + '\', event)">exp ' + esc(c.expiry_h) + '</div>' +
+      '<div class="cc-exp muted small"><span class="date-tap" onclick="showCreatedTime(' + (c.created_exact || 0) + ', \'' + (c.server_type || '') + '\', event)">exp ' + esc(c.expiry_h) + '</span></div>' +
       '<div class="cc-life">' + lifeHtml + '</div>' +
       warnHtml + graceCountdownHtml(c) +
       '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
@@ -10084,7 +10286,7 @@ function clientCardHtml(c) {
     '<div class="cc-status">' + statusHtml + '</div>' +
     '<div class="cc-gb">' + gbHtml + '</div>' +
     '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
-    '<div class="cc-exp exp-big tappable" onclick="showCreatedTime(' + (c.created_exact || 0) + ', \'' + (c.server_type || '') + '\', event)">exp ' + esc(c.expiry_h) + '</div>' +
+    '<div class="cc-exp exp-big"><span class="date-tap" onclick="showCreatedTime(' + (c.created_exact || 0) + ', \'' + (c.server_type || '') + '\', event)">exp ' + esc(c.expiry_h) + '</span></div>' +
     '<div class="cc-life">' + lifeHtml + '</div>' +
     warnHtml + graceCountdownHtml(c) +
     '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
@@ -10135,16 +10337,17 @@ function renderClients() {
   // settings) — nothing to render, never crash on null.
   if (!el) return;
   const list = filteredClients();
-  // v6.2.29 (W3, item 1): if the searched key sits past the
-  // current page (SHOWN), widen the page to include it IN PLACE
-  // — never move it, never leave it below the fold to scroll to.
+  // v6.3.15 item 16: 20 keys per page (sample pager below).
+  // A searched key jumps to ITS page, in its original position.
   if (HIGHLIGHT_NAME && !HIGHLIGHT_SCROLLED) {
     const hi = list.findIndex(c => c.name === HIGHLIGHT_NAME);
-    if (hi >= SHOWN) SHOWN = hi + 1;
+    if (hi >= 0) PAGER['clients'] = Math.floor(hi / PAGER_SIZE) + 1;
   }
+  const pg = pagerSlice('clients', list);
+  SHOWN = pg.start + pg.rows.length;
   if (!list.length) { el.innerHTML = '<div class="empty">No keys found.</div>'; }
   else {
-    el.innerHTML = list.slice(0, SHOWN).map(clientCardHtml).join('');
+    el.innerHTML = pg.rows.map(clientCardHtml).join('');
   }
   // v6.2.29 (W3, item 1): the searched key's solid Violet card
   // scrolls into view once (it may sit far down its original
@@ -10161,18 +10364,22 @@ function renderClients() {
   updateClientListFooter(list);
   updateSelBar();
   fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
+  try { bindScrollArrows(); } catch (e) {}
   restoreMovePicker(); // v6.2.62 (W2, item 3): a quiet re-render must
   // not silently drop an open picker (with its armed row).
 }
 function updateClientListFooter(list) {
-  document.getElementById('page-info').textContent =
-    'Showing ' + Math.min(SHOWN, list.length) + ' of ' + list.length + ' keys' +
-    // v6.2.62 (item 1): the backend TOTAL beside the own count,
-    // only when other owners' keys exist on this backend.
-    ((typeof TOTAL_CLIENTS !== 'undefined' && typeof ALL_CLIENTS !== 'undefined' && TOTAL_CLIENTS > ALL_CLIENTS.length) ?
-      ' • ' + TOTAL_CLIENTS + ' total on server' : '');
-  document.getElementById('load-more').style.display =
-    (SHOWN < list.length) ? '' : 'none';
+  // v6.3.15 item 16: sample pager — Showing 1-20 of N keys +
+  // < 1 2 3 > (current page lime). Backend total note kept.
+  const info = document.getElementById('page-info');
+  const totalNote = ((typeof TOTAL_CLIENTS !== 'undefined' &&
+    typeof ALL_CLIENTS !== 'undefined' &&
+    TOTAL_CLIENTS > ALL_CLIENTS.length) ?
+    '<div class="pager-info">' + TOTAL_CLIENTS +
+    ' total on server</div>' : '');
+  info.innerHTML = pagerHtml('clients', list.length) + totalNote;
+  const lm = document.getElementById('load-more');
+  if (lm) lm.style.display = 'none';
 }
 /* v6.2.85: chunk append — Load more / scroll builds ONLY the next
    PAGE_SIZE cards and appends them; the rows already on screen
@@ -10180,32 +10387,15 @@ function updateClientListFooter(list) {
    Filter/sort/search still run over ALL_CLIENTS in
    filteredClients(), so counts and matches cover every key. */
 function loadMoreClients() {
-  const el = document.getElementById('client-list');
-  const list = filteredClients();
-  const from = SHOWN;
-  if (!el || from >= list.length || !el.querySelector('.card.client')) {
-    SHOWN += PAGE_SIZE; renderClients(); return;
-  }
-  SHOWN = Math.min(list.length, SHOWN + PAGE_SIZE);
-  el.insertAdjacentHTML('beforeend',
-    list.slice(from, SHOWN).map(clientCardHtml).join(''));
-  updateClientListFooter(list);
-  updateSelBar();
-  fitKeyNames(el);
-  restoreMovePicker();
+  // v6.3.15 item 16: pagination replaces Load-more/infinite.
+  PAGER['clients'] = (PAGER['clients'] || 1) + 1;
+  renderClients();
 }
 let LOAD_MORE_OBSERVER = null;
 function bindLoadMoreObserver() {
-  if (LOAD_MORE_OBSERVER || typeof IntersectionObserver === 'undefined') return;
-  const btn = document.getElementById('load-more');
-  if (!btn) return;
-  LOAD_MORE_OBSERVER = new IntersectionObserver(entries => {
-    if (entries.some(e => e.isIntersecting) &&
-        btn.style.display !== 'none') loadMoreClients();
-  }, {rootMargin: '400px'});
-  LOAD_MORE_OBSERVER.observe(btn);
+  // v6.3.15 item 16: no infinite scroll — pages only.
 }
-function filterClients() { SHOWN = PAGE_SIZE; renderClients(); }
+function filterClients() { SHOWN = PAGE_SIZE; PAGER['clients'] = 1; renderClients(); }
 /* v6.2.97 (item 10): every copied link's fragment carries the
    GB — #Name_200GB_D_M_YYYY. Name + date come from the REAL key
    name (strip its __D_M_YYYY suffix, re-add it after the GB);
@@ -11546,6 +11736,12 @@ function swapMain(url, data, push) {
   if (!document.getElementById('client-list')) {
     const fr = document.getElementById('float-refresh');
     if (fr) fr.remove();
+    const ka = document.getElementById('key-up-arrow');
+    if (ka) ka.remove();
+  }
+  if (!document.getElementById('server-list')) {
+    const da = document.getElementById('dash-arrow');
+    if (da) da.remove();
   }
   adminReorderDashboard(); // v6.2.38 (item C1): admin FIND A KEY above the summary bar
   if (data.populated) { // restore what the user had typed before the switch
