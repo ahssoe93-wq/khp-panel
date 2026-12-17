@@ -3471,3 +3471,21 @@ body[data-role="reseller"] main {
   padding: 10px 16px; }
 .btn.exp-keys-btn.sel { background: #7F1D1D;
   box-shadow: inset 0 0 0 3px #FCA5A5; }
+
+/* ---- v6.3.18 (7 fixes from his v6.3.17 phone-check) ---- */
+/* item 1: BACK only, centred in the thick blue arrow */
+.back-refresh-row .back-btn { padding-left: 36px; padding-right: 36px;
+  text-align: center; justify-content: center; white-space: nowrap; }
+/* item 2: server card font a bit smaller (still too big) */
+.srv-head-card #srv-name { font-size: 17px; line-height: 1.2; }
+.srv-active { font-size: 15px; }
+#srv-usage { font-size: 13px; }
+/* item 3: CREDIT '1D Waiting' in red */
+.credit-wait { color: #EF4444; font-weight: 800; }
+/* items 6+7: Show GOLD like the server-card Show, under the
+   Expired/Active badge on the right (badges column) */
+.card.client .exp-show-btn { background: #F59E0B; color: #1c1005;
+  border: 0; width: 84px; box-sizing: border-box; text-align: center;
+  padding: 7px 0; font-size: 13px; font-weight: 700;
+  border-radius: 999px; margin-top: 0; }
+.card.client .exp-show-btn:hover { background: #F59E0B; color: #1c1005; }
