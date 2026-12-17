@@ -3307,3 +3307,61 @@ html[data-theme="light"] .moved-day-num { color: #0b1220; }
 /* v6.3.14 items 4+5: Back return Box highlight */
 .return-highlight { outline: 4px solid #8B5CF6 !important; outline-offset: 2px; border-radius: 14px; }
 .cc-exp.tappable { cursor: pointer; }
+
+
+/* ---- v6.3.15 batch 2 + fixes ---- */
+/* item 16 pagination — exactly the approved sample */
+.pager-wrap { margin: 10px 0 4px; }
+.pager-info { color: #C7D2FE; font-weight: 700; font-size: 15px;
+  margin: 0 2px 8px; }
+.pager-row { display: flex; gap: 8px; flex-wrap: wrap;
+  align-items: center; }
+.pager-btn { min-width: 46px; height: 46px; padding: 0 10px;
+  border: 0; border-radius: 14px; background: #22356E;
+  color: #fff; font-size: 17px; font-weight: 800; cursor: pointer;
+  -webkit-tap-highlight-color: transparent; }
+.pager-btn.sel { background: #BFFF00; color: #000; }
+.pager-btn:disabled { opacity: .35; cursor: default; }
+.pager-gap { color: #C7D2FE; font-weight: 800; }
+/* items 6+7 scroll arrows — yellow circle, thick black arrow,
+   fixed spot above the lime refresh; .down flips direction */
+.scroll-arrow { position: fixed; right: 16px; bottom: 148px;
+  z-index: 30; width: 52px; height: 52px; border-radius: 50%;
+  border: 2px solid #fff; background: #FACC15; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 14px rgba(0,0,0,.45); padding: 0;
+  -webkit-tap-highlight-color: transparent; }
+.scroll-arrow svg { width: 30px; height: 30px; display: block;
+  transition: transform .2s ease; }
+.scroll-arrow.down svg { transform: rotate(180deg); }
+body.msg-open .scroll-arrow { display: none !important; }
+/* fix A: date tap target = the date text only */
+.date-tap { display: inline-block; cursor: pointer;
+  -webkit-tap-highlight-color: transparent; }
+.cc-exp.tappable { cursor: default; }
+/* fix C: REMINDER header green line + two-line red date */
+.rem-sub { color: #A3E635; font-size: 14px; font-weight: 700; }
+.rem-date { text-align: right; line-height: 1.35; }
+/* item 12: refresh arrow inner stroke thicker, shape unchanged */
+.float-refresh, .dash-float-refresh { font-weight: 900; }
+.float-refresh, .dash-refresh-glyph {
+  -webkit-text-stroke: 2px #111827; }
+/* item 11: Back / Back to Servers — filled arrow shape */
+.back-link .main-back-btn, .back-refresh-row .back-btn {
+  clip-path: polygon(0 50%, 26px 0, 26px 22%, 100% 22%,
+    100% 78%, 26px 78%, 26px 100%);
+  border-radius: 0; padding-left: 40px; padding-right: 22px;
+  min-height: 46px; }
+.back-refresh-row .back-btn { display: flex; align-items: center;
+  justify-content: center; }
+/* item 10: server header — thick frame, big name, Active line,
+   + Add Key green on the same line as Bulk/Export */
+.srv-head-card { border: 4px solid #00E676; border-radius: 20px; }
+.srv-head-card #srv-name { font-size: 26px; font-weight: 900;
+  line-height: 1.15; }
+.srv-active { color: #00E676; font-size: 20px; font-weight: 800;
+  margin-top: 10px; padding-top: 10px;
+  border-top: 1px solid var(--border); }
+#srv-usage { text-align: left; margin-top: 4px; font-size: 15px; }
+.btn.add-key-btn { background: #00C853; color: #052e16;
+  border: 0; font-weight: 800; }
