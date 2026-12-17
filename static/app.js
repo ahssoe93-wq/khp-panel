@@ -5632,7 +5632,8 @@ function renderServers() {
   // OTHERS' with one sub-group per reseller (channel name). Resellers
   // see their own servers as ONE SERVERS card (v6.2.51 item 7 — no
   // country accordion any more).
-  if (IS_ADMIN) { renderServersByOwner(el, list, f); return; }
+  if (IS_ADMIN) { renderServersByOwner(el, list, f);
+    applyReturnHighlight(); return; }
   // v6.2.51 (item 7): the reseller's own servers are ONE SERVERS
   // card (no country accordion any more) — same card as the
   // admin's MINE / channel cards, key 'own'.
@@ -5645,6 +5646,7 @@ function renderServers() {
   // identical markup every 60s is what made the list visibly flicker.
   if (lastServersHtml !== html) { el.innerHTML = html; lastServersHtml = html; }
   fitKeyNames(); // v6.2.12: key names shrink to fit, never "…"
+  applyReturnHighlight(); // v6.3.18 item 8
   try { bindScrollArrows(); bindLongPressMyServers(); } catch (e) {}
 }
 /* v6.1.1: admin owner grouping — nested drill-down.
@@ -6500,6 +6502,7 @@ function captureBackB(kind, anchorSel, highlightSel) {
     try { st.remOpen = REM_OPEN; } catch (e) {}
     try { st.remPastOpen = REM_PAST_OPEN; } catch (e) {}
     try { st.secAll = [...SEC_ALL]; } catch (e) {}
+    RETURN_HIGHLIGHT = null; // new entry: old Box is done
     sessionStorage.setItem(backBStorageKey(), JSON.stringify(st));
     sessionStorage.removeItem('khp_back_b_pending');
     BACK_B_AT = false; BACK_B_Y = null;
@@ -6545,6 +6548,34 @@ function applyBackBState(st) {
   try { SEC_ALL = new Set(st.secAll || []); } catch (e) {}
 }
 let BACK_B_LANDING = null;
+/* v6.3.18 item 8: Back-return Box highlight must SURVIVE the
+   late-feed re-renders (overview/active counts landing after
+   the landing interval stopped wiped the class in v6.3.17 —
+   "ဘာလို့ မဖမ်းပေးတော့လဲ"). The selector is remembered for
+   60s and re-applied after every renderServers(). */
+let RETURN_HIGHLIGHT = null; // {sel, until}
+function applyReturnHighlight() {
+  try {
+    if (!RETURN_HIGHLIGHT) return;
+    if (Date.now() > RETURN_HIGHLIGHT.until) {
+      RETURN_HIGHLIGHT = null; return;
+    }
+    const els = document.querySelectorAll(RETURN_HIGHLIGHT.sel);
+    els.forEach(el => {
+      const r = el.getBoundingClientRect();
+      if (r.height > 0) el.classList.add('return-highlight');
+    });
+  } catch (e) {}
+}
+function visibleMatch(sel) {
+  try {
+    const els = document.querySelectorAll(sel);
+    for (let i = 0; i < els.length; i++) {
+      if (els[i].getBoundingClientRect().height > 0) return els[i];
+    }
+    return els[0] || null;
+  } catch (e) { return null; }
+}
 function stopBackBLanding() {
   if (BACK_B_LANDING) { clearInterval(BACK_B_LANDING); BACK_B_LANDING = null; }
 }
@@ -6564,7 +6595,7 @@ function startBackBLanding(st, final) {
     ticks++;
     let landed = false;
     try {
-      const a = st.anchor && document.querySelector(st.anchor.sel);
+      const a = st.anchor && visibleMatch(st.anchor.sel);
       if (a) {
         const delta = a.getBoundingClientRect().top - (st.anchor.top || 0);
         if (Math.abs(delta) > 2) window.scrollBy(0, delta);
@@ -6577,16 +6608,16 @@ function startBackBLanding(st, final) {
         landed = Math.abs((window.scrollY || 0) - BACK_B_Y) <= 4;
       }
     } catch (e) {}
-    // v6.3.14 items 4+5: Box-highlight where he came from.
-    try {
-      if (st.highlightSel) {
-        const hel = document.querySelector(st.highlightSel);
-        if (hel && !hel.classList.contains('return-highlight')) {
-          hel.classList.add('return-highlight');
-          setTimeout(() => { try { hel.classList.remove('return-highlight'); } catch (e) {} }, 60000);
-        }
+    // v6.3.14 items 4+5 + v6.3.18 item 8: Box-highlight where
+    // he came from, re-applied after every re-render for 60s.
+    if (st.highlightSel) {
+      if (!RETURN_HIGHLIGHT ||
+          RETURN_HIGHLIGHT.sel !== st.highlightSel) {
+        RETURN_HIGHLIGHT = {sel: st.highlightSel,
+          until: Date.now() + 60000};
       }
-    } catch (e) {}
+      applyReturnHighlight();
+    }
     const dataIn = final || (SERVERS && SERVERS.length &&
       !dashboardListLoading());
     stable = (landed && dataIn) ? stable + 1 : 0;
@@ -6638,6 +6669,7 @@ function maybeRestoreBackB(final) {
 }
 function backBToA() {
   // The B -> A step: every section closed, dashboard top.
+  RETURN_HIGHLIGHT = null;
   if (typeof stopBackBLanding === 'function') stopBackBLanding();
   clearBackB();
   try { collapseAllDashboardSections(); } catch (e) {}
