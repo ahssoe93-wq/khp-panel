@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.13"
+APP_VERSION = "6.3.14"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2161,6 +2161,10 @@ def _record_grace_old_deleted(db, grace, now=None):
 
 
 def note_key_deleted(server_id, name, remove_sale=False):
+    try:
+        _add_deleted_tombstone(server_id, name)
+    except Exception:
+        pass
     db = get_db()
     db.execute("DELETE FROM panel_keys WHERE server_id=? AND name=?",
                (server_id, name))
@@ -7912,6 +7916,33 @@ def _filter_checked(rows, username):
     return [r for r in rows
             if "%s|%s" % (r.get("server_id"), r.get("key") or r.get("name")) not in done]
 
+# v6.3.14 item 1: deleted-key tombstones (1h) so a key deleted
+# inside its server vanishes from KEYS TO CHECK at once, even
+# when another worker still holds a stale overview cache.
+def _deleted_tombstones():
+    try:
+        d = json.loads(meta_get("deleted_check_tombstones") or "[]")
+    except (TypeError, ValueError):
+        d = []
+    now = int(time.time())
+    return [x for x in d if isinstance(x, list) and len(x) == 3
+            and now - int(x[2] or 0) < 3600]
+
+def _add_deleted_tombstone(server_id, name):
+    cur = [x for x in _deleted_tombstones()
+           if not (x[0] == server_id and x[1] == name)]
+    cur.append([server_id, name, int(time.time())])
+    meta_set("deleted_check_tombstones", json.dumps(cur[-500:]))
+
+def _filter_deleted(rows):
+    if not rows:
+        return rows
+    dead = {(x[0], x[1]) for x in _deleted_tombstones()}
+    if not dead:
+        return rows
+    return [r for r in rows
+            if (r.get("server_id"), r.get("key") or r.get("name")) not in dead]
+
 
 def _notice_visible_to(notice, writer, viewer):
     if viewer == writer:
@@ -9037,6 +9068,10 @@ def invalidate_overview():
     # search right after it must see the new state, not a 45s-old list.
     SEARCH_CACHE.clear()
     SEARCH_ONLINE_CACHE.clear()
+    try:
+        _bump_overview_mutation_seq()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- v6.2.59 (item 2): lists update IMMEDIATELY after a mutation
@@ -9399,6 +9434,18 @@ def _patch_overview_payload(payload, state, today, slim, caller_owner):
                           + today_day.get("total", 0))
         return out
 
+    # v6.3.14 item 1: drop just-deleted keys from cached
+    # KEYS TO CHECK on every worker.
+    _ck = payload.get("check_keys")
+    if isinstance(_ck, dict) and isinstance(_ck.get("keys"), list):
+        _ck["keys"] = _filter_deleted(_ck["keys"])
+        _ck["count"] = len(_ck["keys"])
+    _cko = payload.get("check_keys_by_owner")
+    if isinstance(_cko, dict):
+        for _b in _cko.values():
+            if isinstance(_b, dict) and isinstance(_b.get("keys"), list):
+                _b["keys"] = _filter_deleted(_b["keys"])
+                _b["count"] = len(_b["keys"])
     old_sold = payload.get("sold") or {}
     new_sold = _patch_day_payload(old_sold, me, state, add_staged=True)
     payload["sold"] = new_sold
@@ -10361,6 +10408,16 @@ def api_clients(server_id):
                 c.get("expiry") or 0, _ca.get("used") or 0,
                 _ca.get("limit") or 0, _proto, _gb,
                 _w_owner, _presets_by_owner[_w_owner])
+        # v6.3.14 items 2+3: exact created time only from real
+        # evidence (panel record / audit / Marzban native); a
+        # first-sight stamp is never shown as created. 3X-UI
+        # native with no evidence = Unknown.
+        _pc["created_exact"] = warnings_created(
+            c["name"], _real_created.get(c["name"]) or 0,
+            (meta.get(c["name"]) or (0, "", 0))[1],
+            _orig_candidates,
+            native=c.get("created_at") or 0) or 0
+        _pc["server_type"] = server["type"]
         _clients_out.append(_pc)
     # v6.2.62 (item 1): the server page lists ONLY this entry's
     # owner's keys — the Dec 7 two-part attribution (see
@@ -12312,12 +12369,12 @@ def api_check_keys():
     me = current_user()["username"]
     ck = main.get("check_keys")
     if isinstance(ck, dict) and isinstance(ck.get("keys"), list):
-        ck = dict(ck); ck["keys"] = _filter_checked(ck["keys"], me)
+        ck = dict(ck); ck["keys"] = _filter_deleted(_filter_checked(ck["keys"], me))
         ck["count"] = len(ck["keys"])
     by_owner = main.get("check_keys_by_owner")
     if isinstance(by_owner, dict):
-        by_owner = {o: (dict(b, keys=_filter_checked(b.get("keys") or [], me),
-                             count=len(_filter_checked(b.get("keys") or [], me)))
+        by_owner = {o: (dict(b, keys=_filter_deleted(_filter_checked(b.get("keys") or [], me)),
+                             count=len(_filter_deleted(_filter_checked(b.get("keys") or [], me))))
                         if isinstance(b, dict) else b)
                     for o, b in by_owner.items()}
     return jsonify({"ok": True, "loading": False,
@@ -14503,8 +14560,13 @@ def _compute_overview_payload():
             # expired continue — past-5-days groups keep
             # expired keys while they still sit on the server.
             if exp:
+                # v6.3.14 item 14: REMINDER date = last usable day.
+                # Panel 3X-UI expiry is named+1 00:00, old native
+                # 3X-UI calendar date expires end of previous day,
+                # Marzban named date 23:59 — exp-1s gives the true
+                # last day for all three (no off-by-one).
                 _exp_iso = datetime.fromtimestamp(
-                    exp, MM).date().isoformat()
+                    exp - 1, MM).date().isoformat()
                 _past_day = _rem_past_expiry.get(_exp_iso)
                 if _exp_iso == _rem_date and now < exp or _past_day:
                     for _lo in _list_owners:
