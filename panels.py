@@ -2282,7 +2282,7 @@ class MarzbanClient:
             if not got or got.get("password") != user_pw:
                 raise PanelError(
                     "create: stored password does not match sent password")
-        if self._probe_password(user_pw) is False:
+        if getattr(self, 'probe_on_create', True) and self._probe_password(user_pw) is False:
             # Core does not accept the DB password (desync). Re-apply
             # the explicit password once and re-probe before failing.
             self._put_password(name, user_pw)
@@ -2592,13 +2592,19 @@ class MarzbanClient:
 
 
 def make_client(server):
-    """Build a panel client from a server DB row (dict)."""
+    """Build a panel client from a server DB row (dict).
+    v6.3.13 item 5: create-time test-connect ONLY on admin's own
+    servers (owner == admin) — reseller keys are never probe-
+    connected, so a fresh reseller key shows no KB / no Online."""
     if server["type"] == "xui":
-        return XuiClient(server["base_url"], server.get("panel_path") or "",
+        c = XuiClient(server["base_url"], server.get("panel_path") or "",
                          server["admin_user"], server["admin_pw"],
                          server["share_host"], server["share_port"])
-    if server["type"] == "marzban":
-        return MarzbanClient(server["base_url"], server["admin_user"],
+    elif server["type"] == "marzban":
+        c = MarzbanClient(server["base_url"], server["admin_user"],
                              server["admin_pw"], server["share_host"],
                              server["share_port"])
-    raise PanelError("unknown server type: %s" % server["type"])
+    else:
+        raise PanelError("unknown server type: %s" % server["type"])
+    c.probe_on_create = (server.get("owner") == "admin")
+    return c
