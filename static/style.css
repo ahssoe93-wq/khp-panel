@@ -920,7 +920,7 @@ h2.sec-expired { color: #fff; background: var(--red); }
 }
 @keyframes pill-online-bounce {
   0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-3px); }
+  50% { transform: translateY(-6px); }
 }
 @keyframes pill-online-glow {
   0%, 100% { opacity: 0; }
@@ -3272,3 +3272,14 @@ html[data-theme="light"] .moved-day-num { color: #0b1220; }
 .moved-day-error { color: #F87171; }
 .sold-row.sold-day.is-open { outline: 2px solid var(--tile-moved);
   outline-offset: -2px; }
+
+/* v6.3.10: last-online bar INSIDE the tapped key card only —
+   Offline grey, Online green; never a bottom toast. */
+.last-online-bar {
+  margin-top: 10px; padding: 8px 12px; border-radius: 12px;
+  font-size: 14px; font-weight: 800; text-align: center;
+  transition: opacity .3s ease;
+}
+.last-online-bar.offline { background: #64748B; color: #fff; }
+.last-online-bar.online { background: #22C55E; color: #052e16; }
+.last-online-bar.hide { opacity: 0; }
