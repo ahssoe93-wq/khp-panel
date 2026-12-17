@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% set nav='servers' %}
+{% block body_class %}dashboard-page{% endblock %}
 {% block title %}Servers — KHP Panel{% endblock %}
 {% block content %}
 {# v6.2.35 (item 2): #last-checked moved OUT of the dashboard body
@@ -222,7 +223,7 @@
    (style.css .dash-float-refresh). Tap reloads the dashboard
    data in place (refreshDashboardFab); in the SBH view it
    reloads SBH's. #}
-<button type="button" id="dash-float-refresh" class="dash-float-refresh" onclick="refreshDashboardFab(this)" aria-label="Refresh dashboard"><span class="dash-refresh-glyph" aria-hidden="true">↻</span></button>
+<button type="button" id="dash-float-refresh" class="dash-float-refresh" onclick="refreshDashboardFab(this)" aria-label="Refresh dashboard"><span class="dash-refresh-glyph" aria-hidden="true"><svg class="refresh-arrow-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M16.8 5.2 A7.6 7.6 0 1 0 19.4 14.2" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/><path d="M12.6 1.6 L21.2 6.4 L13.2 10.4 Z" fill="#ffffff"/></svg></span></button>
 
 {% endblock %}
 {% block scripts %}
