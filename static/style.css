@@ -3490,30 +3490,24 @@ body[data-role="reseller"] main {
   border-radius: 999px; margin-top: 0; }
 .card.client .exp-show-btn:hover { background: #F59E0B; color: #1c1005; }
 
-/* ---- v6.3.19 (Online Now snake, his order မနက် ၆:၁၅) ----
-   One bead per letter following the frame path a beat apart,
-   so the body bends smoothly around corners like a snake.
-   Path sits 10px INSIDE the frame and beads are 15px, so the
-   snake never crosses the border or touches the next card.
-   CSS animation only — no web heaviness. */
+/* ---- v6.3.20 (Online Now snake FIX, his video မနက် ၆:၂၄) ----
+   v6.3.19 beads started at opacity:0 and relied on a CSS
+   offset-path keyframe animation to appear — on his phone
+   (MIUI Remove animations / reduced motion) that animation
+   never ran, so tapping Online showed nothing. Beads are now
+   opacity:1, positioned by JS transform along the frame path
+   (10px inside the border, 15px beads — never crosses the
+   border or touches the next card), letters stay upright and
+   readable on every edge. No CSS animation drives the snake. */
 .online-runner { inset: 0; background: none; box-shadow: none;
   padding: 0; display: block; offset-path: none; animation: none;
-  overflow: visible; }
+  overflow: visible; pointer-events: none; }
 .online-runner .snake-bead { position: absolute; left: 0; top: 0;
   width: 15px; height: 15px; border-radius: 50%;
   background: #22C55E; color: #052e16; font-size: 10px;
   font-weight: 900; line-height: 15px; text-align: center;
   box-shadow: 0 2px 6px rgba(0,0,0,.35); pointer-events: none;
-  offset-path: inset(10px round 12px);
-  offset-anchor: center; offset-rotate: auto;
-  opacity: 0;
-  animation: snake-lap 3.4s linear 1 forwards;
-  animation-delay: calc(var(--i) * 0.048s); }
+  opacity: 1; animation: none; will-change: transform; }
 .online-runner .snake-head { width: 17px; height: 17px;
   background: #4ADE80;
   box-shadow: 0 0 0 2px #052e16 inset, 0 2px 8px rgba(0,0,0,.4); }
-@keyframes snake-lap {
-  0% { offset-distance: 0%; opacity: 0; }
-  2% { opacity: 1; }
-  97% { opacity: 1; }
-  100% { offset-distance: 100%; opacity: 0; } }
