@@ -3286,3 +3286,20 @@ html[data-theme="light"] .moved-day-num { color: #0b1220; }
 .last-online-bar.offline { background: #64748B; color: #fff; }
 .last-online-bar.online { background: #22C55E; color: #052e16; }
 .last-online-bar.hide { opacity: 0; }
+
+/* v6.3.13 */
+.card.client.exp-half{content-visibility:auto;contain-intrinsic-size:auto 92px;padding:10px 12px;margin-bottom:8px;box-shadow:none}
+.exp-show-btn{margin-top:8px}
+.owner-sec-list[data-which="expired"] .card.client{content-visibility:auto;contain-intrinsic-size:auto 92px}
+.check-row{position:relative}
+.check-checked-btn{position:absolute;top:8px;right:8px;flex:none;background:#22C55E;color:#052e16;border:none;border-radius:999px;padding:4px 10px;font-size:12px;font-weight:800;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.35)}
+.check-main{padding-right:92px}
+.badges{gap:10px}
+.pill-online{margin:3px 0}
+@keyframes pill-online-bounce{0%,100%{transform:translateY(3px)}50%{transform:translateY(-3px)}}
+.last-online-bar{display:flex;align-items:center;gap:8px;animation:lo-in .28s ease-out !important}
+.last-online-bar .lo-dot{width:9px;height:9px;border-radius:50%;background:currentColor;flex:none;animation:lo-pulse 1s ease-in-out infinite !important}
+@keyframes lo-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@keyframes lo-pulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.45);opacity:.55}}
+.notice-edit{border:1px solid var(--border,#334155);border-radius:12px;padding:12px;margin-bottom:12px}
+.notice-edit textarea{width:100%}
