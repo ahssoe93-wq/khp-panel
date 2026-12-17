@@ -183,10 +183,9 @@
     {# v6.2.26 (W5, item 18): recipient picker — All (everyone) or
        individual resellers. Filled by loadNoticeAdmin() from
        /api/messages/peers; "All" ticks every reseller. #}
-    <label>Send to:</label>
-    <div id="notice-picker"><div class="spin">Loading…</div></div>
-    <label>Notice</label>
-    <textarea id="notice-text" rows="3" maxlength="500" placeholder="e.g. Panel update tonight at 10pm — keys keep working."></textarea>
+    <div id="notice-list"><div class="spin">Loading…</div></div>
+    <div style="height:8px"></div>
+    <button class="btn ghost block" onclick="addNoticeBlock()">+ Add notice</button>
     <div style="height:12px"></div>
     <button class="btn block" onclick="saveNotice()">Save notice</button>
     <div style="height:8px"></div>
