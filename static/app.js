@@ -542,6 +542,7 @@ try {
 // failed). Null/missing = unknown — the row shows no count, never
 // a fake number. Refreshed with the overview every 60s.
 let OV_PER_SERVER_ONLINE = null;
+let OV_PER_SERVER_ACTIVE = null; // v6.3.14 item 8
 // v6.2.2: TODAY'S SALES (renamed from "TODAY'S SALES VPS" in v6.2.3)
 // — the reseller's picks for today (Asia/Yangon date, from
 // /api/today-sales). SALES is the pick list; applySalesToServers()
@@ -1571,6 +1572,7 @@ function applyOverview(j, opts) {
   if (j.sold_by_owner) { SOLD_BY_OWNER = j.sold_by_owner; SOLD_BY_OWNER_LOADED = true; }
   // v6.1.4: per-server online counts (same scan as the strip).
   if (j.per_server_online) OV_PER_SERVER_ONLINE = j.per_server_online;
+  if (j.per_server_active) OV_PER_SERVER_ACTIVE = j.per_server_active;
   // v6.2.25 (W4, q/m): admin-dashboard additions ride this payload.
   if (j.over90) OV_OVER90 = j.over90;
   if (j.resellers_online) OV_RESELLERS_ONLINE = j.resellers_online;
@@ -5307,7 +5309,7 @@ function serverRowHtml(s) {
   // sets word-break: keep-all as a second guard.
   const sub = online === null
     ? (s.country + ' • checking…')
-    : '<span style="white-space:nowrap">' + (s.type === 'xui' ? '3X-UI' : 'Marzban') + '</span>' + ' • ' + h.clients + ' clients' + expHtml;
+    : '<span style="white-space:nowrap">' + (s.type === 'xui' ? '3X-UI' : 'Marzban') + '</span>' + (activeKeysOf(s) != null ? ' • ' + activeKeysOf(s) + ' keys' : '') + expHtml;
   // usage bar (v3): real numbers — used vs sum of clients' GB limits
   const pct = (h && h.online && h.limit) ? Math.min(100, Math.round(h.used * 100 / h.limit)) : 0;
   const bar = (h && h.online && h.limit)
@@ -5320,7 +5322,7 @@ function serverRowHtml(s) {
   const pso = OV_PER_SERVER_ONLINE ? OV_PER_SERVER_ONLINE[s.id] : null;
   const onlineHtml = (h && h.online && pso != null)
     ? '<div class="srv-online"><div class="n"><span class="dot on"></span>' +
-      pso + ' online</div><div class="lbl">of ' + h.clients + ' keys</div></div>'
+      pso + ' online</div>' + (activeKeysOf(s) != null ? '<div class="lbl">of ' + activeKeysOf(s) + ' keys</div>' : '') + '</div>'
     : '';
   return '<div class="server" data-server-row="' + s.id + '" onclick="openServer(' + s.id + ', \'' + esc(s.country || '').replace(/'/g, "\\'") + '\', \'' + esc(s.owner || '').replace(/'/g, "\\'") + '\')">' +
     '<div class="flag">' + flagFor(s.country) + '</div>' +
@@ -5351,7 +5353,7 @@ function groupMetaHtml(items, line) {
   const hasHealth = items.some(s => HEALTH[s.id]);
   const allOnline = hasHealth && items.every(s => HEALTH[s.id] && HEALTH[s.id].online);
   const keysTotal = items.reduce((a, s) =>
-    a + ((HEALTH[s.id] && HEALTH[s.id].online) ? (HEALTH[s.id].clients || 0) : 0), 0);
+    a + (activeKeysOf(s) || 0), 0); // v6.3.14 item 8: active only
   const sText = hasHealth ? keysTotal.toLocaleString('en-US') + ' keys • ' +
     (allOnline ? 'all online' : 'some down') : 'checking…';
   if (line) {
@@ -5499,6 +5501,13 @@ function serversCardSort(list) {
   });
   return pinned.concat(rest);
 }
+function activeKeysOf(s) {
+  // v6.3.14 item 8: Active keys only (overview scan); unknown
+  // until the scan lands — never fall back to total clients.
+  if (OV_PER_SERVER_ACTIVE && OV_PER_SERVER_ACTIVE[s.id] != null)
+    return OV_PER_SERVER_ACTIVE[s.id];
+  return null;
+}
 function serversCardRowHtml(s, showPin) {
   const h = HEALTH[s.id] || {};
   const online = h.online === true;
@@ -5510,8 +5519,9 @@ function serversCardRowHtml(s, showPin) {
   // needed. A row now shows: pin | flag | full name | N keys |
   // online dot. (v6.2.52 item 2 added the pill; the user ordered
   // it removed 2026-12-07 11:12.)
-  const keys = (h.clients != null) ?
-    '<span class="servers-keys">' + h.clients.toLocaleString('en-US') + ' keys</span>' : '';
+  const _ak = activeKeysOf(s);
+  const keys = (_ak != null) ?
+    '<span class="servers-keys">' + _ak.toLocaleString('en-US') + ' keys</span>' : '';
   // The pin button shows ONLY in the expanded list (the approved
   // samples): on the collapsed card the pinned rows have no pin
   // (they are already pinned — unpin from the expanded list).
@@ -5929,7 +5939,7 @@ function reminderRowHtml(owner, x, marked) {
   const n = esc(x.name).replace(/'/g, "\\'");
   const dp = (x.expiry_date || '').split('-');
   const dlabel = dp.length === 3
-    ? parseInt(dp[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037' : '';
+    ? parseInt(dp[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037 \u100a 12:00' : ''; // v6.3.14 item 15
   const srv = x.server_id
     ? '<span class="rem-server tappable" onclick="goSoldKey(' +
       x.server_id + ', \'' + n + '\', event)">' +
@@ -5973,8 +5983,7 @@ function reminderBoxHtml(owner) {
   const dlabel = dparts.length === 3
     ? parseInt(dparts[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037' : '';
   html += '<div class="rem-list">' +
-    '<div class="rem-sub">' + esc(dlabel) +
-    ' \u101e\u1000\u103a\u1010\u1019\u103a\u1038\u1000\u102f\u1014\u103a\u1019\u101a\u103a\u1037\u101c\u1030 ' + total + ' \u101a\u1031\u102c\u1000\u103a</div>';
+    '<div class="rem-sub">' + esc(dlabel) + ' \u100a 12:00 \u2014 ' + total + ' \u101a\u1031\u102c\u1000\u103a</div>'; // v6.3.14 item 15
   if (!total) {
     html += '<div class="empty">\u1012\u102e\u1014\u1031\u1037 Reminder \u1015\u102d\u102f\u1037\u101b\u1014\u103a \u1019\u101b\u103e\u102d\u1018\u1030\u1038</div>';
   } else {
@@ -6171,7 +6180,7 @@ function backBAnchorFor(sel) {
     return {sel: aSel, top: Math.round(el.getBoundingClientRect().top)};
   } catch (e) { return null; }
 }
-function captureBackB(kind, anchorSel) {
+function captureBackB(kind, anchorSel, highlightSel) {
   // kind 'list': B is a dashboard list (next back after B is A).
   // kind 'place': B is the dashboard place itself (settings /
   // messages entry — returning there IS A, no extra step).
@@ -6219,6 +6228,7 @@ function captureBackB(kind, anchorSel) {
       summaryOwner: SUMMARY_OWNER, summaryDate: SUMMARY_DATE,
       soldDate: SOLD_DATE,
       anchor: backBAnchorFor(anchorSel),
+      highlightSel: highlightSel || anchorSel || null, // v6.3.14 items 4+5
       q: q ? (q.value || '') : '',
       findOpen: !!(findBox && findBox.classList &&
                    findBox.classList.contains('open')),
@@ -6304,6 +6314,16 @@ function startBackBLanding(st, final) {
         if (Math.abs((window.scrollY || 0) - BACK_B_Y) > 2)
           window.scrollTo(0, BACK_B_Y);
         landed = Math.abs((window.scrollY || 0) - BACK_B_Y) <= 4;
+      }
+    } catch (e) {}
+    // v6.3.14 items 4+5: Box-highlight where he came from.
+    try {
+      if (st.highlightSel) {
+        const hel = document.querySelector(st.highlightSel);
+        if (hel && !hel.classList.contains('return-highlight')) {
+          hel.classList.add('return-highlight');
+          setTimeout(() => { try { hel.classList.remove('return-highlight'); } catch (e) {} }, 60000);
+        }
       }
     } catch (e) {}
     const dataIn = final || (SERVERS && SERVERS.length &&
@@ -7190,16 +7210,26 @@ function viewSoldDate(iso, ev) {
   renderSoldKeyBox();
 }
 function goSoldKey(serverId, key, ev) {
+  // v6.3.14 item 4: remember the exact list row for Back Box.
+  let _hl = null;
+  try {
+    const row = ev && ev.target && ev.target.closest
+      ? ev.target.closest('[data-check-key]') : null;
+    if (row) _hl = '[data-check-server="' + serverId + '"][data-check-key="' +
+      String(key).replace(/"/g, '\\"') + '"]';
+  } catch (e) {}
   // v6.2.10 (item 3): a buyer name tap jumps straight to that key —
   // the server page's ?key= search highlight (v6.2.5, v6.2.29 W3 item 1) does the rest.
   // v6.2.25 (item c/h): via openServer, so the return remembers
   // this server's country group (B), like every other entry.
   if (ev) ev.stopPropagation();
   const s = serverOf(serverId);
-  if (s) openServer(serverId, s.country, s.owner,
-    '?key=' + encodeURIComponent(key));
-  else {
-    captureBackB('list'); // v6.3.04
+  if (s) {
+    captureBackB('list', _hl || ('[data-server-row="' + serverId + '"]'), _hl);
+    rememberServerReturn(s.country, s.owner);
+    location.href = '/server/' + serverId + '?key=' + encodeURIComponent(key);
+  } else {
+    captureBackB('list', _hl, _hl);
     location.href = '/server/' + serverId + '?key=' + encodeURIComponent(key);
   }
 }
@@ -8155,7 +8185,7 @@ function checkKeysListHtml(rows, boxOwner, total) {
   const inner = rows.map((r, i) => {
     const n = esc(r.key).replace(/'/g, "\\'");
     const showOwner = !(ownDash && r.owner === boxOwner);
-    return '<div class="sold-row check-row tappable" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
+    return '<div class="sold-row check-row tappable" data-check-server="' + r.server_id + '" data-check-key="' + esc(r.key) + '" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
       '<button type="button" class="check-checked-btn" title="Checked — remove from list only, key NOT deleted" onclick="event.stopPropagation();markCheckChecked(' + r.server_id + ', \'' + n + '\', this)">\u2713 Checked</button>' +
       '<span class="check-num">' + (i + 1) + '.</span>' +
       '<span class="check-main"><span class="sold-name">' + esc(r.name) + '</span>' +
@@ -9934,6 +9964,21 @@ function frameClass(c) {
 }
 /* v6.2.85: one key card's HTML — extracted from renderClients
    so chunk appends build ONLY the new rows. */
+function showCreatedTime(createdExact, serverType, ev) {
+  // v6.3.14 items 2+3: 1 tap on the date shows exact created
+  // time; 3X-UI native with no record = Unknown, never guessed.
+  if (ev) ev.stopPropagation();
+  if (createdExact) {
+    const d = new Date(createdExact * 1000);
+    toast('\u2713 Created: ' + d.toLocaleString('en-GB',
+      {day: '2-digit', month: 'short', year: 'numeric',
+       hour: 'numeric', minute: '2-digit', hour12: true}));
+  } else if (serverType === 'xui') {
+    toast('\u2715 Created: Unknown (3X-UI native)');
+  } else {
+    toast('\u2715 Created: Unknown');
+  }
+}
 function clientCardHtml(c) {
     const n = esc(c.name).replace(/'/g, "\\'");
     const toggleLabel = c.enable ? 'Disable' : 'Enable';
@@ -10021,7 +10066,7 @@ function clientCardHtml(c) {
       '<div class="cc-status">' + statusHtml + '</div>' +
       '<div class="cc-gb">' + gbHtml + '</div>' +
       '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
-      '<div class="cc-exp muted small">exp ' + esc(c.expiry_h) + '</div>' +
+      '<div class="cc-exp muted small tappable" onclick="showCreatedTime(' + (c.created_exact || 0) + ', \'' + (c.server_type || '') + '\', event)">exp ' + esc(c.expiry_h) + '</div>' +
       '<div class="cc-life">' + lifeHtml + '</div>' +
       warnHtml + graceCountdownHtml(c) +
       '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
@@ -10039,7 +10084,7 @@ function clientCardHtml(c) {
     '<div class="cc-status">' + statusHtml + '</div>' +
     '<div class="cc-gb">' + gbHtml + '</div>' +
     '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
-    '<div class="cc-exp exp-big">exp ' + esc(c.expiry_h) + '</div>' +
+    '<div class="cc-exp exp-big tappable" onclick="showCreatedTime(' + (c.created_exact || 0) + ', \'' + (c.server_type || '') + '\', event)">exp ' + esc(c.expiry_h) + '</div>' +
     '<div class="cc-life">' + lifeHtml + '</div>' +
     warnHtml + graceCountdownHtml(c) +
     '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
@@ -10344,6 +10389,14 @@ async function deleteKey(serverId, name, btn, proto) {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({name})});
       toast('Deleted ' + name);
+      // v6.3.14 item 1: gone from KEYS TO CHECK at once.
+      try {
+        const drop = rows => (rows || []).filter(r =>
+          !(r.server_id === serverId && (r.key || r.name) === name));
+        if (OV_CHECK_KEYS) OV_CHECK_KEYS.keys = drop(OV_CHECK_KEYS.keys);
+        if (OV_CHECK_KEYS_BY_OWNER) Object.values(OV_CHECK_KEYS_BY_OWNER)
+          .forEach(b => { if (b) b.keys = drop(b.keys); });
+      } catch (e) {}
       applyKeyPatch(serverId, name, {remove: true});
       scheduleQuietSync(serverId);
     } catch (e) { toast('Delete failed: ' + e.message); }
