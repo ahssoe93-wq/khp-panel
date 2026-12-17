@@ -506,6 +506,8 @@ nav.bottom a.on { color: var(--emerald); font-weight: 700; }
   width: max-content; max-width: 94vw; box-sizing: border-box;
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+/* v6.3.08: copy toast Gold #FFD700, black text (approved sample). */
+#toast.copy { background: #FFD700; color: #000; }
 
 .error { background: rgba(239,68,68,.15); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
 .empty { color: var(--muted); text-align: center; padding: 30px 10px; }
