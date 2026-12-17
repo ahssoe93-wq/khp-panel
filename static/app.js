@@ -1287,8 +1287,9 @@ function lastOnlineBar(pill, text, online) {
   if (!card) { toast(text, 'lastonline'); return; }
   card.querySelectorAll('.last-online-bar').forEach(el => el.remove());
   const bar = document.createElement('div');
+  // v6.3.13 items 7+8: Online Now motion; Offline same bar style.
   bar.className = 'last-online-bar ' + (online ? 'online' : 'offline');
-  bar.textContent = text;
+  bar.innerHTML = '<span class="lo-dot"></span><span>' + esc(text) + '</span>';
   card.appendChild(bar);
   setTimeout(() => {
     bar.classList.add('hide');
@@ -1298,6 +1299,11 @@ function lastOnlineBar(pill, text, online) {
 async function showLastOnline(pill, serverId, name) {
   const pillOnline = (pill && pill.dataset && pill.dataset.online)
     ? (pill.dataset.online === 'online') : undefined;
+  // v6.3.13 item 9: INSTANT bar from pill state, then refine
+  // with last-seen time when fetch lands (no ms lag feeling).
+  if (pillOnline !== undefined) {
+    lastOnlineBar(pill, pillOnline ? 'Online Now' : 'Offline', pillOnline);
+  }
   try {
     const j = await fetchLastOnline(serverId, name);
     let ts = j.last_seen || j.last_online || j.lastOnline || null;
@@ -2807,47 +2813,63 @@ function noticePickerRecipients(boxId) {
   return (ones.length > 0 && picked.length === ones.length) ? 'all' : picked;
 }
 /* (r) admin notice editor (Settings → KHP NOTICE). */
+let NOTICE_PEERS = [];
 async function loadNoticeAdmin() {
-  const ta = document.getElementById('notice-text');
-  if (!ta) return;
+  const wrap = document.getElementById('notice-list');
+  if (!wrap) return;
   try {
     const j = await api('/api/notice');
-    ta.value = (j.notice && j.notice.text) || '';
-    // v6.2.26 (W5, item 18): recipient picker — the admin's
-    // contacts (every reseller), pre-checked to the saved notice.
-    try {
-      const p = await api('/api/messages/peers');
-      renderNoticePicker('notice-picker', p.peers || [],
-        j.notice ? j.notice.recipients : null, 'All (everyone)');
-    } catch (e) { /* picker stays on "Loading…" on a failed load */ }
-  } catch (e) { /* textarea stays blank on a failed load */ }
+    const p = await api('/api/messages/peers').catch(() => ({peers: []}));
+    NOTICE_PEERS = p.peers || [];
+    const notices = (j.notices && j.notices.length) ? j.notices
+      : [{text: '', recipients: null}];
+    wrap.innerHTML = notices.map((n, i) =>
+      '<div class="notice-edit" data-i="' + i + '">' +
+      '<label>Send to:</label><div id="notice-picker-' + i + '"></div>' +
+      '<label>Notice</label>' +
+      '<textarea class="notice-text-i" rows="3" maxlength="500">' +
+      esc(n.text || '') + '</textarea></div>').join('');
+    notices.forEach((n, i) => renderNoticePicker(
+      'notice-picker-' + i, NOTICE_PEERS, n.recipients, 'All (everyone)'));
+  } catch (e) { /* stays blank on failed load */ }
 }
 async function saveNotice() {
-  const ta = document.getElementById('notice-text');
   const msg = document.getElementById('notice-msg');
-  if (!ta) return;
-  const picked = noticePickerRecipients('notice-picker');
-  if (ta.value.trim() && Array.isArray(picked) && !picked.length) {
+  const blocks = [...document.querySelectorAll('.notice-edit')];
+  const notices = blocks.map((b, i) => ({
+    text: (b.querySelector('.notice-text-i') || {}).value || '',
+    recipients: noticePickerRecipients('notice-picker-' + i)
+  })).filter(n => n.text.trim());
+  if (notices.some(n => Array.isArray(n.recipients) && !n.recipients.length)) {
     if (msg) msg.textContent = 'Pick at least one recipient — or All.';
     return;
   }
   try {
-    const j = await api('/api/notice', {
-      method: 'PUT', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({text: ta.value.trim(), recipients: picked})});
-    loadNotice().catch(() => {}); // refresh the dashboard bars
-    if (msg) msg.textContent = ta.value.trim()
-      ? (picked === 'all'
-        ? 'Notice saved — every reseller sees it at the top of their dashboard.'
-        : 'Notice saved — only the resellers you picked see it.')
+    await api('/api/notice', {method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({notices: notices})});
+    loadNotice().catch(() => {});
+    if (msg) msg.textContent = notices.length
+      ? 'Notice saved — only ticked resellers see each notice.'
       : 'Notice cleared.';
     toast('Notice saved');
+    loadNoticeAdmin();
   } catch (e) { if (msg) msg.textContent = 'Save failed: ' + e.message; }
 }
 async function clearNotice() {
-  const ta = document.getElementById('notice-text');
-  if (ta) ta.value = '';
+  document.querySelectorAll('.notice-text-i').forEach(t => t.value = '');
   await saveNotice();
+}
+function addNoticeBlock() {
+  const wrap = document.getElementById('notice-list');
+  if (!wrap) return;
+  const i = wrap.querySelectorAll('.notice-edit').length;
+  const d = document.createElement('div');
+  d.className = 'notice-edit'; d.dataset.i = i;
+  d.innerHTML = '<label>Send to:</label><div id="notice-picker-' + i + '"></div>' +
+    '<label>Notice</label><textarea class="notice-text-i" rows="3" maxlength="500"></textarea>';
+  wrap.appendChild(d);
+  renderNoticePicker('notice-picker-' + i, NOTICE_PEERS, null, 'All (everyone)');
 }
 /* v6.2.26 (W5, item 18): the reseller's own notice (Settings → My
    notice) — same editor as the admin's, but the picker offers only
@@ -8032,7 +8054,7 @@ function creditBoxHtml(owner, total) {
   // TOTAL tile, the owner's own owed sum for an owner tile.
   const money = (total && CREDITS && CREDITS.total_owed != null)
     ? CREDITS.total_owed : owed;
-  const title = (total ? 'TOTAL CREDIT KEYS' : 'CREDIT KEYS') +
+  const title = (total ? 'TOTAL CREDIT' : 'CREDIT KEYS') + // v6.3.13 item 10: KS one line
     (CREDITS_LOADED ? ' - ' + Number(money || 0).toLocaleString('en-US') + ' KS' : '');
   const loading = !CREDITS_LOADED;
   let html = '<div class="credit-box">' +
@@ -8134,6 +8156,7 @@ function checkKeysListHtml(rows, boxOwner, total) {
     const n = esc(r.key).replace(/'/g, "\\'");
     const showOwner = !(ownDash && r.owner === boxOwner);
     return '<div class="sold-row check-row tappable" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
+      '<button type="button" class="check-checked-btn" title="Checked — remove from list only, key NOT deleted" onclick="event.stopPropagation();markCheckChecked(' + r.server_id + ', \'' + n + '\', this)">\u2713 Checked</button>' +
       '<span class="check-num">' + (i + 1) + '.</span>' +
       '<span class="check-main"><span class="sold-name">' + esc(r.name) + '</span>' +
       '<span class="check-issues">' +
@@ -8148,6 +8171,23 @@ function checkKeysListHtml(rows, boxOwner, total) {
   }).join('');
   return '<div class="sold-list check-list">' + inner +
     '<div class="check-hint">Tap a row to open the key on its server page.</div></div>';
+}
+async function markCheckChecked(serverId, name, btn) {
+  // v6.3.13 item 11: list-only removal, persisted server-side.
+  const row = btn && btn.closest ? btn.closest('.check-row') : null;
+  if (row) row.remove();
+  try {
+    await api('/api/check-keys/checked', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({server_id: serverId, name: name})});
+  } catch (e) { toast('Checked save failed: ' + e.message); }
+  // drop from local feeds so count drops and it does not reappear
+  const drop = rows => (rows || []).filter(r =>
+    !(r.server_id === serverId && (r.key || r.name) === name));
+  if (OV_CHECK_KEYS) OV_CHECK_KEYS.keys = drop(OV_CHECK_KEYS.keys);
+  if (OV_CHECK_KEYS_BY_OWNER) Object.values(OV_CHECK_KEYS_BY_OWNER)
+    .forEach(b => { if (b) b.keys = drop(b.keys); });
+  renderServers();
 }
 function checkKeysBoxHtml(owner, total) {
   // BLUE (#60A5FA) CHECK KEYS bar, right after CREDIT — NOT red
@@ -8468,7 +8508,9 @@ function expiredRowHtml(c) {
   // red edge and its reason on the row — it stays selected, so the
   // next Delete tap retries exactly the survivors.
   const delFail = EXP_DEL_FAILED[expSelKey(c.server_id, proto, c.name)];
-  return '<div class="card client' + frameClass(c) + (delFail ? ' exp-del-failed' : '') + '"><div class="row">' +
+  const expKey = expSelKey(c.server_id, proto, c.name);
+  const expOpen = EXP_OPEN.has(expKey);
+  return '<div class="card client exp-half' + frameClass(c) + (delFail ? ' exp-del-failed' : '') + (expOpen ? ' exp-open' : '') + '"><div class="row">' +
     (movedOldOf(c) ? '' :
     '<input type="checkbox" class="key-check exp-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
@@ -8483,12 +8525,18 @@ function expiredRowHtml(c) {
       : '<span class="status expired">Expired</span>' + fromBadgeHtml(c)) + '</div>' +
     graceCountdownHtml(c) +
     (movedOldOf(c) || VIEW_AS ? '' :
-    '<div class="actions">' +
+    '<button type="button" class="btn ghost sm exp-show-btn" onclick="toggleExpOpen(this, \'' + esc(expKey).replace(/'/g, "\\'") + '\')">' + (expOpen ? 'Hide' : 'Show') + '</button>' +
+    (expOpen ? '<div class="actions">' +
     '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Outline</button>' +
     '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">GB Reset</button>' +
     '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>' +
     '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Delete</button>' +
-    '</div>') + '</div>';
+    '</div>' : '')) + '</div>';
+}
+let EXP_OPEN = new Set();
+function toggleExpOpen(btn, key) {
+  if (EXP_OPEN.has(key)) EXP_OPEN.delete(key); else EXP_OPEN.add(key);
+  renderServers();
 }
 /* v6.1.2: bulk delete in EXPIRED sections (Total Expired, MY
    SERVERS' Expired, each channel's Expired, each reseller's own
@@ -8537,7 +8585,10 @@ async function toggleExpSelAll(owner, checked) {
     const k = expSelKey(c.server_id, c.protocol || 'outline', c.name);
     if (checked) EXP_SEL.add(k); else { EXP_SEL.delete(k); delete EXP_DEL_FAILED[k]; }
   });
-  renderServers();
+  // v6.3.13 item 3: in-place only — full re-render of 45+ cards
+  // was the hang. Expand preview via class, tick boxes directly.
+  document.querySelectorAll('.owner-sec-list[data-which="expired"]')
+    .forEach(div => div.classList.add('sec-all'));
   updateExpSelBars();
 }
 function updateExpSelBars() {
@@ -8584,6 +8635,7 @@ async function deleteExpiredSelected(owner, btn) {
     // chunks of 100, never in one oversized request.
     const chunk = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
     const confirmed = []; // {serverId, name, proto} — verified gone
+    toast('Deleting ' + items.length + ' keys…');
     for (const serverId of Object.keys(byServer)) {
       for (const part of chunk(byServer[serverId], 100)) {
         try {
@@ -8616,7 +8668,7 @@ async function deleteExpiredSelected(owner, btn) {
     // the reason) and stay selected + visibly marked; only
     // confirmed-gone keys leave the list. A failed re-check fetch
     // trusts the backend's own verification and invents no failure.
-    for (const serverId of Object.keys(byServer)) {
+    for (const serverId of []) { // v6.3.13: backend verifies; extra full clients fetch per server was the hang
       const mine = confirmed.filter(x => x.serverId === parseInt(serverId, 10));
       if (!mine.length) continue;
       let live = null;
