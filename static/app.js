@@ -1649,8 +1649,10 @@ function bindScrollArrows() {
   const update = () => {
     const y = window.scrollY || 0;
     if (onServer) {
-      b.style.display = y > 400 ? '' : 'none';
-      b.classList.remove('down');
+      // v6.3.17 item 2: server page flips BOTH ways too — at
+      // the top a Downward arrow, scrolled down an Upward one.
+      b.style.display = '';
+      b.classList.toggle('down', y <= 400);
     } else {
       // v6.3.16 item 5: flip BOTH ways — at/above MY SERVERS the
       // arrow points Down, below it points Up. Recomputed on
@@ -1749,7 +1751,7 @@ function bindFloatingRefresh() {
   b.id = 'float-refresh';
   b.className = 'float-refresh';
   b.setAttribute('aria-label', 'Refresh keys');
-  b.innerHTML = '<svg class="refresh-arrow-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M16.8 5.2 A7.6 7.6 0 1 0 19.4 14.2" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/><path d="M12.6 1.6 L21.2 6.4 L13.2 10.4 Z" fill="#ffffff"/></svg>';
+  b.innerHTML = '<svg class="refresh-arrow-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M16.8 5.2 A7.6 7.6 0 1 0 19.4 14.2" fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round"/><path d="M12.6 1.6 L21.2 6.4 L13.2 10.4 Z" fill="#000000"/></svg>';
   b.addEventListener('click', (ev) => {
     ev.stopPropagation();
     refreshServerKeys(b);
@@ -6161,8 +6163,10 @@ function reminderRowHtml(owner, x, marked) {
   const n = esc(x.name).replace(/'/g, "\\'");
   const dp = (x.expiry_date || '').split('-');
   // v6.3.15 fix C: red date on TWO lines in the card.
+  // v6.3.17 item 6: bottom line = server name + night time,
+  // ONE aligned line (name alone on line 1).
   const dlabel = dp.length === 3
-    ? parseInt(dp[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037<br>\u100a ( 12:00 )' : '';
+    ? parseInt(dp[2], 10) + ' \u101b\u1000\u103a\u1014\u1031\u1037 \u100a ( 12:00 )' : '';
   const srv = x.server_id
     ? '<span class="rem-server tappable" onclick="goSoldKey(' +
       x.server_id + ', \'' + n + '\', event)">' +
@@ -6176,9 +6180,10 @@ function reminderRowHtml(owner, x, marked) {
     '\', \'' + esc(x.expiry_date || '') +
     '\', this.checked, this)">' +
     '<span class="rem-main"><span class="rem-line1">' +
-    '<span class="rem-name">' + esc(x.name) + '</span>' +
+    '<span class="rem-name">' + esc(x.name) + '</span></span>' +
+    '<span class="rem-line2">' + srv +
     '<span class="rem-date">' + dlabel + '</span></span>' +
-    srv + '</span></div>';
+    '</span></div>';
 }
 function toggleReminderPast(owner, date) {
   const k = owner + '|' + date;
@@ -8417,15 +8422,14 @@ function checkKeysListHtml(rows, boxOwner, total) {
   const inner = kpg.rows.map((r, i0) => {
     const i = kpg.start + i0;
     const n = esc(r.key).replace(/'/g, "\\'");
-    const showOwner = !(ownDash && r.owner === boxOwner);
+    // v6.3.17 items 5+7: NO owner prefix for ANY owner (server
+    // name already carries it: KHP-PRE5S, not KHP - KHP-PRE5S);
+    // no Checked button — the numbered Box is ticked instead
+    // (same remove-from-list-only function).
     return '<div class="sold-row check-row tappable" data-check-server="' + r.server_id + '" data-check-key="' + esc(r.key) + '" onclick="goSoldKey(' + r.server_id + ', \'' + n + '\', event)">' +
-      '<button type="button" class="check-checked-btn" title="Checked — remove from list only, key NOT deleted" onclick="event.stopPropagation();markCheckChecked(' + r.server_id + ', \'' + n + '\', this)">\u2713 Checked</button>' +
-      '<span class="check-num">' + (i + 1) + '.</span>' +
+      '<button type="button" class="check-num-box" title="Tick — remove from list only, key NOT deleted" onclick="event.stopPropagation();tickCheckBox(' + r.server_id + ', \'' + n + '\', this)">' + (i + 1) + '</button>' +
       '<span class="check-main"><span class="sold-name">' + esc(r.name) + '</span>' +
       '<span class="check-issues">' +
-      (showOwner
-        ? '<span class="check-owner">' + esc(ownerShort(r.owner)) +
-          '</span> - ' : '') +
       '<span class="check-server-name">' + esc(r.server) + '</span>' +
       '</span>' +
       '<span class="check-issues">' +
@@ -8435,6 +8439,12 @@ function checkKeysListHtml(rows, boxOwner, total) {
   return '<div class="sold-list check-list">' + inner +
     pagerHtml('check:' + (total ? 'total' : boxOwner), rows.length) +
     '<div class="check-hint">Tap a row to open the key on its server page.</div></div>';
+}
+function tickCheckBox(serverId, name, btn) {
+  // v6.3.17 item 7: tick the numbered box, then remove from
+  // list only (key NOT deleted).
+  if (btn) { btn.textContent = '\u2713'; btn.classList.add('ticked'); }
+  setTimeout(() => markCheckChecked(serverId, name, btn), 280);
 }
 async function markCheckChecked(serverId, name, btn) {
   // v6.3.13 item 11: list-only removal, persisted server-side.
@@ -9198,6 +9208,7 @@ async function globalSearch() {
    change; the filter branches in filteredClients are removed. */
 let SORT_BY = 'newest'; // v4: newest keys first (was expiry)
 let FILTER_BY = 'all';
+let EXP_ONLY = false; // v6.3.17 item 10: Exp Keys filter (not sort)
 const PAGE_SIZE = 20;
 let SHOWN = PAGE_SIZE;
 /* v6.2.5 (item 2), v6.2.29 (W3, item 1): a key reached from the
@@ -9219,8 +9230,7 @@ function resetListToNewest() {
   PAGER['clients'] = 1;
   clearHighlight();
   PASTED_MATCH = null; // v6.2.25 (item i): drop any pasted-link match
-  const f = document.getElementById('client-filter');
-  if (f) f.value = '';
+  EXP_ONLY = false; // v6.3.17: new key -> full list again
   document.querySelectorAll('#sort-chips .chip-btn').forEach(x => x.classList.toggle('sel', x.dataset.sort === 'newest'));
 }
 /* v4 SPEED: after a key action, update ONLY that key's row from the
@@ -9937,6 +9947,11 @@ function updateSelBar() {
   document.getElementById('sel-all-label').textContent = 'Select all (' + total + ')';
   const allCb = document.getElementById('sel-all');
   allCb.checked = total > 0 && n === total;
+  const expBtn = document.getElementById('exp-keys-btn');
+  if (expBtn) {
+    expBtn.textContent = 'Exp Keys (' + expKeyCount() + ')';
+    expBtn.classList.toggle('sel', EXP_ONLY);
+  }
   const btn = document.getElementById('del-sel-btn');
   btn.style.display = SEL.size ? '' : 'none';
   btn.textContent = 'Delete selected (' + SEL.size + ')';
@@ -10129,8 +10144,20 @@ async function onClientFilterInput() {
   }
   renderClients();
 }
+function expKeyCount() {
+  return (typeof ALL_CLIENTS !== 'undefined' ? ALL_CLIENTS : [])
+    .filter(c => !movedOldOf(c) && isExpiredKey(c)).length;
+}
+function toggleExpKeys(btn) {
+  EXP_ONLY = !EXP_ONLY;
+  SEL.clear(); // never bulk-delete hidden non-expired picks
+  PAGER['clients'] = 1;
+  clearHighlight();
+  renderClients();
+}
 function filteredClients() {
-  const raw = document.getElementById('client-filter').value || '';
+  // v6.3.17 item 10: search box removed; Exp Keys filter only.
+  const raw = '';
   const now = Date.now() / 1000;
   let list;
   if (PASTED_MATCH === false) list = [];
@@ -10141,6 +10168,8 @@ function filteredClients() {
     const f = (pasted !== null ? pasted : raw).toLowerCase();
     list = ALL_CLIENTS.filter(c => c.name.toLowerCase().includes(f));
   }
+  if (EXP_ONLY)
+    list = list.filter(c => !movedOldOf(c) && isExpiredKey(c));
   if (SORT_BY === 'newest') {
     // v6.2.8 (item 4): STRICT creation-time order, newest first. Keys
     // this panel created carry created_at (newest first). Keys with no
@@ -10388,7 +10417,8 @@ function renderClients() {
   }
   const pg = pagerSlice('clients', list);
   SHOWN = pg.start + pg.rows.length;
-  if (!list.length) { el.innerHTML = '<div class="empty">No keys found.</div>'; }
+  if (!list.length) { el.innerHTML = '<div class="empty">' +
+    (EXP_ONLY ? 'No expired keys on this server.' : 'No keys found.') + '</div>'; }
   else {
     el.innerHTML = pg.rows.map(clientCardHtml).join('');
   }
