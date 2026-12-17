@@ -3421,3 +3421,53 @@ body:not(.dashboard-page):not(.settings-page) nav.bottom {
 @keyframes online-lap {
   from { offset-distance: 0%; }
   to { offset-distance: 100%; } }
+
+/* ---- v6.3.17 (10 fixes from his v6.3.16 phone-check) ---- */
+/* item 3: page-number boxes never buried under the fixed
+   version footer — main clearance + pager bottom room */
+main { padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+body[data-role="reseller"] main {
+  padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+.pager-wrap { margin: 10px 0 22px; }
+/* item 4: Online Now rides ON the card frame wire (centred on
+   the border, turning along each edge like a snake on a wire),
+   never sideways across the card */
+.online-runner { offset-path: inset(0 round 18px);
+  offset-anchor: center; offset-rotate: auto; }
+/* items 5+6+7: KEYS TO CHECK / REMINDER names ONE line
+   (slightly smaller), bottom line server + night aligned;
+   numbered tick Box replaces the Checked button */
+.check-main { padding-right: 0; }
+.check-main .sold-name, .rem-name { white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; font-size: 15px;
+  overflow-wrap: normal; }
+.check-num-box { flex: none; width: 40px; height: 40px;
+  border-radius: 12px; border: 2px solid #22C55E;
+  background: rgba(34,197,94,.14); color: #4ADE80;
+  font-size: 16px; font-weight: 900; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  -webkit-tap-highlight-color: transparent; }
+.check-num-box.ticked { background: #22C55E; color: #052e16; }
+.rem-line2 { display: flex; align-items: baseline; gap: 8px;
+  white-space: nowrap; }
+.rem-line2 .rem-server { flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; }
+.rem-line2 .rem-date { flex: none; width: auto;
+  text-align: right; color: #F87171; font-weight: 800;
+  font-size: 13px; }
+/* item 8: Back to servers arrow thicker; item 9: top Back
+   gone, server header pulled up */
+.back-refresh-row .back-btn { min-height: 58px; font-size: 18px;
+  font-weight: 900; padding-left: 52px;
+  clip-path: polygon(0 50%, 36px 0, 36px 16%, 100% 16%,
+    100% 84%, 36px 84%, 36px 100%); }
+.srv-head-card { margin-top: 2px; }
+/* item 10: Exp Keys red box beside Select all (sample);
+   search box removed, area re-laid */
+.sel-bar { display: flex; align-items: center; gap: 10px;
+  flex-wrap: wrap; margin-bottom: 12px; }
+.btn.exp-keys-btn { margin-left: auto; background: #DC2626;
+  color: #fff; border: 0; font-weight: 900; border-radius: 14px;
+  padding: 10px 16px; }
+.btn.exp-keys-btn.sel { background: #7F1D1D;
+  box-shadow: inset 0 0 0 3px #FCA5A5; }
