@@ -4,8 +4,10 @@ function toast(msg, kind) {
   const t = document.getElementById('toast');
   t.textContent = msg;
   /* v6.3.08: copy-success toast is Gold (stands out among the
-     greens); every other toast keeps the emerald. */
+     greens); v6.3.09: last-online toast is Cyan; every other
+     toast keeps the emerald. */
   t.classList.toggle('copy', kind === 'copy');
+  t.classList.toggle('lastonline', kind === 'lastonline');
   t.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
@@ -1289,8 +1291,8 @@ async function showLastOnline(pill, serverId, name) {
     const online = (pill && pill.dataset && pill.dataset.online)
       ? (pill.dataset.online === 'online')
       : ((typeof j.online === 'boolean') ? j.online : undefined);
-    toast(fmtLastOnlineText(online, ts));
-  } catch (e) { toast('Last online unavailable'); }
+    toast(fmtLastOnlineText(online, ts), 'lastonline');
+  } catch (e) { toast('Last online unavailable', 'lastonline'); }
 }
 function bindClientListTap() {
   const list = document.getElementById('client-list');
