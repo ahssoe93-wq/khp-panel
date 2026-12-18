@@ -3591,3 +3591,18 @@ body[data-role="reseller"] main {
 /* v6.3.32: Copied lands near Show inside the card */
 .copied-in-card { max-width: calc(100% - 24px); font-size: 13px; padding: 8px 14px; }
 .last-online-bar { will-change: transform; }
+
+/* v6.3.33: MY SERVERS tap must not select text / pop Google */
+.servers-row, .group-h, .person-h, .online-strip, .down-strip,
+.sec-head, .srv-head-card, .sel-bar {
+  user-select: none; -webkit-user-select: none;
+  -webkit-touch-callout: none; }
+/* Down Servers strip still; Users online now circle moves (JS) */
+.down-strip .dot { will-change: auto; }
+.online-strip .dot.on { will-change: transform, opacity; }
+/* Bulk Change button near Select all */
+.bulk-move-btn { background:#0EA5E9; color:#fff; border:none;
+  font-weight:800; }
+.bulk-move-progress { margin:8px 0; padding:10px 12px; border-radius:12px;
+  background:var(--surface); font-weight:700; }
+.bulk-move-progress .bar { margin-top:8px; }
