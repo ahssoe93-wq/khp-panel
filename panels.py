@@ -33,6 +33,53 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 MM = timezone(timedelta(hours=6, minutes=30))
 
+
+def native_ts(value):
+    """v6.3.38: a backend native Created/Updated stamp -> unix
+    seconds, or 0. 3X-UI's global client record carries
+    createdAt/updatedAt in MILLISECONDS (its Client Information
+    dialog shows both — user screenshot 2026-12-19, correcting
+    the old '3X-UI gives no Created' claim); inbound-settings
+    copies may carry created_at/updated_at; Marzban carries an
+    ISO created_at and NO updated_at. Accept ms, seconds and
+    ISO strings; anything unparseable is 0 = unknown, never
+    guessed."""
+    if value in (None, "", 0):
+        return 0
+    if isinstance(value, (int, float)):
+        v = int(value)
+        if v >= 10 ** 12:  # milliseconds
+            v //= 1000
+        return v if v > 0 else 0
+    s = str(value).strip()
+    if s.isdigit():
+        return native_ts(int(s))
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+def _native_times(rec):
+    """(created, updated) unix seconds from a raw backend client
+    record, whichever field spelling it carries."""
+    if not isinstance(rec, dict):
+        return 0, 0
+    created = 0
+    for k in ("createdAt", "created_at", "createTime", "created"):
+        created = native_ts(rec.get(k))
+        if created:
+            break
+    updated = 0
+    for k in ("updatedAt", "updated_at", "updateTime", "updated"):
+        updated = native_ts(rec.get(k))
+        if updated:
+            break
+    return created, updated
+
 GB_BYTES = {
     400: 429496729600,
     500: 536870912000,
@@ -552,6 +599,14 @@ def merge_xui_clients(outline, vless):
             "method": (ol or {}).get("method",
                                      "chacha20-ietf-poly1305"),
             "password": (ol or {}).get("password", ""),
+            # v6.3.38: native Created (earliest side) / Updated
+            # (latest side) ride through the merge.
+            "created_at": min(
+                [s["created_at"] for s in sides
+                 if s.get("created_at")], default=0),
+            "native_updated_at": max(
+                [s.get("native_updated_at") or 0 for s in sides],
+                default=0),
         }
         if online is not None:
             rec["online"] = online
@@ -803,6 +858,7 @@ class XuiClient:
             total_gb = c.get("totalGB") or 0
             expiry_ms = c.get("expiryTime") or 0
             expiry = expiry_ms / 1000 if expiry_ms else 0
+            _nc, _nu = _native_times(c)
             clients.append({
                 "name": email,
                 "id": c.get("id"),
@@ -819,6 +875,11 @@ class XuiClient:
                 # from here instead of re-fetching the inbound.
                 # public_client() never copies it to the browser.
                 "subId": c.get("subId"),
+                # v6.3.38: native Created/Updated when the
+                # settings copy carries them (the global record
+                # read by get_client is the fuller source).
+                "created_at": _nc,
+                "native_updated_at": _nu,
             })
             _remember_subid(getattr(self, "_cache_key", None), email,
                             c.get("subId"))
@@ -913,6 +974,8 @@ class XuiClient:
                         # subId rides along so a VLESS-only client's
                         # Sub-info tap needs no re-fetch either.
                         "subId": c.get("subId"),
+                        "created_at": _native_times(c)[0],
+                        "native_updated_at": _native_times(c)[1],
                     }
                     merged[uid] = rec
                     order.append(uid)
@@ -925,6 +988,12 @@ class XuiClient:
                                    or expiry > rec["expiry"]):
                         rec["expiry"] = expiry
                     rec["enable"] = rec["enable"] and enable
+                    _nc, _nu = _native_times(c)
+                    if _nc and (not rec.get("created_at")
+                                or _nc < rec["created_at"]):
+                        rec["created_at"] = _nc
+                    rec["native_updated_at"] = max(
+                        rec.get("native_updated_at") or 0, _nu)
                     if not rec.get("subId") and c.get("subId"):
                         rec["subId"] = c.get("subId")
                     if v["id"] not in rec["inbounds"]:
@@ -1644,6 +1713,14 @@ class XuiClient:
         used = obj.get("usedTraffic")
         if used is None:
             used = client.get("usedTraffic") or 0
+        # v6.3.38: the global client record is where 3X-UI keeps
+        # Created/Updated (createdAt/updatedAt ms — its Client
+        # Information dialog); read them from client or obj.
+        _nc, _nu = _native_times(client)
+        if not _nc or not _nu:
+            _oc, _ou = _native_times(obj)
+            _nc = _nc or _oc
+            _nu = _nu or _ou
         return {
             "name": client.get("email", email),
             "enable": bool(client.get("enable", True)),
@@ -1654,6 +1731,8 @@ class XuiClient:
                                     expiry, used, client.get("totalGB") or 0),
             "method": client.get("method", "chacha20-ietf-poly1305"),
             "password": client.get("password", ""),
+            "created_at": _nc,
+            "native_updated_at": _nu,
         }
 
     @_locked_backend
@@ -2166,18 +2245,9 @@ class MarzbanClient:
                     last_online = None
             # v6.2.8 (item 4): Marzban users carry their own created_at
             # (ISO) — map it to unix so the "Newest" sort has a real
-            # creation time for keys this panel did not create (3X-UI
-            # has no such field; those fall back to list position).
-            created = 0
-            ca = u.get("created_at")
-            if ca:
-                try:
-                    cdt = datetime.fromisoformat(str(ca).replace("Z", "+00:00"))
-                    if cdt.tzinfo is None:
-                        cdt = cdt.replace(tzinfo=timezone.utc)
-                    created = int(cdt.timestamp())
-                except (ValueError, TypeError):
-                    created = 0
+            # creation time for keys this panel did not create.
+            # Marzban records NO updated_at (verified 2026-12-19).
+            created = native_ts(u.get("created_at"))
             out.append({
                 "name": u.get("username", ""),
                 "enable": enable,
@@ -2234,6 +2304,12 @@ class MarzbanClient:
                                     expire, used, limit),
             "method": meth,
             "password": pw,
+            # v6.3.38 (ShweShwe): get_user dropped created_at, so a
+            # Move stamped the move day as Created and KEYS TO
+            # CHECK false-flagged the term. Carry it like
+            # list_users does. No native updated_at exists.
+            "created_at": native_ts(u.get("created_at")),
+            "native_updated_at": 0,
         }
 
     def subscription_link(self, username):
