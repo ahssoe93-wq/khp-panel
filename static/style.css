@@ -3512,12 +3512,18 @@ body[data-role="reseller"] main {
    from v6.3.21 — small, on the frame wire, no CSS animation. */
 
 /* v6.3.23 flexible Online Now ribbon hugging frame */
+/* v6.3.24: each letter segment is its NATURAL glyph width
+   (JS-measured) — fixed 8px segments overlapped wide O/W
+   edges (broken look) and spread narrow i/l apart (sparse). */
 .online-runner { background: none; box-shadow: none; padding: 0;
-  display: block; }
+  display: block; overflow: visible; }
 .online-runner .or-ch { position: absolute; left: 0; top: 0;
-  width: 8px; height: 18px; display: flex; align-items: center;
+  width: auto; height: 18px; display: flex; align-items: center;
   justify-content: center; background: #22C55E; color: #052e16;
   font-size: 11px; font-weight: 800; line-height: 1;
+  letter-spacing: 0; white-space: nowrap; overflow: visible;
   will-change: transform; }
-.online-runner .or-ch:first-child { border-radius: 9px 0 0 9px; }
-.online-runner .or-ch:last-child { border-radius: 0 9px 9px 0; }
+.online-runner .or-ch:first-child { border-radius: 9px 0 0 9px;
+  padding-left: 6px; }
+.online-runner .or-ch:last-child { border-radius: 0 9px 9px 0;
+  padding-right: 6px; }
