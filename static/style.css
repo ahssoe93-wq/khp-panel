@@ -3544,3 +3544,14 @@ body[data-role="reseller"] main {
 /* (3) Online Now runners gone — hide any stale runner
    element from an older cached page. Online badge stays. */
 .online-runner { display: none !important; }
+
+/* (4) Online badge bounce KEPT, entered server only:
+   badges elsewhere (dashboard/search/other lists) are
+   still, so they add no background animation load. */
+.pill-online { animation: none !important; will-change: auto; }
+.pill-online::after { animation: none !important; }
+#client-list .pill-online {
+  animation: pill-online-bounce 1.1s ease-in-out infinite !important;
+  will-change: transform; }
+#client-list .pill-online::after {
+  animation: pill-online-glow 1.1s ease-in-out infinite !important; }
