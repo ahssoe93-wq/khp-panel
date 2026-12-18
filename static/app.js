@@ -75,7 +75,7 @@ async function api(path, opts) {
    create round-trip that gesture may be spent, so the old
    execCommand fallback runs next; when both fail the caller shows
    the on-screen Copy button instead of claiming success. */
-async function copyText(text, msg) {
+async function copyText(text, msg, card) {
   let ok = false;
   try {
     await navigator.clipboard.writeText(text);
@@ -92,7 +92,8 @@ async function copyText(text, msg) {
       ta.remove();
     } catch (e2) { ok = false; }
   }
-  toast(msg || (ok ? 'Copied' : 'Copy failed — tap Copy to try again'),
+  if (ok && card) copiedInCard(card, msg || 'Copied');
+  else toast(msg || (ok ? 'Copied' : 'Copy failed — tap Copy to try again'),
         ok ? 'copy' : undefined);
   return ok;
 }
@@ -231,18 +232,50 @@ function fitHeaderTitle() {
 }
 fitHeaderTitle();
 
-/* v6.3.26: ONE standard key-name font size everywhere.
-   fitKeyNames no longer shrinks long names (KyawOo looked
-   bigger than ChawsuHlaing, whose name was cut at the 10px
-   floor) — the blue pill widens for a long name instead,
-   and only an extreme name wraps inside its pill, never
-   truncated. Kept as a no-op clearing any stale inline
-   size from an older cached render. */
+/* v6.3.29: standard 13px key-name font; ONLY a long name
+   shrinks slightly (0.25px steps, floor 10px) so it fits
+   one line inside its pill — pill never widens into the
+   badges, never wraps, never truncates (ThuKhaAung /
+   HtetAungKyaw). Short names stay exactly 13px. */
 function fitKeyNames(root) {
+  if (!fitKeyNames._fontHook && document.fonts &&
+      document.fonts.ready) {
+    fitKeyNames._fontHook = true;
+    document.fonts.ready.then(function () { fitKeyNames(); });
+  }
   var els = (root || document).querySelectorAll('.name-text');
-  for (var i = 0; i < els.length; i++) els[i].style.fontSize = '';
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i], pill = el.parentElement;
+    if (!pill) continue;
+    el.style.fontSize = '13px';
+    pill.style.maxWidth = '';
+    var avail = pill.parentElement ? pill.parentElement.clientWidth : 0;
+    if (pill.parentElement) {
+      var sibs = pill.parentElement.children;
+      for (var j = 0; j < sibs.length; j++)
+        if (sibs[j] !== pill) avail -= sibs[j].offsetWidth + 8;
+    }
+    if (!avail) continue;
+    pill.style.maxWidth = avail + 'px';
+    var size = 13;
+    var probe = fitKeyNames._probe;
+    if (!probe) {
+      probe = fitKeyNames._probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden;' +
+        'white-space:nowrap;font-weight:700;left:-9999px;top:0';
+      document.body.appendChild(probe);
+    }
+    probe.style.font = getComputedStyle(el).font;
+    probe.textContent = el.textContent;
+    while (size > 10) {
+      probe.style.fontSize = size + 'px';
+      if (probe.offsetWidth <= avail - 18) break;
+      size -= 0.25;
+      el.style.fontSize = size + 'px';
+    }
+  }
 }
-/* v6.3.28: green server dots TWINKLE (his order) — MY
+/* v6.3.29: green dots TWINKLE IN SYNC, red down dots PULSE (his order) — MY
    SERVERS rows + entered server header dot only. JS-driven
    (MIUI Remove animations kills CSS), one shared rAF loop,
    visible dots only, pauses when tab hidden. Offline/red
@@ -253,7 +286,8 @@ function fitKeyNames(root) {
     raf = requestAnimationFrame(frame);
     if (document.hidden) return;
     var dots = document.querySelectorAll(
-      '.servers-row .dot.on, #srv-dot.on');
+      '.servers-row .dot.on, #srv-dot.on, ' +
+      '.servers-row .dot.off, #srv-dot.off, .down-strip .dot.off');
     var vh = window.innerHeight || 800;
     for (var i = 0; i < dots.length; i++) {
       var r = dots[i].getBoundingClientRect();
@@ -265,13 +299,24 @@ function fitKeyNames(root) {
         }
         continue;
       }
-      var ph = (t / 900 + i * 0.37) % 1;
+      var ph = (t / 900) % 1; /* v6.3.29: ALL green in sync */
       var k = 0.5 - 0.5 * Math.cos(ph * Math.PI * 2);
-      dots[i].style.opacity = (0.45 + 0.55 * k).toFixed(3);
-      dots[i].style.transform =
-        'scale(' + (0.82 + 0.38 * k).toFixed(3) + ')';
-      dots[i].style.boxShadow =
-        '0 0 ' + (4 + 10 * k).toFixed(1) + 'px #22C55E';
+      if (dots[i].classList.contains('off')) {
+        /* v6.3.29: down = red pulse + glow, unmistakable */
+        dots[i].style.opacity = '1';
+        dots[i].style.transform =
+          'scale(' + (1 + 0.5 * k).toFixed(3) + ')';
+        dots[i].style.boxShadow =
+          '0 0 ' + (6 + 14 * k).toFixed(1) + 'px #EF4444, ' +
+          '0 0 0 ' + (2 + 5 * k).toFixed(1) +
+          'px rgba(239,68,68,.35)';
+      } else {
+        dots[i].style.opacity = (0.45 + 0.55 * k).toFixed(3);
+        dots[i].style.transform =
+          'scale(' + (0.82 + 0.38 * k).toFixed(3) + ')';
+        dots[i].style.boxShadow =
+          '0 0 ' + (4 + 10 * k).toFixed(1) + 'px #22C55E';
+      }
     }
   }
   raf = requestAnimationFrame(frame);
@@ -1486,8 +1531,30 @@ function bindClientListTap() {
    fired swipe is swallowed so Show/buttons never double-fire. */
 let SWIPE_SUPPRESS_CLICK_UNTIL = 0;
 function copiedToast(name, kind) {
-  const root = String(name || '').split('__')[0] || String(name || '');
+  /* name ONLY — strip __date and (date) forms, no date shown */
+  const root = String(name || '').split(/__|\(/)[0]
+    .replace(/∞+$/, '').trim() || String(name || '');
   return root + "'s " + kind + ' Copied';
+}
+let copiedCardTimer = null;
+function copiedInCard(card, msg) {
+  if (!card) { toast(msg, 'copy'); return; }
+  card.querySelectorAll('.copied-in-card').forEach(e => e.remove());
+  const d = document.createElement('div');
+  d.className = 'copied-in-card';
+  d.textContent = msg;
+  card.appendChild(d);
+  const t0 = performance.now();
+  (function rise(t) {
+    const p = Math.min(1, (t - t0) / 260);
+    const e = 1 - Math.pow(1 - p, 3);
+    d.style.opacity = e.toFixed(3);
+    d.style.transform = 'translateX(-50%) translateY(' +
+      ((1 - e) * 26).toFixed(1) + 'px)';
+    if (p < 1 && d.isConnected) requestAnimationFrame(rise);
+  })(t0);
+  clearTimeout(copiedCardTimer);
+  copiedCardTimer = setTimeout(() => d.remove(), 2200);
 }
 async function swipeCopyKey(card) {
   const info = cardFromTap(card);
@@ -1495,7 +1562,7 @@ async function swipeCopyKey(card) {
   const gb = rec && rec.limit ? Math.round(rec.limit / 1073741824) : 0;
   if (info.proto !== 'vless') {
     await copyLink(info.serverId, info.name, {disabled: false},
-      'outline', gb, copiedToast(info.name, 'Outline'));
+      'outline', gb, copiedToast(info.name, 'Outline'), card);
     return;
   }
   try {
@@ -1526,7 +1593,7 @@ async function swipeCopyKey(card) {
         'onclick="closeActionModal()">Cancel</button>');
     } else if (all.length === 1) {
       await copyText(withGbFragment(all[0], info.serverId,
-        info.name, gb), msg);
+        info.name, gb), msg, card);
     } else if (all.length > 1) {
       const n = esc(info.name).replace(/'/g, "\\'");
       openActionModal('Vless \u2014 ' + info.name,
@@ -10601,27 +10668,29 @@ function withGbFragment(link, serverId, name, gb) {
   const frag = keyFragment(name, resolveGbInt(serverId, name, gb));
   return String(link).split('#')[0] + '#' + encodeURIComponent(frag);
 }
-async function copyLink(serverId, name, btn, proto, gb, msg) {
+async function copyLink(serverId, name, btn, proto, gb, msg, card) {
+  card = card || (btn && btn.closest ? btn.closest('.card') : null);
   btn.disabled = true;
   try {
     if (proto === 'vless') {
       // vless: copy the WS link (primary); the XHTTP link is on the key card.
       const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
-      await copyText(withGbFragment(j.links.ws || j.link, serverId, name, gb), msg || 'WS link copied');
+      await copyText(withGbFragment(j.links.ws || j.link, serverId, name, gb), msg || copiedToast(name, 'Vless'), card);
     } else {
       const j = await api('/api/server/' + serverId + '/link/' + encodeURIComponent(name));
-      await copyText(withGbFragment(j.link, serverId, name, gb), msg || 'Link copied');
+      await copyText(withGbFragment(j.link, serverId, name, gb), msg || copiedToast(name, 'Outline'), card);
     }
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false;
 }
-async function copyVlessLink(serverId, name, which, btn, gb, msg) {
+async function copyVlessLink(serverId, name, which, btn, gb, msg, card) {
+  card = card || (btn && btn.closest ? btn.closest('.card') : null);
   btn.disabled = true;
   try {
     const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
     const link = j.links[which];
     if (!link) throw new Error('no ' + which.toUpperCase() + ' link on this server');
-    await copyText(withGbFragment(link, serverId, name, gb), msg || (which.toUpperCase() + ' link copied'));
+    await copyText(withGbFragment(link, serverId, name, gb), msg || copiedToast(name, 'Vless'), card);
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false;
 }
@@ -10660,7 +10729,7 @@ async function handleVlessBtn(serverId, name, btn, gb) {
         row.style.display = '';
       }
     } else if (all.length === 1) {
-      await copyText(withGbFragment(all[0], serverId, name, gb), 'Vless link copied');
+      await copyText(withGbFragment(all[0], serverId, name, gb), copiedToast(name, 'Vless'), card);
     } else if (all.length > 1) {
       if (row) {
         row.innerHTML = all.map(l =>
