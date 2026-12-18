@@ -256,7 +256,12 @@ function fitKeyNames(root) {
     el.style.fontSize = '13px';
     pill.style.maxWidth = '';
     var avail = pill.parentElement ? pill.parentElement.clientWidth : 0;
-    if (pill.parentElement) {
+    /* v6.3.33: expired/expiring rows put the pill inside .grow
+       whose other child is the muted line BELOW it — subtracting
+       siblings shrank avail and truncated names. Only subtract
+       siblings on the same flex row (cc-name). */
+    if (pill.parentElement &&
+        pill.parentElement.classList.contains('cc-name')) {
       var sibs = pill.parentElement.children;
       for (var j = 0; j < sibs.length; j++)
         if (sibs[j] !== pill) avail -= sibs[j].offsetWidth + 8;
@@ -305,7 +310,7 @@ function fitKeyNames(root) {
     if (document.hidden) return;
     var dots = document.querySelectorAll(
       '.servers-row .dot.on, #srv-dot.on, ' +
-      '.servers-row .dot.off, #srv-dot.off, .down-strip .dot.off');
+      '.servers-row .dot.off, #srv-dot.off, .online-strip .dot.on');
     var vh = window.innerHeight || 800;
     for (var i = 0; i < dots.length; i++) {
       var r = dots[i].getBoundingClientRect();
@@ -8985,12 +8990,14 @@ function expiredRowHtml(c) {
   const expOpen = EXP_OPEN.has(expKey);
   // v6.3.18 item 6: Show is GOLD (like the server-card Show) and
   // sits under the Expired badge on the right, not bottom-left.
+  // v6.3.33: tap ANYWHERE on expired card -> its server/key
+  // (checkbox + Show + action buttons stopPropagation).
   return '<div class="card client exp-half' + frameClass(c) + (delFail ? ' exp-del-failed' : '') + (expOpen ? ' exp-open' : '') +
-    '" data-check-server="' + c.server_id + '" data-check-key="' + esc(c.name) + '"><div class="row">' +
+    '" style="cursor:pointer" onclick="goSoldKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', event)" data-check-server="' + c.server_id + '" data-check-key="' + esc(c.name) + '"><div class="row">' +
     (movedOldOf(c) ? '' :
     '<input type="checkbox" class="key-check exp-sel" data-server="' + c.server_id +
     '" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked +
-    ' onchange="toggleExpSel(this)">') +
+    ' onclick="event.stopPropagation()" onchange="toggleExpSel(this)">') +
     // v6.2.15 (item 8): the expired key's NAME is tappable — it jumps
     // straight to that key (server page ?key= search highlight, same as
     // the sold-box buyer rows). The checkbox and buttons are untouched.
@@ -9007,10 +9014,10 @@ function expiredRowHtml(c) {
     graceCountdownHtml(c) +
     (movedOldOf(c) || VIEW_AS || !expOpen ? '' :
     '<div class="actions">' +
-    '<button class="btn ghost sm" onclick="copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Outline</button>' +
+    '<button class="btn ghost sm" onclick="event.stopPropagation();copyLink(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\', ' + Math.round((c.limit || 0) / 1073741824) + ')">Outline</button>' +
     '<button class="btn ghost sm" onclick="event.stopPropagation();confirmGbReset(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">GB Reset</button>' +
-    '<button class="btn ghost sm" onclick="openEditModal(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>' +
-    '<button class="btn ghost sm red" onclick="deleteKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Delete</button>' +
+    '<button class="btn ghost sm" onclick="event.stopPropagation();openEditModal(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', ' + Math.round((c.limit || 0) / 1073741824) + ', \'' + nameDateISO(c.name) + '\', \'' + proto + '\')">Edit</button>' +
+    '<button class="btn ghost sm red" onclick="event.stopPropagation();deleteKey(' + c.server_id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\', this, \'' + proto + '\')">Delete</button>' +
     '</div>') + '</div>';
 }
 let EXP_OPEN = new Set();
@@ -10166,6 +10173,9 @@ function updateSelBar() {
   const btn = document.getElementById('del-sel-btn');
   btn.style.display = SEL.size ? '' : 'none';
   btn.textContent = 'Delete selected (' + SEL.size + ')';
+  const bm = document.getElementById('bulk-move-btn');
+  if (bm) { bm.style.display = SEL.size ? '' : 'none';
+    bm.textContent = 'Change Servers in Bulk (' + SEL.size + ')'; }
 }
 async function deleteSelected() {
   const btn = document.getElementById('del-sel-btn');
@@ -10191,6 +10201,82 @@ async function deleteSelected() {
       scheduleQuietSync(SERVER_ID);
     } catch (e) { toast('Bulk delete failed: ' + e.message); }
   });
+}
+
+/* v6.3.33: Change Servers in Bulk — up to 100, background job,
+   progress, all-or-nothing (backend). Button near Select all,
+   appears after selection. Light: one poll/sec while running. */
+let BULK_MOVE_POLL = null;
+function bulkMoveNames() {
+  const seen = new Set(), out = [];
+  SEL.forEach(k => { const n = k.slice(k.indexOf(':') + 1);
+    if (!seen.has(n)) { seen.add(n); out.push(n); } });
+  return out;
+}
+async function openBulkMove() {
+  const names = bulkMoveNames();
+  const box = document.getElementById('bulk-move-box');
+  if (!box || !names.length) return;
+  if (names.length > 100) { toast('Max 100 keys at a time'); return; }
+  box.innerHTML = '<div class="bulk-move-progress">Loading servers…</div>';
+  try {
+    if (!MOVE_SERVERS) {
+      const j = await api('/api/servers'); MOVE_SERVERS = j.servers || [];
+    }
+    const src = (MOVE_SERVERS || []).find(x => x.id === SERVER_ID);
+    const rows = (MOVE_SERVERS || [])
+      .filter(x => !src || x.owner === src.owner)
+      .map(x => x.id === SERVER_ID
+        ? '<button type="button" class="move-pick current" disabled><span class="move-pick-name"><b>' + esc(x.name) + '</b></span><span class="move-hint">Current server</span></button>'
+        : '<button type="button" class="move-pick" onclick="startBulkMove(' + x.id + ', this)"><span class="move-pick-name"><span class="move-pick-flag">' + flagFor(x.country) + '</span><b>' + esc(x.name) + '</b> <span class="muted small">— ' + esc(countryName(x.country)) + '</span></span><span class="move-hint">Move ' + names.length + ' keys here</span></button>')
+      .join('');
+    box.innerHTML = '<div class="bulk-move-progress"><div>Change ' +
+      names.length + ' keys to:</div>' + rows +
+      '<div class="muted small">Same name, password, GB, expiry. ' +
+      'All move, or none move.</div></div>';
+    box.scrollIntoView({behavior: 'smooth', block: 'center'});
+  } catch (e) { box.innerHTML = ''; toast('Could not load servers: ' + e.message); }
+}
+async function startBulkMove(targetId, el) {
+  const names = bulkMoveNames();
+  const box = document.getElementById('bulk-move-box');
+  if (el) el.disabled = true;
+  try {
+    const j = await api('/api/server/' + SERVER_ID + '/bulk-move-key', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({target_server_id: targetId, names})});
+    pollBulkMove(j.job_id, targetId, names.length);
+  } catch (e) {
+    toast('Bulk change failed: ' + e.message);
+    if (el) el.disabled = false;
+  }
+}
+function pollBulkMove(jobId, targetId, total) {
+  const box = document.getElementById('bulk-move-box');
+  if (BULK_MOVE_POLL) clearInterval(BULK_MOVE_POLL);
+  const tick = async () => {
+    try {
+      const j = await api('/api/bulk-move-job/' + jobId);
+      const pct = j.total ? Math.round(100 * (j.done || 0) / j.total) : 0;
+      if (box) box.innerHTML = '<div class="bulk-move-progress">' +
+        esc(j.phase || j.status || 'Working') + ' — ' + (j.done || 0) +
+        ' / ' + (j.total || total) +
+        '<div class="bar"><i style="width:' + pct + '%"></i></div></div>';
+      if (j.status === 'done') {
+        clearInterval(BULK_MOVE_POLL); BULK_MOVE_POLL = null;
+        toast('Moved ' + (j.moved || total) + ' keys');
+        location.href = '/server/' + targetId;
+      } else if (j.status === 'failed' || j.status === 'error') {
+        clearInterval(BULK_MOVE_POLL); BULK_MOVE_POLL = null;
+        if (box) box.innerHTML = '<div class="bulk-move-progress">' +
+          'Bulk change stopped — no keys moved. ' +
+          esc(j.error || '') + '</div>';
+        toast('Bulk change failed — no keys moved');
+      }
+    } catch (e) { /* keep polling, light */ }
+  };
+  tick();
+  BULK_MOVE_POLL = setInterval(tick, 1000);
 }
 /* v6.1: bulk create modal. */
 let BULK_LAST_LINKS = [];
