@@ -3490,24 +3490,19 @@ body[data-role="reseller"] main {
   border-radius: 999px; margin-top: 0; }
 .card.client .exp-show-btn:hover { background: #F59E0B; color: #1c1005; }
 
-/* ---- v6.3.20 (Online Now snake FIX, his video မနက် ၆:၂၄) ----
-   v6.3.19 beads started at opacity:0 and relied on a CSS
-   offset-path keyframe animation to appear — on his phone
-   (MIUI Remove animations / reduced motion) that animation
-   never ran, so tapping Online showed nothing. Beads are now
-   opacity:1, positioned by JS transform along the frame path
-   (10px inside the border, 15px beads — never crosses the
-   border or touches the next card), letters stay upright and
-   readable on every edge. No CSS animation drives the snake. */
-.online-runner { inset: 0; background: none; box-shadow: none;
-  padding: 0; display: block; offset-path: none; animation: none;
-  overflow: visible; pointer-events: none; }
-.online-runner .snake-bead { position: absolute; left: 0; top: 0;
-  width: 15px; height: 15px; border-radius: 50%;
-  background: #22C55E; color: #052e16; font-size: 10px;
-  font-weight: 900; line-height: 15px; text-align: center;
-  box-shadow: 0 2px 6px rgba(0,0,0,.35); pointer-events: none;
-  opacity: 1; animation: none; will-change: transform; }
-.online-runner .snake-head { width: 17px; height: 17px;
-  background: #4ADE80;
-  box-shadow: 0 0 0 2px #052e16 inset, 0 2px 8px rgba(0,0,0,.4); }
+/* ---- v6.3.21 (Online Now back to previous style, his order
+   မနက် ၆:၃၂): ONE small pill ON the frame wire, JS transform
+   only (no CSS animation — MIUI remove-animations phone).
+   Height ~19px centred on the border extends ~10px out, less
+   than the 14px card gap, so the next card is never touched.
+   Only entered-server Online keys, visible ones only. ---- */
+.online-runner { position: absolute; left: 0; top: 0; z-index: 5;
+  display: flex; align-items: center; gap: 4px;
+  background: #22C55E; color: #052e16; font-size: 11px;
+  font-weight: 800; line-height: 1; padding: 4px 8px;
+  border-radius: 999px; box-shadow: 0 2px 6px rgba(0,0,0,.35);
+  pointer-events: none; white-space: nowrap; opacity: 1;
+  offset-path: none; animation: none; transition: none;
+  will-change: transform; }
+.online-runner .lo-dot { width: 6px; height: 6px; border-radius: 50%;
+  background: currentColor; flex: none; animation: none; }
