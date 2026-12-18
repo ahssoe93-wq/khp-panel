@@ -3567,3 +3567,23 @@ body[data-role="reseller"] main {
 /* Green server dots twinkle — JS-driven (twinkleDots in
    app.js), resting state fully visible. */
 .servers-row .dot.on, #srv-dot.on { will-change: transform, opacity; }
+
+/* ---- v6.3.29 ---- */
+/* Long names: pill capped, one line, no overflow into badges */
+.client .name { max-width: 100%; min-width: 0; overflow: hidden;
+  flex: 0 1 auto; }
+.client .cc-name .name { flex: 0 1 auto; }
+.client .name-text { white-space: nowrap; overflow: hidden; }
+/* Copied: GREEN (his approval), jumps up INSIDE the key card */
+#toast.copy { background: #00E676; color: #000; }
+.card.client { position: relative; }
+.copied-in-card { position: absolute; left: 50%; bottom: 10px;
+  transform: translateX(-50%) translateY(26px); opacity: 0;
+  background: #00E676; color: #000; font-weight: 800;
+  font-size: 15px; padding: 10px 20px; border-radius: 24px;
+  white-space: nowrap; max-width: 92%; overflow: hidden;
+  text-overflow: ellipsis; z-index: 5; pointer-events: none;
+  box-shadow: 0 4px 18px rgba(0,230,118,.45); }
+/* Dots: green sync twinkle + red down pulse (JS-driven) */
+.servers-row .dot.off, #srv-dot.off, .down-strip .dot.off {
+  will-change: transform, box-shadow; }
