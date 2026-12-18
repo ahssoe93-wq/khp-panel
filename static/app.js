@@ -238,6 +238,12 @@ fitHeaderTitle();
    badges, never wraps, never truncates (ThuKhaAung /
    HtetAungKyaw). Short names stay exactly 13px. */
 function fitKeyNames(root) {
+  if (!root && !fitKeyNames._second) {
+    fitKeyNames._second = true;
+    requestAnimationFrame(function () {
+      fitKeyNames._second = false; fitKeyNames();
+    });
+  }
   if (!fitKeyNames._fontHook && document.fonts &&
       document.fonts.ready) {
     fitKeyNames._fontHook = true;
@@ -256,6 +262,9 @@ function fitKeyNames(root) {
         if (sibs[j] !== pill) avail -= sibs[j].offsetWidth + 8;
     }
     if (!avail) continue;
+    /* v6.3.32: safety margin — grid gap + pill padding made
+       avail a few px optimistic and 2027 truncated. */
+    avail = Math.max(60, avail - 6);
     pill.style.maxWidth = avail + 'px';
     var size = 13;
     var probe = fitKeyNames._probe;
@@ -267,9 +276,18 @@ function fitKeyNames(root) {
     }
     probe.style.font = getComputedStyle(el).font;
     probe.textContent = el.textContent;
-    while (size > 10) {
+    while (size > 8.5) {
       probe.style.fontSize = size + 'px';
-      if (probe.offsetWidth <= avail - 18) break;
+      if (probe.offsetWidth <= avail - 24) break;
+      size -= 0.25;
+      el.style.fontSize = size + 'px';
+    }
+    /* v6.3.32: verify against the REAL pill — if it still
+       overflows (late badge/font layout), shrink a touch
+       more. Pill never widens, name never truncates. */
+    var guard = 0;
+    while (size > 8.5 && guard++ < 24 &&
+           pill.scrollWidth > pill.clientWidth + 1) {
       size -= 0.25;
       el.style.fontSize = size + 'px';
     }
@@ -1458,6 +1476,19 @@ function lastOnlineBar(pill, text, online) {
   bar.className = 'last-online-bar ' + (online ? 'online' : 'offline');
   bar.innerHTML = '<span class="lo-dot"></span><span>' + esc(text) + '</span>';
   card.appendChild(bar);
+  if (online) {
+    /* v6.3.32: Online Now JUMPS for 3 seconds (JS-driven,
+       MIUI-proof), like the Online badge bounce. */
+    var t0 = performance.now();
+    (function jump(now) {
+      if (!bar.isConnected) return;
+      var el = now - t0;
+      if (el >= 3000) { bar.style.transform = ''; return; }
+      var y = -Math.abs(Math.sin(el / 3000 * Math.PI * 6)) * 7;
+      bar.style.transform = 'translateY(' + y.toFixed(1) + 'px)';
+      requestAnimationFrame(jump);
+    })(t0);
+  }
   setTimeout(() => {
     bar.classList.add('hide');
     setTimeout(() => bar.remove(), 350);
@@ -1546,12 +1577,16 @@ function copiedInCard(card, msg) {
   card.appendChild(d);
   const t0 = performance.now();
   (function rise(t) {
-    const p = Math.min(1, (t - t0) / 260);
+    /* v6.3.32: jumps UP INTO the card, landing near Show
+       (bottom-right), from below the card edge. */
+    const p = Math.min(1, (t - t0) / 420);
     const e = 1 - Math.pow(1 - p, 3);
-    d.style.opacity = e.toFixed(3);
-    d.style.transform = 'translateX(-50%) translateY(' +
-      ((1 - e) * 26).toFixed(1) + 'px)';
+    const hop = Math.sin(p * Math.PI) * -14;
+    d.style.opacity = Math.min(1, p * 2).toFixed(3);
+    d.style.transform = 'translateY(' +
+      ((1 - e) * 64 + hop).toFixed(1) + 'px)';
     if (p < 1 && d.isConnected) requestAnimationFrame(rise);
+    else if (d.isConnected) d.style.transform = 'translateY(0)';
   })(t0);
   clearTimeout(copiedCardTimer);
   copiedCardTimer = setTimeout(() => d.remove(), 2200);
@@ -1779,9 +1814,16 @@ function bindScrollArrows() {
       } else if (onServer) {
         window.scrollTo({top: 0, behavior: 'smooth'});
       } else {
-        // v6.3.16 item 6: Up = the main server place (MY
-        // SERVERS), NOT the dashboard very top.
-        if (!scrollServersCardIntoView(null, true))
+        /* v6.3.32: Up = MY SERVERS area IN FULL at once —
+           expand the card and land its top fully in view. */
+        try {
+          var mk = IS_ADMIN ? 'owner:admin' : 'own';
+          if (typeof EXPANDED !== 'undefined') EXPANDED.add(mk);
+          localStorage.setItem('khp_servers_' + BODY_USER + '_open', mk);
+          renderServers();
+        } catch (e) {}
+        if (!scrollServersCardIntoView(
+              IS_ADMIN ? 'owner:admin' : 'own', true))
           window.scrollTo({top: 0, behavior: 'smooth'});
       }
       setTimeout(update, 700);
@@ -3322,7 +3364,7 @@ function initSettings() {
   // v6.2.26 (W5, item 16): direct load — the template already sets
   // body.settings-page, but re-assert it (a snapshot restore can
   // rebuild <main> without the class).
-  if (document.body && document.body.classList) document.body.classList.add('settings-page');
+  if (document.body && document.body.classList) { document.body.classList.add('settings-page'); document.body.classList.remove('dashboard-page'); }
   loadSettings();
   loadBackupStatus();  // v6.2.0
   setTimeout(() => prefetchTab('/dashboard'), 800);
@@ -5712,7 +5754,9 @@ function renderServers() {
   // see their own servers as ONE SERVERS card (v6.2.51 item 7 — no
   // country accordion any more).
   if (IS_ADMIN) { renderServersByOwner(el, list, f);
-    applyReturnHighlight(); return; }
+    applyReturnHighlight();
+    try { bindScrollArrows(); bindLongPressMyServers(); } catch (e) {}
+    return; }
   // v6.2.51 (item 7): the reseller's own servers are ONE SERVERS
   // card (no country accordion any more) — same card as the
   // admin's MINE / channel cards, key 'own'.
@@ -5911,7 +5955,11 @@ function scrollServersCardIntoView(key, smooth) {
   } catch (e) { head = null; }
   if (!head) return false;
   try {
-    if (head.scrollIntoView) head.scrollIntoView({block: 'start',
+    /* v6.3.32: land BELOW the sticky header, card top fully
+       visible (scrollIntoView hid it under the header). */
+    var y = head.getBoundingClientRect().top +
+      (window.scrollY || 0) - 72;
+    window.scrollTo({top: Math.max(0, y),
       behavior: smooth ? 'smooth' : 'auto'});
   } catch (e) {
     try { head.scrollIntoView(); } catch (e2) { return false; }
@@ -11838,6 +11886,11 @@ function bindDashboardInputs() {
    no full load, no spinner — just restart the 60s timer and refresh
    silently in the background. */
 function initDashboardQuiet() {
+  if (document.body && document.body.classList) {
+    document.body.classList.add('dashboard-page');
+    document.body.classList.remove('settings-page');
+  }
+  bindScrollArrows(); bindLongPressMyServers(); // v6.3.32 arrows back
   if (DASH_TIMER) { clearInterval(DASH_TIMER); DASH_TIMER = null; }
   DASH_TIMER = setInterval(refreshDashboardQuiet, 60000);
   // v6.2.28 (W1, item 1): a snapshot saved before the overview
@@ -11959,6 +12012,10 @@ function swapMain(url, data, push) {
     // template's body_class block, initSettings /
     // initResellerSettings re-assert it.
     document.body.classList.toggle('settings-page', url === '/settings');
+    /* v6.3.32: dashboard-page too — returning from Settings/
+       server left it off and CSS hid Settings/Messages. */
+    document.body.classList.toggle('dashboard-page',
+      url === '/dashboard');
   }
   // v4: the renderers skip DOM writes when the HTML is unchanged — but a
   // tab swap replaces the DOM with the template's spinner HTML, so the
@@ -12837,7 +12894,7 @@ async function previewCleanup(btn) {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({dry_run: true})});
     out.innerHTML = '<div class="card" style="margin-top:0">Cleanup preview: <b>' + j.would_delete +
-      '</b> key' + (j.would_delete === 1 ? '' : 's') + ' expired more than 30 days ago (checked ' +
+      '</b> key' + (j.would_delete === 1 ? '' : 's') + ' expired 10 days ago or more (checked ' +
       j.checked + ' keys on ' + j.servers + ' servers).</div>';
   } catch (e) {
     out.innerHTML = '<div class="error">Preview failed: ' + esc(e.message) + '</div>';
@@ -12845,7 +12902,7 @@ async function previewCleanup(btn) {
   btn.disabled = false;
 }
 async function runCleanupNow(btn) {
-  if (!confirm('Delete all keys expired more than 30 days ago? A backup is required first.')) return;
+  if (!confirm('Delete all keys expired 10 days ago or more? A backup is required first.')) return;
   btn.disabled = true;
   const out = document.getElementById('backup-result');
   out.innerHTML = '<div class="spin">Cleanup running in the background…</div>';
