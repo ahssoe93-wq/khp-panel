@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.33"
+APP_VERSION = "6.3.34"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -2384,6 +2384,26 @@ def note_key_renamed(server_id, old_name, new_name,
             db.execute("DELETE FROM key_first_seen "
                        "WHERE server_id=? AND name=?",
                        (server_id, old_name))
+    # v6.3.34: a Checked dismissal follows the key across a rename
+    # (permanent per key — rule must never re-add it under new name).
+    try:
+        for _mk, _mv in db.execute(
+                "SELECT key, value FROM meta "
+                "WHERE key LIKE 'check_checked_%'").fetchall():
+            try:
+                _done = set(json.loads(_mv or "[]"))
+            except (TypeError, ValueError):
+                continue
+            if ("%s|%s" % (server_id, old_name) in _done
+                    or "*|%s" % old_name in _done):
+                _done.add("%s|%s" % (server_id, new_name))
+                _done.add("*|%s" % new_name)
+                db.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (_mk, json.dumps(sorted(_done))))
+    except sqlite3.Error:
+        pass
     db.commit()
 
 
@@ -7959,9 +7979,18 @@ def check_checked_get(username):
     return set(d) if isinstance(d, list) else set()
 
 def check_checked_add(username, server_id, name):
+    # v6.3.34: PERMANENT dismissal for this key. Store exact
+    # server|name AND name-only (*|name) so a move/rename-server
+    # re-scan can never re-add it by rule; never truncate/expire.
     cur = check_checked_get(username)
     cur.add("%s|%s" % (server_id, name))
-    meta_set("check_checked_" + username, json.dumps(sorted(cur)[-2000:]))
+    cur.add("*|%s" % name)
+    meta_set("check_checked_" + username, json.dumps(sorted(cur)))
+
+def check_checked_contains(username, name):
+    done = check_checked_get(username)
+    return any(x.split("|", 1)[-1] == name for x in done)
+
 
 def _filter_checked(rows, username):
     if not rows:
@@ -7969,8 +7998,10 @@ def _filter_checked(rows, username):
     done = check_checked_get(username)
     if not done:
         return rows
+    done_names = {x.split("|", 1)[1] for x in done if "|" in x}
     return [r for r in rows
-            if "%s|%s" % (r.get("server_id"), r.get("key") or r.get("name")) not in done]
+            if "%s|%s" % (r.get("server_id"), r.get("key") or r.get("name")) not in done
+            and (r.get("key") or r.get("name")) not in done_names]
 
 # v6.3.14 item 1: deleted-key tombstones (1h) so a key deleted
 # inside its server vanishes from KEYS TO CHECK at once, even
@@ -9494,13 +9525,13 @@ def _patch_overview_payload(payload, state, today, slim, caller_owner):
     # KEYS TO CHECK on every worker.
     _ck = payload.get("check_keys")
     if isinstance(_ck, dict) and isinstance(_ck.get("keys"), list):
-        _ck["keys"] = _filter_deleted(_ck["keys"])
+        _ck["keys"] = _filter_deleted(_filter_checked(_ck["keys"], me))
         _ck["count"] = len(_ck["keys"])
     _cko = payload.get("check_keys_by_owner")
     if isinstance(_cko, dict):
         for _b in _cko.values():
             if isinstance(_b, dict) and isinstance(_b.get("keys"), list):
-                _b["keys"] = _filter_deleted(_b["keys"])
+                _b["keys"] = _filter_deleted(_filter_checked(_b["keys"], me))
                 _b["count"] = len(_b["keys"])
     old_sold = payload.get("sold") or {}
     new_sold = _patch_day_payload(old_sold, me, state, add_staged=True)
@@ -10937,7 +10968,8 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
                       months_param, actual_price_param, credit_param,
                       final_gb, final_expiry_ts, terms_changed=True,
                       dont_count_param=None, channel_param=None,
-                      extension_months=0, old_months=None):
+                      extension_months=0, old_months=None,
+                      suppress_new_sale=False):
     """v6.2.53 (item 2): after an Edit, refresh the panel record to the
     FINAL edited state under the EDITOR. Called AFTER the server edit
     and AFTER note_key_renamed, so it works on the NEW name.
@@ -10981,7 +11013,8 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
     now = int(time.time())
     db = get_db()
     _row = db.execute(
-        "SELECT created_at, source, COALESCE(actual_price_ks, 0) "
+        "SELECT created_at, source, COALESCE(actual_price_ks, 0), "
+        "COALESCE(dont_count, 0) "
         "FROM panel_keys WHERE server_id=? AND name=?",
         (server_id, new_name)).fetchone()
     _cred = db.execute(
@@ -10990,6 +11023,15 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
         "WHERE server_id=? AND name=?",
         (server_id, new_name)).fetchone()
     _was_credit = _cred is not None
+    if suppress_new_sale:
+        # v6.3.34: Edit entered from KEYS TO CHECK never adds a sale
+        # for any reason: credit stays credit (no Paid conversion),
+        # Don't-count stays on, no extension sale below. An existing
+        # original sale is preserved as-is (not re-added/duplicated).
+        if credit_param is False and _was_credit:
+            credit_param = None
+        if dont_count_param is False and _row and _row[3]:
+            dont_count_param = True
     _old_price = int((_row[2] if _row else 0) or 0)
     if not _old_price and _cred:
         _old_price = int(_cred["price_ks"] or 0)
@@ -11131,7 +11173,7 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
     _credit_state_changed = (
         (credit_param is True and not _was_credit)
         or (credit_param is False and _was_credit))
-    if terms_changed or _credit_state_changed:
+    if (terms_changed or _credit_state_changed) and not suppress_new_sale:
         note_key_edited(server_id, new_name, editor, final_price)
     if _dc_stored is None:
         _dc_row = db.execute(
@@ -11194,7 +11236,7 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
     _ext_recorded = False
     _is_credit_final = bool(credit_param) if credit_param is not None \
         else _was_credit
-    if extension_months and not _is_credit_final \
+    if extension_months and not suppress_new_sale and not _is_credit_final \
             and not _dc_stored and editor != TEST_RESELLER \
             and not is_test_key(new_name):
         try:
@@ -13387,7 +13429,9 @@ def api_edit_key(server_id, name):
         dont_count_param=dont_count,
         channel_param=channel,
         extension_months=_extension_months,
-        old_months=(_old_terms or {}).get("months"))
+        old_months=(_old_terms or {}).get("months"),
+        suppress_new_sale=bool(data.get("from_check_keys"))
+        or check_checked_contains(current_user()["username"], name))
     # v6.2.59 (item 2): an edit can move a sale between owners
     # (issuer) — the overview caches are patched in place instead of
     # cleared, so the next fetch shows the edit at once instead of
@@ -16308,12 +16352,15 @@ def _compute_overview_payload():
                # gets one bucket per owner, so the TOTAL bar and the
                # per-owner channel bars read the same rows.
                "check_keys": {
-                   "count": len(_check_by_owner.get(me, [])),
-                   "keys": _check_by_owner.get(me, [])[
+                   "count": len(_filter_checked(
+                       _check_by_owner.get(me, []), me)),
+                   "keys": _filter_checked(
+                       _check_by_owner.get(me, []), me)[
                        :OVERVIEW_LIST_CAP]},
                "check_keys_by_owner": (
-                   {o: {"count": len(rows),
-                        "keys": rows[:OVERVIEW_LIST_CAP]}
+                   {o: {"count": len(_filter_checked(rows, me)),
+                        "keys": _filter_checked(rows, me)[
+                            :OVERVIEW_LIST_CAP]}
                     for o, rows in _check_by_owner.items()}
                    if current_user()["role"] == "admin" else None)}
     # v6.2.40 (item 1): today_vs_yesterday off the SAME day payloads
@@ -17720,7 +17767,9 @@ def api_edit_vless_key(server_id, name):
         dont_count_param=dont_count,
         channel_param=channel,
         extension_months=_extension_months,
-        old_months=(_old_terms or {}).get("months"))
+        old_months=(_old_terms or {}).get("months"),
+        suppress_new_sale=bool(data.get("from_check_keys"))
+        or check_checked_contains(current_user()["username"], name))
     # v6.2.59 (item 2): an edit can move a sale between owners
     # (issuer) — the overview caches are patched in place instead of
     # cleared, so the next fetch shows the edit at once instead of
