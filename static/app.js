@@ -79,26 +79,60 @@ async function api(path, opts) {
    execCommand fallback runs next; when both fail the caller shows
    the on-screen Copy button instead of claiming success. */
 async function copyText(text, msg, card) {
+  /* v6.3.41: execCommand FIRST, synchronously inside the tap /
+     slide gesture — it never pops a clipboard-permission prompt
+     (the slide-copy "Google allow" the user saw came from
+     navigator.clipboard.writeText after the link fetch had spent
+     the gesture). Clipboard API is only the fallback. */
   let ok = false;
   try {
-    await navigator.clipboard.writeText(text);
-    ok = true;
-  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    ok = document.execCommand('copy');
+    ta.remove();
+  } catch (e) { ok = false; }
+  if (!ok) {
     try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed'; ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      ok = document.execCommand('copy');
-      ta.remove();
-    } catch (e2) { ok = false; }
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch (e) { ok = false; }
   }
   if (ok && card) copiedInCard(card, msg || 'Copied');
   else toast(msg || (ok ? 'Copied' : 'Copy failed — tap Copy to try again'),
         ok ? 'copy' : undefined);
   return ok;
+}
+/* v6.3.41: copy a link that still has to be fetched (slide copy /
+   Outline tap) WITHOUT a permission prompt: the clipboard write
+   starts synchronously inside the gesture with a ClipboardItem
+   whose text resolves when the fetch lands, so Chrome never asks
+   "allow". Browsers without ClipboardItem fall back to copyText
+   after the fetch. A fetch failure rethrows for the caller's
+   "Failed:" toast. */
+async function copyTextPromise(textPromise, msg, card) {
+  if (navigator.clipboard && navigator.clipboard.write &&
+      window.ClipboardItem) {
+    try {
+      const item = new ClipboardItem({'text/plain':
+        textPromise.then(t => new Blob([t],
+          {type: 'text/plain'}))});
+      await navigator.clipboard.write([item]);
+      if (card) copiedInCard(card, msg || 'Copied');
+      else toast(msg || 'Copied', 'copy');
+      return true;
+    } catch (e) {
+      if (e && /Failed|not found|HTTP/i.test(e.message || ''))
+        throw e;
+      /* clipboard refused — fall through to the plain path */
+    }
+  }
+  const text = await textPromise;
+  return copyText(text, msg, card);
 }
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -148,10 +182,10 @@ function pagerHtml(key, total) {
   return '<div class="pager-wrap" data-pager-key="' + esc(key) + '"><div class="pager-info">Showing ' +
     start + '-' + end + ' of ' + total + ' keys</div>' +
     '<div class="pager-row">' +
-    '<button type="button" class="pager-btn" ' +
+    '<button type="button" class="pager-btn pager-arrow" ' +
     (page <= 1 ? 'disabled ' : '') + 'onclick="setPager(\'' + k +
     '\', ' + (page - 1) + ', event)">&lt;</button>' + nums +
-    '<button type="button" class="pager-btn" ' +
+    '<button type="button" class="pager-btn pager-arrow" ' +
     (page >= pages ? 'disabled ' : '') + 'onclick="setPager(\'' + k +
     '\', ' + (page + 1) + ', event)">&gt;</button>' +
     '</div></div>';
@@ -1586,19 +1620,20 @@ function copiedInCard(card, msg) {
   card.appendChild(d);
   const t0 = performance.now();
   (function rise(t) {
-    /* v6.3.32: jumps UP INTO the card, landing near Show
-       (bottom-right), from below the card edge. */
-    const p = Math.min(1, (t - t0) / 420);
+    /* v6.3.41: jumps up SLOWER, landing at the card CENTER
+       (approved sample copied-center-slow-sample.gif). */
+    const p = Math.min(1, (t - t0) / 780);
     const e = 1 - Math.pow(1 - p, 3);
     const hop = Math.sin(p * Math.PI) * -14;
     d.style.opacity = Math.min(1, p * 2).toFixed(3);
-    d.style.transform = 'translateY(' +
-      ((1 - e) * 64 + hop).toFixed(1) + 'px)';
+    d.style.transform = 'translate(-50%, calc(-50% + ' +
+      ((1 - e) * 56 + hop).toFixed(1) + 'px))';
     if (p < 1 && d.isConnected) requestAnimationFrame(rise);
-    else if (d.isConnected) d.style.transform = 'translateY(0)';
+    else if (d.isConnected) d.style.transform =
+        'translate(-50%, -50%)';
   })(t0);
   clearTimeout(copiedCardTimer);
-  copiedCardTimer = setTimeout(() => d.remove(), 2200);
+  copiedCardTimer = setTimeout(() => d.remove(), 2600);
 }
 async function swipeCopyKey(card) {
   const info = cardFromTap(card);
@@ -1609,52 +1644,61 @@ async function swipeCopyKey(card) {
       'outline', gb, copiedToast(info.name, 'Outline'), card);
     return;
   }
+  /* v6.3.41: the clipboard write starts inside the slide gesture
+     (copyTextPromise) so no permission prompt pops; if the key
+     turns out to have two Vless links the write aborts and the
+     chooser opens instead — nothing is copied then. */
+  const msg = copiedToast(info.name, 'Vless');
+  const msgJs = esc(JSON.stringify(msg));
+  const fetchP = api('/api/server/' + info.serverId +
+    '/vless-link/' + encodeURIComponent(info.name));
   try {
-    const j = await api('/api/server/' + info.serverId +
-      '/vless-link/' + encodeURIComponent(info.name));
-    const links = j.links || {};
-    const ws = links.ws || null, xh = links.xhttp || null;
-    const all = [];
-    [ws, xh].forEach(l => { if (l && all.indexOf(l) < 0) all.push(l); });
-    Object.keys(links).forEach(k => {
-      if (k !== 'ws' && k !== 'xhttp' && k !== 'primary' &&
-          links[k] && all.indexOf(links[k]) < 0) all.push(links[k]);
-    });
-    const msg = copiedToast(info.name, 'Vless');
-    const msgJs = esc(JSON.stringify(msg));
-    if (ws && xh) {
-      const n = esc(info.name).replace(/'/g, "\\'");
-      openActionModal('Vless \u2014 ' + info.name,
-        '<button class="btn block" onclick="copyVlessLink(' +
-        info.serverId + ', \'' + n + '\', \'ws\', this, ' + gb +
-        ', ' + msgJs + ');closeActionModal()">Copy Vless-W</button>' +
-        '<div style="height:10px"></div>' +
-        '<button class="btn block" onclick="copyVlessLink(' +
-        info.serverId + ', \'' + n + '\', \'xhttp\', this, ' + gb +
-        ', ' + msgJs + ');closeActionModal()">Copy Vless-X</button>' +
-        '<div style="height:10px"></div>' +
-        '<button class="btn ghost block" ' +
-        'onclick="closeActionModal()">Cancel</button>');
-    } else if (all.length === 1) {
-      await copyText(withGbFragment(all[0], info.serverId,
-        info.name, gb), msg, card);
-    } else if (all.length > 1) {
-      const n = esc(info.name).replace(/'/g, "\\'");
-      openActionModal('Vless \u2014 ' + info.name,
-        all.map((l, i) =>
-          '<button class="btn block" onclick="copyText(\'' +
-          esc(withGbFragment(l, info.serverId, info.name, gb)) +
-          '\', ' + msgJs + ');closeActionModal()">' +
-          'Copy Vless ' + (i + 1) + '</button>').join(
-          '<div style="height:10px"></div>') +
-        '<div style="height:10px"></div>' +
-        '<button class="btn ghost block" ' +
-        'onclick="closeActionModal()">Cancel</button>');
-    } else {
-      toast('This server has no Vless key');
-    }
+    await copyTextPromise(fetchP.then(j => {
+      const links = j.links || {};
+      const ws = links.ws || null, xh = links.xhttp || null;
+      const all = [];
+      [ws, xh].forEach(l => { if (l && all.indexOf(l) < 0) all.push(l); });
+      Object.keys(links).forEach(k => {
+        if (k !== 'ws' && k !== 'xhttp' && k !== 'primary' &&
+            links[k] && all.indexOf(links[k]) < 0) all.push(links[k]);
+      });
+      if (all.length === 1)
+        return withGbFragment(all[0], info.serverId, info.name, gb);
+      const e = new Error('__chooser__');
+      e.ws = ws; e.xh = xh; e.all = all;
+      throw e;
+    }), msg, card);
   } catch (e) {
-    if (/client not found|no VLESS inbound|VLESS is 3X-UI only/i
+    if (e && e.message === '__chooser__') {
+      const ws = e.ws, xh = e.xh, all = e.all || [];
+      const n = esc(info.name).replace(/'/g, "\\'");
+      if (ws && xh) {
+        openActionModal('Vless \u2014 ' + info.name,
+          '<button class="btn block" onclick="copyVlessLink(' +
+          info.serverId + ', \'' + n + '\', \'ws\', this, ' + gb +
+          ', ' + msgJs + ');closeActionModal()">Copy Vless-W</button>' +
+          '<div style="height:10px"></div>' +
+          '<button class="btn block" onclick="copyVlessLink(' +
+          info.serverId + ', \'' + n + '\', \'xhttp\', this, ' + gb +
+          ', ' + msgJs + ');closeActionModal()">Copy Vless-X</button>' +
+          '<div style="height:10px"></div>' +
+          '<button class="btn ghost block" ' +
+          'onclick="closeActionModal()">Cancel</button>');
+      } else if (all.length > 1) {
+        openActionModal('Vless \u2014 ' + info.name,
+          all.map((l, i) =>
+            '<button class="btn block" onclick="copyText(\'' +
+            esc(withGbFragment(l, info.serverId, info.name, gb)) +
+            '\', ' + msgJs + ');closeActionModal()">' +
+            'Copy Vless ' + (i + 1) + '</button>').join(
+            '<div style="height:10px"></div>') +
+          '<div style="height:10px"></div>' +
+          '<button class="btn ghost block" ' +
+          'onclick="closeActionModal()">Cancel</button>');
+      } else {
+        toast('This server has no Vless key');
+      }
+    } else if (/client not found|no VLESS inbound|VLESS is 3X-UI only/i
         .test(e.message || '')) toast('This server has no Vless key');
     else toast('Failed: ' + e.message);
   }
@@ -9382,7 +9426,7 @@ function renderSearchResults() {
   fitKeyNames(el); // v6.2.12: key names shrink to fit, never "…"
 }
 /* v6.2.28 (W2, item 2): one-shot skip for the debounced echo of an
-   auto-paste — see autoPasteFindKey below. */
+   auto-paste removed v6.3.41. */
 let AUTO_SEARCH_SKIP = null;
 let SEARCH_SEQ = 0;
 async function globalSearch() {
@@ -10473,8 +10517,11 @@ function toggleExpKeys(btn) {
   renderClients();
 }
 function filteredClients() {
-  // v6.3.17 item 10: search box removed; Exp Keys filter only.
-  const raw = '';
+  // v6.3.41: per-server search box is BACK (under the server
+  // card, approved sample) — name or pasted link, this server
+  // only. Exp Keys filter still applies on top.
+  const _inp = document.getElementById('client-filter');
+  const raw = (_inp ? _inp.value : '').trim();
   const now = Date.now() / 1000;
   let list;
   if (PASTED_MATCH === false) list = [];
@@ -10830,29 +10877,44 @@ function withGbFragment(link, serverId, name, gb) {
 }
 async function copyLink(serverId, name, btn, proto, gb, msg, card) {
   card = card || (btn && btn.closest ? btn.closest('.card') : null);
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   try {
-    if (proto === 'vless') {
-      // vless: copy the WS link (primary); the XHTTP link is on the key card.
-      const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
-      await copyText(withGbFragment(j.links.ws || j.link, serverId, name, gb), msg || copiedToast(name, 'Vless'), card);
-    } else {
-      const j = await api('/api/server/' + serverId + '/link/' + encodeURIComponent(name));
-      await copyText(withGbFragment(j.link, serverId, name, gb), msg || copiedToast(name, 'Outline'), card);
-    }
+    /* v6.3.41: fetch runs inside the clipboard-write promise so
+       the write itself starts in the tap/slide gesture — no
+       permission prompt. */
+    const textPromise = (async () => {
+      if (proto === 'vless') {
+        const j = await api('/api/server/' + serverId +
+          '/vless-link/' + encodeURIComponent(name));
+        return withGbFragment(j.links.ws || j.link, serverId,
+          name, gb);
+      }
+      const j = await api('/api/server/' + serverId + '/link/' +
+        encodeURIComponent(name));
+      return withGbFragment(j.link, serverId, name, gb);
+    })();
+    await copyTextPromise(textPromise,
+      msg || copiedToast(name,
+        proto === 'vless' ? 'Vless' : 'Outline'), card);
   } catch (e) { toast('Failed: ' + e.message); }
-  btn.disabled = false;
+  if (btn) btn.disabled = false;
 }
 async function copyVlessLink(serverId, name, which, btn, gb, msg, card) {
   card = card || (btn && btn.closest ? btn.closest('.card') : null);
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   try {
-    const j = await api('/api/server/' + serverId + '/vless-link/' + encodeURIComponent(name));
-    const link = j.links[which];
-    if (!link) throw new Error('no ' + which.toUpperCase() + ' link on this server');
-    await copyText(withGbFragment(link, serverId, name, gb), msg || copiedToast(name, 'Vless'), card);
+    const textPromise = (async () => {
+      const j = await api('/api/server/' + serverId +
+        '/vless-link/' + encodeURIComponent(name));
+      const link = j.links[which];
+      if (!link) throw new Error('no ' + which.toUpperCase() +
+        ' link on this server');
+      return withGbFragment(link, serverId, name, gb);
+    })();
+    await copyTextPromise(textPromise,
+      msg || copiedToast(name, 'Vless'), card);
   } catch (e) { toast('Failed: ' + e.message); }
-  btn.disabled = false;
+  if (btn) btn.disabled = false;
 }
 /* v6.2.26 (item 13): the ALWAYS-present Vless button. The WS and
    XHTTP links are read separately from the panel's own
@@ -11916,57 +11978,8 @@ function openFindBox(which, doFocus) {
     const inp = box.querySelector('input');
     if (inp) inp.focus();
   }
-  // v6.2.28 (W2, item 2): dashboard FIND A KEY only — the tap is a
-  // user gesture, so the clipboard read is allowed here. Restores
-  // (doFocus === false) never reach this branch.
-  if (which === 'key' && doFocus !== false) autoPasteFindKey();
-}
-/* v6.2.28 (W2, item 2): FIND A KEY auto-paste — copy a key, tap the
-   box, the key pastes and the search runs at once. Anything that is
-   not a key, an empty clipboard, a denied permission, or no
-   Clipboard API at all falls back SILENTLY to the normal empty box:
-   no error, no toast. First use on the phone may ask once for
-   clipboard permission — that is expected browser behaviour.
-   Only the dashboard box, only into an EMPTY field — a query the
-   user already typed is never overwritten. */
-function keyTextFromClipboard(text) {
-  const raw = (text || '').trim();
-  if (!raw) return null;
-  const low = raw.toLowerCase();
-  // A whole key link: paste the link itself (first token, so a
-  // trailing caption/newline copied with it is dropped) — the
-  // server-side /api/search matches it by name/password/UUID.
-  if (low.indexOf('ss://') === 0 || low.indexOf('vless://') === 0)
-    return raw.split(/\s+/)[0];
-  // A link pasted with leading text: search its key name.
-  const name = nameFromPastedKey(raw);
-  if (name) return name;
-  // A bare key name: one token, no spaces, no URL/email markers.
-  // (A sentence or a random multi-word note is not a key name.)
-  if (raw.length >= 2 && raw.indexOf(' ') === -1 && raw.indexOf('\t') === -1
-      && raw.indexOf('\n') === -1 && raw.indexOf('://') === -1
-      && raw.indexOf('@') === -1) return raw;
-  return null;
-}
-async function autoPasteFindKey() {
-  let text = null;
-  try {
-    if (!navigator.clipboard || !navigator.clipboard.readText) return;
-    text = await navigator.clipboard.readText();
-  } catch (e) { return; } // denied / unavailable — silent fallback
-  const value = keyTextFromClipboard(text);
-  if (!value) return;
-  const inp = document.getElementById('q');
-  if (!inp) return;
-  // Re-check emptiness AFTER the await — the user may have typed
-  // while the clipboard read was in flight.
-  if ((inp.value || '').trim()) return;
-  inp.value = value;
-  inp.dispatchEvent(new Event('input', {bubbles: true}));
-  globalSearch(); // immediate — bypass the 200ms debounce
-  // Arm the one-shot skip BEFORE the debounced echo fires, so the
-  // input event above does not run the same search a second time.
-  AUTO_SEARCH_SKIP = value;
+  // v6.3.41: FIND A KEY autofill/auto-paste is OFF (user order
+  // 2026-12-19) — Copy Paste by hand only. The box opens empty.
 }
 function closeFindBox(which) {
   const box = document.getElementById('find-' + which + '-box');
