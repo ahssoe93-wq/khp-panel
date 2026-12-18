@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.36"
+APP_VERSION = "6.3.37"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -3456,6 +3456,14 @@ def repair_grace_caps(now=None):
                 client.set_gb_merged_client(
                     row["key_name"], backend)
                 got = client.get_merged_client(row["key_name"])
+                if got and not got.get("enable") and \
+                        int(got.get("expiry") or 0) > now:
+                    # 3X-UI disabled it when the old cap was hit;
+                    # raising totalGB alone does not re-enable.
+                    client.toggle_merged_client(
+                        row["key_name"], True)
+                    got = client.get_merged_client(
+                        row["key_name"])
             else:
                 client.set_gb_user(row["key_name"], backend)
                 got = client.get_user(row["key_name"])
@@ -3468,7 +3476,8 @@ def repair_grace_caps(now=None):
                     got = client.get_user(row["key_name"])
         except Exception:  # noqa: BLE001 - retry next round
             continue
-        if not got or int(got.get("limit") or 0) < backend:
+        if not got or int(got.get("limit") or 0) < backend \
+                or not got.get("enable"):
             continue  # not proven reopened — retry, no marker
         record_key_carried(row["from_server_id"],
                            row["key_name"], carried_before,
