@@ -35,8 +35,10 @@
 <div class="sel-bar" id="sel-bar">
   <label class="sel-all"><input type="checkbox" id="sel-all" onchange="toggleSelectAll(this.checked)"> <span id="sel-all-label">Select all (0)</span></label>
   <button class="btn danger sm" id="del-sel-btn" style="display:none" onclick="deleteSelected()">Delete selected (0)</button>
+  <button type="button" class="btn sm bulk-move-btn" id="bulk-move-btn" style="display:none" onclick="openBulkMove()">Change Servers in Bulk (0)</button>
   <button type="button" class="btn exp-keys-btn" id="exp-keys-btn" onclick="toggleExpKeys(this)">Exp Keys (0)</button>
 </div>
+<div id="bulk-move-box"></div>
 <div class="chips" id="sort-chips">
   <span class="muted small" style="align-self:center">Sort:</span>
   <button type="button" class="chip-btn sel" data-sort="newest">Newest</button>
