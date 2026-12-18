@@ -3616,3 +3616,12 @@ body[data-role="reseller"] main {
 #sel-bar.has-sel .bulk-move-btn, #sel-bar.has-sel .exp-keys-btn {
   width:100%; min-width:0; margin-left:0; padding:10px 6px;
   font-size:15px; font-weight:900; border-radius:999px; white-space:nowrap; }
+
+/* v6.3.38: name pill stretches toward Active (grid column-gap
+   keeps it from touching), standard 13px font full one line —
+   ChawsuHlaing/HtetAungKyaw no longer shrink small inside a
+   hugging pill (approved sample name-pill-stretch-sample.png).
+   fitKeyNames still shrinks ONLY a name too long for the
+   stretched pill. */
+.client .cc-name .name { flex: 1 1 auto; min-width: 0; }
+.client .cc-name .name-text { flex: 0 1 auto; }
