@@ -1452,12 +1452,14 @@ function onlinePlace(e) {
   // path at its own point/tangent, so the text hugs and bends
   // softly around corners (ပျော့ပျော့ပြောင်းပြောင်း), never a
   // rigid block rotating stiffly.
-  const n = e.chars.length, step = 7.5;
-  for (let i = 0; i < n; i++) {
-    const d = e.dist + (i - (n - 1) / 2) * step;
-    const p = onlinePoint(e.geom, d);
-    e.chars[i].style.transform = 'translate(' + (p[0] - 4) +
-      'px,' + (p[1] - 9) + 'px) rotate(' + p[2].toFixed(1) + 'deg)';
+  // v6.3.24: natural letter widths — segments tile edge to
+  // edge like a normal word; no fixed step spreading narrow
+  // letters, no neighbour segment covering wide O/W edges.
+  for (let i = 0; i < e.chars.length; i++) {
+    const p = onlinePoint(e.geom, e.dist + e.offsets[i]);
+    e.chars[i].style.transform = 'translate(' +
+      (p[0] - e.widths[i] / 2).toFixed(2) + 'px,' +
+      (p[1] - 9) + 'px) rotate(' + p[2].toFixed(1) + 'deg)';
   }
 }
 function onlineLoop(ts) {
@@ -1500,8 +1502,15 @@ function ensureOnlineRunner(card, continuous) {
     '<span class="or-ch">' + (c === ' ' ? '&nbsp;' : c) + '</span>').join('');
   card.appendChild(el);
   const geom = onlineGeom(card);
+  const chars = Array.from(el.querySelectorAll('.or-ch'));
+  // Measure natural glyph widths (incl. end padding) before
+  // any transform, then tile them centred on the runner point.
+  const widths = chars.map(c => c.getBoundingClientRect().width);
+  const offsets = [];
+  let cursor = -widths.reduce((a, b) => a + b, 0) / 2;
+  widths.forEach(w => { offsets.push(cursor + w / 2); cursor += w; });
   const e = {el, card, geom, continuous: !!continuous,
-    visible: true, chars: Array.from(el.querySelectorAll('.or-ch')),
+    visible: true, chars, widths, offsets,
     dist: onlineGlobalDist(performance.now())};
   e.startDist = e.dist;
   card._onlineEntry = e;
