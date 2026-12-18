@@ -3625,3 +3625,23 @@ body[data-role="reseller"] main {
    stretched pill. */
 .client .cc-name .name { flex: 1 1 auto; min-width: 0; }
 .client .cc-name .name-text { flex: 0 1 auto; }
+
+/* v6.3.40: name pill stretch WHOLE PANEL (KHANTNAYZAW/TheinWin
+   still small+short on server/9). Cause: cc-grid right column
+   was `auto`, so TG+Show (~140px) widened it and squeezed the
+   name column to ~165px; fitKeyNames then shrank font to 9px.
+   Fix per approved sample: right column = Active width 84px,
+   TG+Show extends left over the bar row, pill stretches to
+   10px from Active at standard 13px. Bucket/search rows
+   (.grow .name) stretch full width to their badges too. */
+.client .cc-grid { grid-template-columns: minmax(0,1fr) 84px;
+  column-gap: 10px; }
+.client .cc-name { gap: 6px; }
+.client .cc-name .name { flex: 1 1 auto; min-width: 0;
+  padding: 3px 8px; }
+.client .cc-show, .client .cc-hide { width: max-content;
+  justify-self: end; }
+.client .cc-grid:has(.pill-src) .cc-bar { margin-right: 58px; }
+.client .grow .name { display: flex; width: 100%;
+  padding: 3px 8px; }
+.client .name-text { letter-spacing: -0.3px; }
