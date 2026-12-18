@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.29"
+APP_VERSION = "6.3.30"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -910,7 +910,7 @@ def ensure_schema():
     with _SCHEMA_LOCK:
         if DB_PATH in _SCHEMA_HEALED:
             return
-        db = sqlite3.connect(DB_PATH)
+        db = _connect_db()
         try:
             _ensure_v6296_tables(db)
             _ensure_v6297_columns(db)
@@ -1491,10 +1491,26 @@ def _seed_telegram_mapping(db):
                    "'telegram_mapping_seeded_v6274', '1')")
 
 
+def _connect_db(path=None):
+    """v6.3.30 speed fix: WAL + 30s busy timeout on every connection.
+    Before: rollback journal, no busy_timeout (5s default) — with 4
+    gunicorn workers writing on read paths (calls poll every 3s,
+    clients list), writers collided: 'database is locked' 202x on
+    2026-12-18, login/edit hanging ~5s then 500."""
+    db = sqlite3.connect(path or DB_PATH, timeout=30)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
+    return db
+
+
 def get_db():
     ensure_schema()
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
+        g.db = _connect_db()
         g.db.row_factory = sqlite3.Row
     return g.db
 
@@ -1507,7 +1523,7 @@ def close_db(exc=None):
 
 
 def init_db():
-    db = sqlite3.connect(DB_PATH)
+    db = _connect_db()
     db.execute("""CREATE TABLE IF NOT EXISTS meta (
                       key TEXT PRIMARY KEY, value TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS servers (
@@ -3818,13 +3834,18 @@ def _unassigned_cutoff(db):
         return 0
 
 
+_UNASSIGNED_ENSURED = set()
+
+
 def unassigned_state_map(db=None):
     """{(backend_key_str, name): (status, assigned_owner)} for
     every unassigned_sales row — the scan reads it once so an
     assigned key buckets to its chosen owner and a pending key
     is never staged for anybody."""
     db = db or get_db()
-    _ensure_unassigned_sales(db)
+    if DB_PATH not in _UNASSIGNED_ENSURED:
+        _ensure_unassigned_sales(db)
+        _UNASSIGNED_ENSURED.add(DB_PATH)
     return {(r[0], r[1]): (r[2], r[3]) for r in db.execute(
         "SELECT backend_key, name, status, assigned_owner "
         "FROM unassigned_sales")}
@@ -4024,7 +4045,9 @@ def pending_unassigned_sales(db=None):
     there. Display names from users; usernames are the values
     the assign endpoint takes."""
     db = db or get_db()
-    _ensure_unassigned_sales(db)
+    if DB_PATH not in _UNASSIGNED_ENSURED:
+        _ensure_unassigned_sales(db)
+        _UNASSIGNED_ENSURED.add(DB_PATH)
     displays = {r[0]: (r[1] or r[0]) for r in db.execute(
         "SELECT username, display_name FROM users")}
     backend_owners = {}
