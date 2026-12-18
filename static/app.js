@@ -1376,108 +1376,139 @@ async function fetchLastOnline(serverId, name) {
    (the bottom toast left him unsure whose key it was).
    Offline tap -> grey bar "Last online: ..."; Online tap ->
    green bar "Online Now". Auto-hides after a few seconds. */
+/* v6.3.21: "Online Now" ONE piece (his order မနက် ၆:၃၂ — the
+   v6.3.19/20 snake-bead letters looked mirror-like inside the
+   frame; he wants the previous style back). The small pill
+   rides ON the frame wire, bending smoothly around corners,
+   text always readable (never upside-down / mirrored).
+   JS-driven transform only (CSS animation never ran on his
+   MIUI remove-animations phone — v6.3.19 invisible bug).
+   LIGHT: only the entered server page (#client-list), only
+   Online keys, ONE shared rAF loop throttled to ~30fps,
+   IntersectionObserver pauses offscreen cards, rAF itself
+   pauses when the tab is hidden. Offline = no motion. */
+let ONLINE_RUNNERS = [], ONLINE_RAF = 0, ONLINE_LAST = 0,
+  ONLINE_IO = null;
+function onlineGeom(card) {
+  const W = card.offsetWidth, H = card.offsetHeight;
+  const R = 15;
+  const x0 = -1, y0 = -1, x1 = W - 3, y1 = H - 3;
+  const sw = Math.max(0, (x1 - x0) - 2 * R),
+    sh = Math.max(0, (y1 - y0) - 2 * R);
+  const arc = Math.PI * R / 2;
+  return {W, H, R, x0, y0, x1, y1, sw, sh, arc,
+    per: 2 * sw + 2 * sh + 4 * arc};
+}
+function onlinePoint(g, s) {
+  const {R, x0, y0, x1, y1, sw, sh, arc, per} = g;
+  s = ((s % per) + per) % per;
+  if (s < sw) return [x0 + R + s, y0, 0];
+  s -= sw;
+  if (s < arc) { const f = s / R, a = -Math.PI / 2 + f;
+    return [x1 - R + R * Math.cos(a), y0 + R + R * Math.sin(a),
+      90 * f / (Math.PI / 2)]; }
+  s -= arc;
+  if (s < sh) return [x1, y0 + R + s, 90];
+  s -= sh;
+  if (s < arc) { const f = s / R, a = f;
+    return [x1 - R + R * Math.cos(a), y1 - R + R * Math.sin(a),
+      90 - 90 * f / (Math.PI / 2)]; }
+  s -= arc;
+  if (s < sw) return [x1 - R - s, y1, 0];
+  s -= sw;
+  if (s < arc) { const f = s / R, a = Math.PI / 2 + f;
+    return [x0 + R + R * Math.cos(a), y1 - R + R * Math.sin(a),
+      -90 * f / (Math.PI / 2)]; }
+  s -= arc;
+  if (s < sh) return [x0, y1 - R - s, -90];
+  s -= sh;
+  const f = s / R, a = Math.PI + f;
+  return [x0 + R + R * Math.cos(a), y0 + R + R * Math.sin(a),
+    -90 + 90 * f / (Math.PI / 2)];
+}
+function onlinePlace(e) {
+  const p = onlinePoint(e.geom, e.dist);
+  e.el.style.transform = 'translate(' + (p[0] - e.ew / 2) +
+    'px,' + (p[1] - e.eh / 2) + 'px) rotate(' + p[2] + 'deg)';
+}
+function onlineLoop(ts) {
+  ONLINE_RAF = 0;
+  if (document.hidden) return;
+  ONLINE_RUNNERS = ONLINE_RUNNERS.filter(e => e.el.isConnected);
+  if (!ONLINE_RUNNERS.length) return;
+  if (ts - ONLINE_LAST >= 33) {
+    const dt = Math.min(0.1, (ts - ONLINE_LAST) / 1000 || 0.033);
+    ONLINE_LAST = ts;
+    ONLINE_RUNNERS.slice().forEach(e => {
+      if (!e.visible) return;
+      e.dist += 85 * dt; // gentle, light
+      if (!e.continuous && e.dist - e.startDist >= e.geom.per) {
+        e.el.remove(); return;
+      }
+      if ((e.frames = (e.frames || 0) + 1) % 30 === 0 &&
+          (e.card.offsetWidth !== e.geom.W ||
+           e.card.offsetHeight !== e.geom.H))
+        e.geom = onlineGeom(e.card);
+      onlinePlace(e);
+    });
+    ONLINE_RUNNERS = ONLINE_RUNNERS.filter(e => e.el.isConnected);
+  }
+  if (ONLINE_RUNNERS.length)
+    ONLINE_RAF = requestAnimationFrame(onlineLoop);
+}
+function onlineKick() {
+  if (!ONLINE_RAF && !document.hidden)
+    ONLINE_RAF = requestAnimationFrame(onlineLoop);
+}
+document.addEventListener('visibilitychange', onlineKick);
+function ensureOnlineRunner(card, continuous, phase) {
+  if (!card) return null;
+  const old = card.querySelector(':scope > .online-runner');
+  if (old) return old;
+  const el = document.createElement('div');
+  el.className = 'online-runner';
+  el.innerHTML = '<span class="lo-dot"></span><span>Online Now</span>';
+  card.appendChild(el);
+  const geom = onlineGeom(card);
+  const e = {el, card, geom, continuous: !!continuous,
+    visible: true, ew: el.offsetWidth, eh: el.offsetHeight,
+    dist: (phase || 0) * geom.per};
+  e.startDist = e.dist;
+  card._onlineEntry = e;
+  ONLINE_RUNNERS.push(e);
+  if (window.IntersectionObserver) {
+    if (!ONLINE_IO) ONLINE_IO = new IntersectionObserver(es => {
+      es.forEach(x => { const en = x.target._onlineEntry;
+        if (en) en.visible = x.isIntersecting; });
+      onlineKick();
+    }, {rootMargin: '40px'});
+    ONLINE_IO.observe(card);
+  }
+  onlinePlace(e); // visible on first paint, no animation needed
+  onlineKick();
+  return el;
+}
+function scanOnlineRunners() {
+  const list = document.getElementById('client-list');
+  if (!list) return;
+  list.querySelectorAll('.card.client').forEach((card, i) => {
+    if (card.querySelector('.pill-online'))
+      ensureOnlineRunner(card, true, (i * 0.37) % 1);
+  });
+}
 function lastOnlineBar(pill, text, online) {
   const card = pill && pill.closest ? pill.closest('.card.client') : null;
   if (!card) { toast(text, 'lastonline'); return; }
-  // v6.3.16 item 10: "Online Now" runs ONE lap around the card
-  // frame, then folds away. A refine call mid-lap must not
-  // restart it. Offline stays a still bar (item 1: no motion).
-  if (online && card.querySelector('.online-runner')) return;
-  card.querySelectorAll('.last-online-bar, .online-runner')
-    .forEach(el => el.remove());
   if (online) {
-    // v6.3.20: "Online Now" snake — one bead per letter (head
-    // dot first), each bead follows the same frame path a beat
-    // behind the one ahead, so the body BENDS around corners
-    // like a snake instead of cutting them stiff like a stick.
-    // v6.3.19 drove this with CSS offset-path + a keyframe
-    // animation from opacity:0 — on the user's phone (MIUI
-    // Remove animations / reduced motion, the same thing that
-    // froze the Online badge in v6.3.10) that animation never
-    // ran, so the beads stayed at opacity:0 and tapping Online
-    // showed NOTHING (his video မနက် ၆:၂၄). The snake is now
-    // driven by JS (requestAnimationFrame + transform), beads
-    // are opacity:1 and positioned synchronously on creation,
-    // so it is visible even if no animation ever runs.
-    const run = document.createElement('div');
-    run.className = 'online-runner';
-    const chars = ['●'].concat(String(text).split(''));
-    const beads = chars.map((ch, i) => {
-      const bead = document.createElement('span');
-      bead.className = 'snake-bead' + (i === 0 ? ' snake-head' : '');
-      bead.textContent = (i === 0 || ch === ' ') ? '' : ch;
-      run.appendChild(bead);
-      return bead;
-    });
-    card.appendChild(run);
-    // Rounded-rect path 10px inside the frame (bead radius
-    // 7.5px, so the snake never crosses the border or touches
-    // the next card). Clockwise from the top edge.
-    const W = card.clientWidth, H = card.clientHeight;
-    const IN = 10, R = 12;
-    const x0 = IN, y0 = IN, x1 = Math.max(IN + 1, W - IN),
-      y1 = Math.max(IN + 1, H - IN);
-    const sw = Math.max(0, (x1 - x0) - 2 * R),
-      sh = Math.max(0, (y1 - y0) - 2 * R);
-    const arc = Math.PI * R / 2;
-    const PER = 2 * sw + 2 * sh + 4 * arc;
-    function pointAt(s) {
-      s = ((s % PER) + PER) % PER;
-      if (s < sw) return [x0 + R + s, y0];               // top →
-      s -= sw;
-      if (s < arc) { const a = -Math.PI / 2 + s / R;     // TR corner
-        return [x1 - R + R * Math.cos(a), y0 + R + R * Math.sin(a)]; }
-      s -= arc;
-      if (s < sh) return [x1, y0 + R + s];               // right ↓
-      s -= sh;
-      if (s < arc) { const a = s / R;                    // BR corner
-        return [x1 - R + R * Math.cos(a), y1 - R + R * Math.sin(a)]; }
-      s -= arc;
-      if (s < sw) return [x1 - R - s, y1];               // bottom ←
-      s -= sw;
-      if (s < arc) { const a = Math.PI / 2 + s / R;      // BL corner
-        return [x0 + R + R * Math.cos(a), y1 - R + R * Math.sin(a)]; }
-      s -= arc;
-      if (s < sh) return [x0, y1 - R - s];               // left ↑
-      s -= sh;
-      const a = Math.PI + s / R;                         // TL corner
-      return [x0 + R + R * Math.cos(a), y0 + R + R * Math.sin(a)];
-    }
-    const GAP = 16; // bead spacing along the path
-    const LAP_MS = 3400;
-    // Head starts one body-length in, so the WHOLE snake is
-    // already visible along the top edge on the first paint.
-    const startD = GAP * (beads.length - 1);
-    function place(headD) {
-      beads.forEach((bead, i) => {
-        const p = pointAt(headD - i * GAP);
-        bead.style.transform = 'translate(' +
-          (p[0] - bead.offsetWidth / 2) + 'px,' +
-          (p[1] - bead.offsetHeight / 2) + 'px)';
-      });
-    }
-    place(startD);
-    const t0 = (window.performance && performance.now)
-      ? performance.now() : Date.now();
-    // Interval, not requestAnimationFrame: rAF can be throttled
-    // or suppressed by battery-saver / animation-off settings,
-    // and this snake must move on his phone regardless.
-    const tick = () => {
-      if (!run.isConnected) { clearInterval(run._timer); return; }
-      const now = (window.performance && performance.now)
-        ? performance.now() : Date.now();
-      const f = Math.min(1, (now - t0) / LAP_MS);
-      place(startD + f * PER);
-      if (f >= 1) clearInterval(run._timer);
-    };
-    run._timer = setInterval(tick, 30);
-    setTimeout(() => {
-      clearInterval(run._timer);
-      run.classList.add('hide');
-      setTimeout(() => run.remove(), 350);
-    }, LAP_MS + 650);
+    card.querySelectorAll('.last-online-bar')
+      .forEach(el => el.remove());
+    // Entered server page: already running continuously.
+    // Elsewhere: one lap on tap, then it folds away.
+    ensureOnlineRunner(card, !!card.closest('#client-list'), 0);
     return;
   }
+  card.querySelectorAll('.last-online-bar')
+    .forEach(el => el.remove());
   const bar = document.createElement('div');
   bar.className = 'last-online-bar offline';
   bar.innerHTML = '<span class="lo-dot"></span><span>' + esc(text) + '</span>';
@@ -10600,6 +10631,7 @@ function renderClients() {
   try { bindScrollArrows(); } catch (e) {}
   restoreMovePicker(); // v6.2.62 (W2, item 3): a quiet re-render must
   // not silently drop an open picker (with its armed row).
+  scanOnlineRunners(); // v6.3.21: entered server's Online keys run
 }
 function updateClientListFooter(list) {
   // v6.3.15 item 16: sample pager — Showing 1-20 of N keys +
