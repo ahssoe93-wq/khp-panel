@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.35"
+APP_VERSION = "6.3.36"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -3043,18 +3043,20 @@ GRACE_CAP_BYTES = 20 * 1073741824  # v6.2.97 item 8: 20.0 GB
 
 
 def grace_cap_plan(lifetime_used_bytes, carried_before_bytes=0):
-    """v6.2.97 (item 8): the OLD grace key's GB cap at move time.
-    The grace key keeps a 20 GB TOTAL lifetime limit: intended =
-    max(20 GiB, lifetime used) — a key already past 20 GB gets
-    limit = its used (no more traffic, never instantly negative),
-    a key under 20 GB may use up to 20 GB in total during grace.
+    """The OLD grace key's GB cap at move time (user rule,
+    re-confirmed 2026-12-19): the old key stays usable for its
+    24h grace with +20 GB MORE than it had already used in its
+    lifetime: intended = lifetime used + 20 GiB — ALWAYS, even
+    when lifetime used is already past 20 GB. (The v6.2.97
+    max(20 GiB, lifetime) reading closed every >20 GB key the
+    second it moved: limit == used, Used up, no grace traffic.)
     Returns (intended_limit, backend_limit): the backend limit
     subtracts the carried-before part (the live counter counts
     against it) and floors at 1 byte so it can never read as
     unlimited. The new target key keeps its full GB untouched."""
     lifetime = max(int(lifetime_used_bytes or 0), 0)
     carried_before = max(int(carried_before_bytes or 0), 0)
-    intended = max(GRACE_CAP_BYTES, lifetime)
+    intended = lifetime + GRACE_CAP_BYTES
     backend = max(intended - carried_before, 1)
     return intended, backend
 
@@ -3370,6 +3372,127 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
     return deleted
 
 
+# v6.3.36: one-time repair of grace keys capped under the old
+# max(20 GiB, lifetime used) rule (moved before the fix). Each
+# still-active grace key gets its limit reopened by +20 GB
+# (new intended = max(stored intended, lifetime used now)
+# + 20 GiB) exactly once — grace_cap_repair marks the row, so
+# retries after a down backend never grant +20 twice, and keys
+# moved after the cutoff (already capped correctly) are never
+# touched.
+GRACE_CAP_FIX_CUTOFF = 1797617597  # 2026-12-19 00:53 Yangon
+
+
+def repair_grace_caps(now=None):
+    """Reopen pre-fix grace keys by +20 GB. Returns repaired
+    names. Runs in the grace background round; a down backend
+    leaves the row unmarked for the next round."""
+    now = int(now or time.time())
+    db = get_db()
+    try:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS grace_cap_repair ("
+            "grace_id INTEGER PRIMARY KEY, "
+            "repaired_at INTEGER NOT NULL DEFAULT 0, "
+            "new_limit_bytes INTEGER NOT NULL DEFAULT 0)")
+        rows = db.execute(
+            "SELECT g.* FROM moved_grace g WHERE g.grace_done=0 "
+            "AND g.moved_at<? AND g.delete_at>? AND NOT EXISTS ("
+            "SELECT 1 FROM grace_cap_repair r "
+            "WHERE r.grace_id=g.id) ORDER BY g.id ASC",
+            (GRACE_CAP_FIX_CUTOFF, now)).fetchall()
+        db.commit()
+    except sqlite3.Error:
+        return []
+    repaired = []
+    for r in rows:
+        row = dict(r)
+        srv = get_server(row["from_server_id"])
+        if not srv:
+            db.execute(
+                "INSERT OR IGNORE INTO grace_cap_repair"
+                "(grace_id, repaired_at) VALUES(?, ?)",
+                (row["id"], now))
+            db.commit()
+            continue
+        try:
+            client = make_client(srv)
+            if srv["type"] == "xui":
+                cur = client.get_merged_client(row["key_name"])
+            else:
+                cur = client.get_user(row["key_name"])
+        except Exception:  # noqa: BLE001 - backend down: retry
+            continue
+        if not cur:
+            db.execute(
+                "INSERT OR IGNORE INTO grace_cap_repair"
+                "(grace_id, repaired_at) VALUES(?, ?)",
+                (row["id"], now))
+            db.commit()
+            continue
+        fp = grace_fingerprint(cur.get("password"),
+                               cur.get("uuid"))
+        if row.get("key_fingerprint") and \
+                fp != row["key_fingerprint"]:
+            # A different key reused the name — never touch it.
+            db.execute(
+                "INSERT OR IGNORE INTO grace_cap_repair"
+                "(grace_id, repaired_at) VALUES(?, ?)",
+                (row["id"], now))
+            db.commit()
+            continue
+        carried = key_carried_map(
+            row["from_server_id"]).get(row["key_name"]) or {}
+        carried_before = int(
+            carried.get("carried_used_bytes") or 0)
+        stored_intended = int(
+            carried.get("orig_limit_bytes") or 0)
+        lifetime_now = carried_before + int(cur.get("used") or 0)
+        new_intended = max(stored_intended, lifetime_now) \
+            + GRACE_CAP_BYTES
+        backend = max(new_intended - carried_before, 1)
+        try:
+            if srv["type"] == "xui":
+                client.set_gb_merged_client(
+                    row["key_name"], backend)
+                got = client.get_merged_client(row["key_name"])
+            else:
+                client.set_gb_user(row["key_name"], backend)
+                got = client.get_user(row["key_name"])
+                if got and not got.get("enable") and \
+                        int(got.get("expiry") or 0) > now:
+                    # Marzban left it limited/disabled after the
+                    # raise — reopen it for the rest of grace.
+                    client.update_user(row["key_name"],
+                                       status="active")
+                    got = client.get_user(row["key_name"])
+        except Exception:  # noqa: BLE001 - retry next round
+            continue
+        if not got or int(got.get("limit") or 0) < backend:
+            continue  # not proven reopened — retry, no marker
+        record_key_carried(row["from_server_id"],
+                           row["key_name"], carried_before,
+                           new_intended)
+        db.execute(
+            "INSERT OR IGNORE INTO grace_cap_repair"
+            "(grace_id, repaired_at, new_limit_bytes) "
+            "VALUES(?, ?, ?)",
+            (row["id"], now, new_intended))
+        db.commit()
+        _audit("key_moved_grace_cap_repaired",
+               "Grace key %s on %s reopened +20GB: limit now "
+               "%.1f GB for its remaining grace"
+               % (row["key_name"], srv["name"],
+                  new_intended / 1073741824.0),
+               target=row["key_name"],
+               server_id=row["from_server_id"],
+               username="panel")
+        repaired.append(row["key_name"])
+    if repaired:
+        invalidate_overview()
+    return repaired
+
+
 def _maybe_cleanup_moved_grace_async():
     """Fire the grace cleanup in a daemon thread (dashboard /
     overview loads must not stall on a slow backend), throttled
@@ -3440,6 +3563,10 @@ def _grace_cleanup_round():
     try:
         deleted = []
         with app.app_context():
+            try:
+                repair_grace_caps()
+            except Exception:  # noqa: BLE001 - retry next round
+                pass
             for _ in range(20):
                 batch = _cleanup_moved_grace(limit=50)
                 deleted.extend(batch)
@@ -11866,8 +11993,7 @@ def _finalize_move(plan, invalidate=True):
     _moved_at = int(time.time())
     plan["moved_at"] = _moved_at
     _delete_at = grace_delete_at(_moved_at)
-    # v6.2.97 (item 8): cap the OLD grace key at 20 GB total
-    # lifetime (limit = max(20 GiB, lifetime used) — see
+    # Cap the OLD grace key at lifetime used + 20 GB (see
     # grace_cap_plan) while it stays usable for its 24h. The
     # target key above already holds the full remaining GB.
     # Best-effort with audit: the move itself has succeeded, so a
@@ -11891,8 +12017,8 @@ def _finalize_move(plan, invalidate=True):
                target=name, server_id=server_id, username="panel")
     plan["grace_cap_ok"] = _grace_cap_ok
     if _grace_cap_ok:
-        # Display follows the cap: lifetime used / 20.0 GB (or
-        # used / used when already past 20 GB).
+        # Display follows the cap: lifetime used /
+        # (lifetime used at move + 20.0 GB).
         record_key_carried(server_id, name, _grace_carried_before,
                            _grace_intended)
     db = get_db()
