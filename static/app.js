@@ -3,6 +3,8 @@ let toastTimer = null;
 function toast(msg, kind) {
   const t = document.getElementById('toast');
   t.textContent = msg;
+  t.style.whiteSpace = String(msg).indexOf('\n') >= 0
+    ? 'pre-line' : '';
   /* v6.3.08: copy-success toast is Gold (stands out among the
      greens); v6.3.09: last-online toast is Cyan; every other
      toast keeps the emerald. */
@@ -10,7 +12,8 @@ function toast(msg, kind) {
   t.classList.toggle('lastonline', kind === 'lastonline');
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  toastTimer = setTimeout(() => t.classList.remove('show'),
+    String(msg).indexOf('\n') >= 0 ? 4500 : 2200);
 }
 function debounce(fn, ms) {
   let t;
@@ -269,7 +272,7 @@ function fitKeyNames(root) {
     if (!avail) continue;
     /* v6.3.32: safety margin — grid gap + pill padding made
        avail a few px optimistic and 2027 truncated. */
-    avail = Math.max(60, avail - 6);
+    avail = Math.max(60, avail - 2); /* v6.3.38 pill stretches; guard below still prevents truncation */
     pill.style.maxWidth = avail + 'px';
     var size = 13;
     var probe = fitKeyNames._probe;
@@ -283,7 +286,7 @@ function fitKeyNames(root) {
     probe.textContent = el.textContent;
     while (size > 8.5) {
       probe.style.fontSize = size + 'px';
-      if (probe.offsetWidth <= avail - 24) break;
+      if (probe.offsetWidth <= avail - 19) break;
       size -= 0.25;
       el.style.fontSize = size + 'px';
     }
@@ -10551,20 +10554,26 @@ function frameClass(c) {
 }
 /* v6.2.85: one key card's HTML — extracted from renderClients
    so chunk appends build ONLY the new rows. */
-function showCreatedTime(createdExact, serverType, ev) {
-  // v6.3.14 items 2+3: 1 tap on the date shows exact created
-  // time; 3X-UI native with no record = Unknown, never guessed.
+function fmtKeyTime(ts) {
+  return new Date(ts * 1000).toLocaleString('en-GB',
+    {day: '2-digit', month: 'short', year: 'numeric',
+     hour: 'numeric', minute: '2-digit', hour12: true});
+}
+function showKeyTimes(serverId, name, ev) {
+  // v6.3.38: exp-date tap shows Created / Updated / Moved with
+  // their source (3X-UI native both, Marzban Created only,
+  // Panel for the rest / Panel-issued keys). One read on tap.
   if (ev) ev.stopPropagation();
-  if (createdExact) {
-    const d = new Date(createdExact * 1000);
-    toast('\u2713 Created: ' + d.toLocaleString('en-GB',
-      {day: '2-digit', month: 'short', year: 'numeric',
-       hour: 'numeric', minute: '2-digit', hour12: true}));
-  } else if (serverType === 'xui') {
-    toast('\u2715 Created: Unknown (3X-UI native)');
-  } else {
-    toast('\u2715 Created: Unknown');
-  }
+  api('/api/server/' + serverId + '/key-times/' +
+      encodeURIComponent(name)).then(j => {
+    if (!j || !j.ok || !j.lines) {
+      toast('\u2715 Created: Unknown'); return;
+    }
+    toast(j.lines.map(l => l.ts
+      ? '\u2713 ' + l.label + ': ' + fmtKeyTime(l.ts) +
+        (l.source ? ' (' + l.source + ')' : '')
+      : '\u2715 ' + l.label + ': Unknown').join('\n'));
+  }).catch(() => toast('\u2715 Created: Unknown'));
 }
 function clientCardHtml(c) {
     const n = esc(c.name).replace(/'/g, "\\'");
@@ -10653,7 +10662,7 @@ function clientCardHtml(c) {
       '<div class="cc-status">' + statusHtml + '</div>' +
       '<div class="cc-gb">' + gbHtml + '</div>' +
       '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
-      '<div class="cc-exp muted small"><span class="date-tap" onclick="showCreatedTime(' + (c.created_exact || 0) + ', \'' + (c.server_type || '') + '\', event)">exp ' + esc(c.expiry_h) + '</span></div>' +
+      '<div class="cc-exp muted small"><span class="date-tap" onclick="showKeyTimes(' + c.server_id + ', \'' + n + '\', event)">exp ' + esc(c.expiry_h) + '</span></div>' +
       '<div class="cc-life">' + lifeHtml + '</div>' +
       warnHtml + graceCountdownHtml(c) +
       '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
@@ -10671,7 +10680,7 @@ function clientCardHtml(c) {
     '<div class="cc-status">' + statusHtml + '</div>' +
     '<div class="cc-gb">' + gbHtml + '</div>' +
     '<div class="cc-online">' + onlinePillHtml(c) + '</div>' +
-    '<div class="cc-exp exp-big"><span class="date-tap" onclick="showCreatedTime(' + (c.created_exact || 0) + ', \'' + (c.server_type || '') + '\', event)">exp ' + esc(c.expiry_h) + '</span></div>' +
+    '<div class="cc-exp exp-big"><span class="date-tap" onclick="showKeyTimes(' + c.server_id + ', \'' + n + '\', event)">exp ' + esc(c.expiry_h) + '</span></div>' +
     '<div class="cc-life">' + lifeHtml + '</div>' +
     warnHtml + graceCountdownHtml(c) +
     '<div class="cc-bar"><div class="bar"><i style="width:' + c.pct + '%"></i></div></div>' +
