@@ -242,6 +242,41 @@ function fitKeyNames(root) {
   var els = (root || document).querySelectorAll('.name-text');
   for (var i = 0; i < els.length; i++) els[i].style.fontSize = '';
 }
+/* v6.3.28: green server dots TWINKLE (his order) — MY
+   SERVERS rows + entered server header dot only. JS-driven
+   (MIUI Remove animations kills CSS), one shared rAF loop,
+   visible dots only, pauses when tab hidden. Offline/red
+   dots never move. Resting state fully visible. */
+(function twinkleDots() {
+  var raf = null;
+  function frame(t) {
+    raf = requestAnimationFrame(frame);
+    if (document.hidden) return;
+    var dots = document.querySelectorAll(
+      '.servers-row .dot.on, #srv-dot.on');
+    var vh = window.innerHeight || 800;
+    for (var i = 0; i < dots.length; i++) {
+      var r = dots[i].getBoundingClientRect();
+      if (r.bottom < 0 || r.top > vh) {
+        if (dots[i].style.opacity) {
+          dots[i].style.opacity = '';
+          dots[i].style.transform = '';
+          dots[i].style.boxShadow = '';
+        }
+        continue;
+      }
+      var ph = (t / 900 + i * 0.37) % 1;
+      var k = 0.5 - 0.5 * Math.cos(ph * Math.PI * 2);
+      dots[i].style.opacity = (0.45 + 0.55 * k).toFixed(3);
+      dots[i].style.transform =
+        'scale(' + (0.82 + 0.38 * k).toFixed(3) + ')';
+      dots[i].style.boxShadow =
+        '0 0 ' + (4 + 10 * k).toFixed(1) + 'px #22C55E';
+    }
+  }
+  raf = requestAnimationFrame(frame);
+})();
+
 window.addEventListener('resize', debounce(function () {
   fitHeaderTitle();
   fitKeyNames();
