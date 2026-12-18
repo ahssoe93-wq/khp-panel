@@ -1057,7 +1057,45 @@ class XuiClient:
         if not got:
             raise PanelError("update merged: client not found on panel "
                              "after update")
+        if new_email != old_email:
+            self._clear_rename_phantom(old_email, new_email)
+            got = self.get_merged_client(new_email) or got
         return got
+
+    def _clear_rename_phantom(self, old_email, new_email):
+        """v6.3.32: a settings-path rename leaves a PHANTOM global
+        client row under the OLD email — native 3X-UI Clients page
+        then shows TWO keys (MOEAUNG 18_2 + 19_2) while Family
+        Panel (inbound truth) shows one. Clear it: only when the
+        old name is in NO inbound (merged list) but /clients/get
+        still returns it, delete THAT old email, then verify the
+        new key is still present and the old phantom is gone.
+        Never deletes a real old key still in an inbound."""
+        if self.get_merged_client(old_email) is not None:
+            return False
+        if self.get_client(old_email) is None:
+            return False
+        r = self._request("POST", "/panel/api/clients/del/" +
+                          urllib.parse.quote(old_email))
+        try:
+            res = r.json()
+            if not res.get("success"):
+                raise PanelError(
+                    "rename phantom clear failed: %s"
+                    % res.get("msg", r.text[:200]))
+        except PanelError:
+            raise
+        except Exception:
+            pass
+        self._drop_inbounds_cache()
+        if verify_with_retry(lambda: self.get_merged_client(new_email)) is None:
+            raise PanelError(
+                "rename phantom clear: new key %s vanished" % new_email)
+        if verify_with_retry(lambda: self.get_client(old_email),
+                             expect_present=False) is not None:
+            raise PanelError(
+                "rename phantom still present: %s" % old_email)
+        return True
 
     @_locked_backend
     def renew_merged_client(self, email, months):
