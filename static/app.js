@@ -231,26 +231,16 @@ function fitHeaderTitle() {
 }
 fitHeaderTitle();
 
-/* v6.2.12: key names shrink to fit — a key name starts at 15px and
-   steps down to a 10px floor until the whole name fits its row on
-   ONE line, never "…". The longest real names (32 chars) fit at
-   11px; most stay 13–15px. Runs after every render that produces
-   .name-text rows (server page, dashboard sections, search cards)
-   and on resize. Hidden rows (clientWidth 0, e.g. collapsed
-   sections) are skipped — they are re-fit when their section
-   renders on expand. */
+/* v6.3.26: ONE standard key-name font size everywhere.
+   fitKeyNames no longer shrinks long names (KyawOo looked
+   bigger than ChawsuHlaing, whose name was cut at the 10px
+   floor) — the blue pill widens for a long name instead,
+   and only an extreme name wraps inside its pill, never
+   truncated. Kept as a no-op clearing any stale inline
+   size from an older cached render. */
 function fitKeyNames(root) {
   var els = (root || document).querySelectorAll('.name-text');
-  for (var i = 0; i < els.length; i++) {
-    var el = els[i];
-    if (!el.clientWidth) continue;
-    var size = 15;
-    el.style.fontSize = size + 'px';
-    while (size > 10 && el.scrollWidth > el.clientWidth) {
-      size -= 1;
-      el.style.fontSize = size + 'px';
-    }
-  }
+  for (var i = 0; i < els.length; i++) els[i].style.fontSize = '';
 }
 window.addEventListener('resize', debounce(function () {
   fitHeaderTitle();
@@ -1376,211 +1366,16 @@ async function fetchLastOnline(serverId, name) {
    (the bottom toast left him unsure whose key it was).
    Offline tap -> grey bar "Last online: ..."; Online tap ->
    green bar "Online Now". Auto-hides after a few seconds. */
-/* v6.3.25: "Online Now" ONE piece on the frame wire.
-   SYNC = same RELATIVE place (phase fraction of each card's
-   own perimeter), his choice — v6.3.22-24 used one global
-   px/s distance, so different-height cards (different
-   perimeters) sat in different relative places. Now every
-   runner reads ONE global phase 0..1 over one lap, mapped
-   segment by segment (top / corner / right / corner /
-   bottom / corner / left / corner, shares from a typical
-   card): at any phase every runner is on the SAME segment
-   at the SAME fraction along it — all mid-right-edge
-   together, all rounding the same corner together —
-   whatever the card height. Taller cards therefore move
-   a little faster in px/s along their longer sides.
-   Rotation is the true tangent, turning
-   gradually 0→90→180→270→360 around the rounded corners,
-   never reversing or snapping. JS-driven transform only
-   (CSS animation never ran on his MIUI remove-animations
-   phone — v6.3.19 invisible bug). LIGHT: only the entered
-   server page (#client-list), only Online keys, ONE shared
-   rAF loop throttled to ~30fps, IntersectionObserver pauses
-   offscreen cards (they rejoin in sync), rAF pauses when
-   the tab is hidden. Offline = no motion. */
-let ONLINE_RUNNERS = [], ONLINE_RAF = 0, ONLINE_LAST = 0,
-  ONLINE_IO = null;
-const ONLINE_LAP_MS = 14000; // one lap, same for every runner
-const ONLINE_EPOCH = performance.now();
-function onlineGlobalPhase(ts) {
-  const laps = (ts - ONLINE_EPOCH) / ONLINE_LAP_MS;
-  return laps - Math.floor(laps); // 0..1 fraction of the lap
-}
-// Segment phase shares from a typical 358x150 card, so the
-// speed looks even on a normal card while the relative
-// place is identical on short and tall cards alike.
-const ONLINE_SEG_REF = [326, 25.13, 118, 25.13,
-  326, 25.13, 118, 25.13];
-const ONLINE_SEG_TOTAL = ONLINE_SEG_REF.reduce((a, b) => a + b, 0);
-function onlineDistForPhase(geom, phase) {
-  const lens = [geom.sw, geom.arc, geom.sh, geom.arc,
-    geom.sw, geom.arc, geom.sh, geom.arc];
-  let cumPhase = 0, cumDist = 0;
-  for (let i = 0; i < lens.length; i++) {
-    const share = ONLINE_SEG_REF[i] / ONLINE_SEG_TOTAL;
-    if (phase < cumPhase + share || i === lens.length - 1) {
-      const f = share > 0 ? (phase - cumPhase) / share : 0;
-      return cumDist + Math.min(1, Math.max(0, f)) * lens[i];
-    }
-    cumPhase += share; cumDist += lens[i];
-  }
-  return 0;
-}
-function onlineGeom(card) {
-  const W = card.offsetWidth, H = card.offsetHeight;
-  const R = 16; // card border-radius — bend follows the frame
-  const x0 = 0, y0 = 0, x1 = W - 1, y1 = H - 1;
-  const sw = Math.max(0, (x1 - x0) - 2 * R),
-    sh = Math.max(0, (y1 - y0) - 2 * R);
-  const arc = Math.PI * R / 2;
-  return {W, H, R, x0, y0, x1, y1, sw, sh, arc,
-    per: 2 * sw + 2 * sh + 4 * arc};
-}
-function onlinePoint(g, s) {
-  const {R, x0, y0, x1, y1, sw, sh, arc, per} = g;
-  s = ((s % per) + per) % per;
-  if (s < sw) return [x0 + R + s, y0, 0];
-  s -= sw;
-  if (s < arc) { const f = s / R, a = -Math.PI / 2 + f;
-    return [x1 - R + R * Math.cos(a), y0 + R + R * Math.sin(a),
-      90 * f / (Math.PI / 2)]; }
-  s -= arc;
-  if (s < sh) return [x1, y0 + R + s, 90];
-  s -= sh;
-  if (s < arc) { const f = s / R, a = f;
-    return [x1 - R + R * Math.cos(a), y1 - R + R * Math.sin(a),
-      90 + 90 * f / (Math.PI / 2)]; }
-  s -= arc;
-  if (s < sw) return [x1 - R - s, y1, 180];
-  s -= sw;
-  if (s < arc) { const f = s / R, a = Math.PI / 2 + f;
-    return [x0 + R + R * Math.cos(a), y1 - R + R * Math.sin(a),
-      180 + 90 * f / (Math.PI / 2)]; }
-  s -= arc;
-  if (s < sh) return [x0, y1 - R - s, 270];
-  s -= sh;
-  const f = s / R, a = Math.PI + f;
-  return [x0 + R + R * Math.cos(a), y0 + R + R * Math.sin(a),
-    270 + 90 * f / (Math.PI / 2)];
-}
-function onlineSmoothAngle(g, s) {
-  // v6.3.23: corner bend spread over the text length — average
-  // the frame tangent over +-42px so rotation turns gradually
-  // through the arc (was: 90deg inside the 25px corner arc =
-  // stiff stick snap, his video မနက် ၆:၅၀).
-  let vx = 0, vy = 0;
-  for (let d = -42; d <= 42; d += 7) {
-    const a = onlinePoint(g, s + d)[2] * Math.PI / 180;
-    vx += Math.cos(a); vy += Math.sin(a);
-  }
-  return Math.atan2(vy, vx) * 180 / Math.PI;
-}
-function onlinePlace(e) {
-  // v6.3.23: flexible ribbon — each letter rides the frame
-  // path at its own point/tangent, so the text hugs and bends
-  // softly around corners (ပျော့ပျော့ပြောင်းပြောင်း), never a
-  // rigid block rotating stiffly.
-  // v6.3.24: natural letter widths — segments tile edge to
-  // edge like a normal word; no fixed step spreading narrow
-  // letters, no neighbour segment covering wide O/W edges.
-  for (let i = 0; i < e.chars.length; i++) {
-    const p = onlinePoint(e.geom, e.dist + e.offsets[i]);
-    e.chars[i].style.transform = 'translate(' +
-      (p[0] - e.widths[i] / 2).toFixed(2) + 'px,' +
-      (p[1] - 9) + 'px) rotate(' + p[2].toFixed(1) + 'deg)';
-  }
-}
-function onlineLoop(ts) {
-  ONLINE_RAF = 0;
-  if (document.hidden) return;
-  ONLINE_RUNNERS = ONLINE_RUNNERS.filter(e => e.el.isConnected);
-  if (!ONLINE_RUNNERS.length) return;
-  if (ts - ONLINE_LAST >= 16) {
-    ONLINE_LAST = ts;
-    const phase = onlineGlobalPhase(ts); // one phase, all in sync
-    ONLINE_RUNNERS.slice().forEach(e => {
-      if (!e.visible) return;
-      if (!e.continuous && ts - e.startTs >= ONLINE_LAP_MS) {
-        e.el.remove(); return;
-      }
-      if ((e.frames = (e.frames || 0) + 1) % 30 === 0 &&
-          (e.card.offsetWidth !== e.geom.W ||
-           e.card.offsetHeight !== e.geom.H))
-        e.geom = onlineGeom(e.card);
-      e.phase = phase;
-      e.dist = onlineDistForPhase(e.geom, phase);
-      onlinePlace(e);
-    });
-    ONLINE_RUNNERS = ONLINE_RUNNERS.filter(e => e.el.isConnected);
-  }
-  if (ONLINE_RUNNERS.length)
-    ONLINE_RAF = requestAnimationFrame(onlineLoop);
-}
-function onlineKick() {
-  if (!ONLINE_RAF && !document.hidden)
-    ONLINE_RAF = requestAnimationFrame(onlineLoop);
-}
-document.addEventListener('visibilitychange', onlineKick);
-function ensureOnlineRunner(card, continuous) {
-  if (!card) return null;
-  const old = card.querySelector(':scope > .online-runner');
-  if (old) return old;
-  const el = document.createElement('div');
-  el.className = 'online-runner';
-  el.innerHTML = 'Online Now'.split('').map(c =>
-    '<span class="or-ch">' + (c === ' ' ? '&nbsp;' : c) + '</span>').join('');
-  card.appendChild(el);
-  const geom = onlineGeom(card);
-  const chars = Array.from(el.querySelectorAll('.or-ch'));
-  // Measure natural glyph widths (incl. end padding) before
-  // any transform, then tile them centred on the runner point.
-  const widths = chars.map(c => c.getBoundingClientRect().width);
-  const offsets = [];
-  let cursor = -widths.reduce((a, b) => a + b, 0) / 2;
-  widths.forEach(w => { offsets.push(cursor + w / 2); cursor += w; });
-  const now = performance.now();
-  const phase = onlineGlobalPhase(now);
-  const e = {el, card, geom, continuous: !!continuous,
-    visible: true, chars, widths, offsets, phase,
-    dist: onlineDistForPhase(geom, phase)};
-  e.startTs = now;
-  card._onlineEntry = e;
-  ONLINE_RUNNERS.push(e);
-  if (window.IntersectionObserver) {
-    if (!ONLINE_IO) ONLINE_IO = new IntersectionObserver(es => {
-      es.forEach(x => { const en = x.target._onlineEntry;
-        if (en) en.visible = x.isIntersecting; });
-      onlineKick();
-    }, {rootMargin: '40px'});
-    ONLINE_IO.observe(card);
-  }
-  onlinePlace(e); // visible on first paint, no animation needed
-  onlineKick();
-  return el;
-}
-function scanOnlineRunners() {
-  const list = document.getElementById('client-list');
-  if (!list) return;
-  list.querySelectorAll('.card.client').forEach(card => {
-    if (card.querySelector('.pill-online'))
-      ensureOnlineRunner(card, true); // same phase for all
-  });
-}
+/* v6.3.26: Online Now snake runners REMOVED entirely
+   (his order) — the Online badge alone shows online;
+   tapping it shows the in-card bar below. */
 function lastOnlineBar(pill, text, online) {
   const card = pill && pill.closest ? pill.closest('.card.client') : null;
   if (!card) { toast(text, 'lastonline'); return; }
-  if (online) {
-    card.querySelectorAll('.last-online-bar')
-      .forEach(el => el.remove());
-    // Entered server page: already running continuously.
-    // Elsewhere: one lap on tap, then it folds away.
-    ensureOnlineRunner(card, !!card.closest('#client-list'));
-    return;
-  }
   card.querySelectorAll('.last-online-bar')
     .forEach(el => el.remove());
   const bar = document.createElement('div');
-  bar.className = 'last-online-bar offline';
+  bar.className = 'last-online-bar ' + (online ? 'online' : 'offline');
   bar.innerHTML = '<span class="lo-dot"></span><span>' + esc(text) + '</span>';
   card.appendChild(bar);
   setTimeout(() => {
@@ -10026,6 +9821,7 @@ function renderServerUsage() {
    itself + page-info show the owner's own keys, with the total
    beside them when it differs. */
 let TOTAL_CLIENTS = 0;
+let SHARED_ACTIVE = null; // v6.3.26 shared-backend header counts
 function stampClientCounts() {
   const ca = document.getElementById('count-all');
   if (ca) ca.textContent = ALL_CLIENTS.length;
@@ -10034,13 +9830,17 @@ function stampClientCounts() {
   const sa = document.getElementById('srv-active');
   if (sa) {
     const n = ALL_CLIENTS.filter(c => c.status === 'active').length;
-    sa.textContent = 'Active ' + n + ' keys';
+    sa.textContent = SHARED_ACTIVE
+      ? SHARED_ACTIVE.label + ' = ' + SHARED_ACTIVE.own +
+        ' keys / Active ' + SHARED_ACTIVE.total + ' keys'
+      : 'Active ' + n + ' keys';
     sa.style.display = '';
   }
 }
 function applyClientsPayload(j) {
   ALL_CLIENTS = j.clients;
   TOTAL_CLIENTS = (j.total_clients != null) ? j.total_clients : j.clients.length;
+  SHARED_ACTIVE = j.shared_active || null;
   stampClientCounts();
 }
 /* v6.2.85: mutation sequence — every local key mutation bumps it.
@@ -10701,7 +10501,6 @@ function renderClients() {
   try { bindScrollArrows(); } catch (e) {}
   restoreMovePicker(); // v6.2.62 (W2, item 3): a quiet re-render must
   // not silently drop an open picker (with its armed row).
-  scanOnlineRunners(); // v6.3.22: entered server's Online keys run in sync
 }
 function updateClientListFooter(list) {
   // v6.3.15 item 16: sample pager — Showing 1-20 of N keys +
