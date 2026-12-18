@@ -3577,8 +3577,8 @@ body[data-role="reseller"] main {
 /* Copied: GREEN (his approval), jumps up INSIDE the key card */
 #toast.copy { background: #00E676; color: #000; }
 .card.client { position: relative; }
-.copied-in-card { position: absolute; left: 50%; bottom: 10px;
-  transform: translateX(-50%) translateY(26px); opacity: 0;
+.copied-in-card { position: absolute; right: 12px; bottom: 56px;
+  transform: translateY(64px); opacity: 0;
   background: #00E676; color: #000; font-weight: 800;
   font-size: 15px; padding: 10px 20px; border-radius: 24px;
   white-space: nowrap; max-width: 92%; overflow: hidden;
@@ -3587,3 +3587,7 @@ body[data-role="reseller"] main {
 /* Dots: green sync twinkle + red down pulse (JS-driven) */
 .servers-row .dot.off, #srv-dot.off, .down-strip .dot.off {
   will-change: transform, box-shadow; }
+
+/* v6.3.32: Copied lands near Show inside the card */
+.copied-in-card { max-width: calc(100% - 24px); font-size: 13px; padding: 8px 14px; }
+.last-online-bar { will-change: transform; }
