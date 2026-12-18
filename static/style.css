@@ -3606,3 +3606,13 @@ body[data-role="reseller"] main {
 .bulk-move-progress { margin:8px 0; padding:10px 12px; border-radius:12px;
   background:var(--surface); font-weight:700; }
 .bulk-move-progress .bar { margin-top:8px; }
+
+
+/* v6.3.34: Change in Bulk before Exp Keys, same size, one row;
+   Select all arrangement: row1 Select/Delete, row2 Change/Exp. */
+#sel-bar.has-sel { display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:center; }
+#sel-bar.has-sel #del-sel-btn { width:100%; padding:10px 2px; font-size:14px; white-space:nowrap; }
+#sel-bar.has-sel .bulk-move-btn, #sel-bar.has-sel .exp-keys-btn {
+  width:100%; min-width:0; margin-left:0; padding:10px 6px;
+  font-size:15px; font-weight:900; border-radius:999px; white-space:nowrap; }
