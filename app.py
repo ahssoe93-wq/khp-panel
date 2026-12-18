@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.38"
+APP_VERSION = "6.3.39"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -924,6 +924,172 @@ def _ensure_v6333_tables(db):
                "target_server_id)")
 
 
+def _ensure_v6339_tables(db):
+    """v6.3.39: Edit is Updated ONLY — it never changes the
+    original Created (user rule 2026-12-19). A Marzban Edit rename
+    is delete+recreate, so the native created_at resets to the
+    edit day; a 3X-UI rename can orphan the global record the
+    same way. key_edit_times preserves the ORIGINAL creation
+    time captured BEFORE the edit (orig_created_at=0 = original
+    unknown, never guessed) beside the edit time (updated_at),
+    so KEYS TO CHECK judges the true term — or, with no
+    evidence, does not flag at all — instead of reading the
+    edit day as the issue day (ScShopping__5_1_2027: edited
+    Dec 18, read as 18d against std 60d)."""
+    db.execute("""CREATE TABLE IF NOT EXISTS key_edit_times (
+                      server_id INTEGER NOT NULL,
+                      name TEXT NOT NULL,
+                      orig_created_at INTEGER NOT NULL DEFAULT 0,
+                      orig_source TEXT NOT NULL DEFAULT '',
+                      updated_at INTEGER NOT NULL DEFAULT 0,
+                      PRIMARY KEY (server_id, name))""")
+
+
+_EDIT_DETAIL_RE = re.compile(r"key (.+) edited -> (.+)$",
+                             re.IGNORECASE)
+
+
+def _edit_evidence_before(db, names, edit_ts):
+    """Earliest GENUINE creation evidence for names that predates
+    an Edit at edit_ts, or 0. Audit key_created (a panel Add) any
+    time before the edit counts; panel add/credit rows and sold
+    rows must predate it by over an hour — a row stamped AT the
+    edit (credit flip, extension staging, scan staging the
+    recreated native record) is the edit itself, not creation.
+    panel_moves.orig_created_at is true-issue evidence by
+    construction. First-sight is observation, never creation,
+    and is deliberately not used."""
+    best = 0
+    # Latest panel re-issue before the edit floors the evidence:
+    # rows from an earlier incarnation of the name do not count.
+    floor = 0
+    for _n in names:
+        try:
+            _r = db.execute(
+                "SELECT MAX(created_at) FROM audit_log "
+                "WHERE action='key_created' AND target=? "
+                "AND created_at > 0 AND created_at < ?",
+                (_n, edit_ts)).fetchone()
+            if _r and _r[0]:
+                floor = max(floor, int(_r[0]) - 86400)
+        except sqlite3.Error:
+            pass
+
+    def take(ts):
+        nonlocal best
+        ts = int(ts or 0)
+        if ts and ts >= floor and (not best or ts < best):
+            best = ts
+
+    for _n in names:
+        try:
+            _r = db.execute(
+                "SELECT MIN(created_at) FROM audit_log "
+                "WHERE action='key_created' AND target=? "
+                "AND created_at > 0 AND created_at < ?",
+                (_n, edit_ts)).fetchone()
+            take(_r[0] if _r else 0)
+        except sqlite3.Error:
+            pass
+        for _sql in (
+                "SELECT MIN(created_at) FROM panel_keys "
+                "WHERE name=? AND created_at > 0 "
+                "AND (source IS NULL OR source IN ('add', 'credit')) "
+                "AND created_at < ?",
+                "SELECT MIN(created_at) FROM sold_ledger "
+                "WHERE name=? AND created_at > 0 "
+                "AND created_at < ?",
+                "SELECT MIN(created_at) FROM sold_stage "
+                "WHERE name=? AND created_at > 0 "
+                "AND created_at < ?"):
+            try:
+                _r = db.execute(_sql, (_n, edit_ts - 3600)).fetchone()
+                take(_r[0] if _r else 0)
+            except sqlite3.Error:
+                pass
+        try:
+            _r = db.execute(
+                "SELECT MIN(orig_created_at) FROM panel_moves "
+                "WHERE (key_name=? OR target_name=?) "
+                "AND orig_created_at > 0 "
+                "AND orig_created_at < ?",
+                (_n, _n, edit_ts)).fetchone()
+            take(_r[0] if _r else 0)
+        except sqlite3.Error:
+            pass
+    return best
+
+
+def _repair_edit_created_v6339(db):
+    """v6.3.39 one-time panel-wide repair: every key the audit
+    log shows was Edited gets a key_edit_times row — original
+    Created from genuine pre-edit evidence where it exists,
+    0 (unknown = no term flag) where it does not. Processed
+    chronologically so an edit chain A->B->C carries the
+    original forward. Idempotent; meta-flagged. Sales lists,
+    GB and expiry are never touched. Returns rows written."""
+    _ensure_v6339_tables(db)
+    if db.execute("SELECT value FROM meta WHERE "
+                  "key='edit_created_repair_v6339'").fetchone():
+        return 0
+    written = 0
+    try:
+        edits = db.execute(
+            "SELECT server_id, target, detail, created_at "
+            "FROM audit_log WHERE action='key_edited' "
+            "ORDER BY created_at ASC, id ASC").fetchall()
+    except sqlite3.Error:
+        edits = []
+    for _sid, _target, _detail, _ts in edits:
+        _ts = int(_ts or 0)
+        if not _ts or not _target:
+            continue
+        _m = _EDIT_DETAIL_RE.search(_detail or "")
+        _old = _m.group(1) if _m else _target
+        _names = {_old, _target}
+        _orig = _edit_evidence_before(db, _names, _ts)
+        # An earlier edit in the chain already preserved it.
+        for _n in _names:
+            try:
+                _r = db.execute(
+                    "SELECT orig_created_at FROM key_edit_times "
+                    "WHERE name=? AND orig_created_at > 0 "
+                    "ORDER BY orig_created_at ASC LIMIT 1",
+                    (_n,)).fetchone()
+                if _r and _r[0] and (not _orig or _r[0] < _orig):
+                    _orig = int(_r[0])
+            except sqlite3.Error:
+                pass
+        db.execute(
+            "INSERT INTO key_edit_times(server_id, name, "
+            "orig_created_at, orig_source, updated_at) "
+            "VALUES(?, ?, ?, ?, ?) "
+            "ON CONFLICT(server_id, name) DO UPDATE SET "
+            "orig_created_at=CASE "
+            "WHEN excluded.orig_created_at > 0 AND "
+            "(key_edit_times.orig_created_at = 0 OR "
+            "excluded.orig_created_at < "
+            "key_edit_times.orig_created_at) "
+            "THEN excluded.orig_created_at "
+            "ELSE key_edit_times.orig_created_at END, "
+            "orig_source=CASE "
+            "WHEN excluded.orig_created_at > 0 AND "
+            "(key_edit_times.orig_created_at = 0 OR "
+            "excluded.orig_created_at < "
+            "key_edit_times.orig_created_at) "
+            "THEN excluded.orig_source "
+            "ELSE key_edit_times.orig_source END, "
+            "updated_at=MAX(key_edit_times.updated_at, "
+            "excluded.updated_at)",
+            (_sid or 0, _target, _orig,
+             "KHP Panel" if _orig else "", _ts))
+        written += 1
+    db.execute(
+        "INSERT OR REPLACE INTO meta(key, value) "
+        "VALUES('edit_created_repair_v6339', '1')")
+    return written
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -942,6 +1108,7 @@ def ensure_schema():
             _ensure_v6298_columns(db)
             _ensure_v6312_columns(db)
             _ensure_v6333_tables(db)
+            _ensure_v6339_tables(db)
             db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
                               server_id INTEGER NOT NULL,
                               name TEXT NOT NULL,
@@ -1499,6 +1666,14 @@ def ensure_schema():
             except Exception as exc:  # noqa: BLE001
                 print("v6.3.38 moved-created repair failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
+            # v6.3.39: Edit is Updated only — repair every
+            # already-edited key panel-wide from the audit log
+            # (see _repair_edit_created_v6339).
+            try:
+                _repair_edit_created_v6339(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.3.39 edit-created repair failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
             try:
                 _fix_th45_country_v6293(db)
             except Exception as exc:  # noqa: BLE001
@@ -1933,6 +2108,7 @@ def init_db():
     _ensure_v6298_columns(db)
     _ensure_v6312_columns(db)
     _ensure_v6333_tables(db)
+    _ensure_v6339_tables(db)
     _seed_telegram_mapping(db)
     db.commit()
     migrate_legacy_admin(db)
@@ -2265,6 +2441,17 @@ def note_key_deleted(server_id, name, remove_sale=False):
     db = get_db()
     db.execute("DELETE FROM panel_keys WHERE server_id=? AND name=?",
                (server_id, name))
+    # v6.3.39: a deleted key's edit record dies with it, so a
+    # later re-issue of the name starts clean. (A moved grace
+    # old key deletes only the source row; the target's carried
+    # record on its own server stays.)
+    try:
+        _ensure_v6339_tables(db)
+        db.execute("DELETE FROM key_edit_times "
+                   "WHERE server_id=? AND name=?",
+                   (server_id, name))
+    except sqlite3.Error:
+        pass
     if remove_sale:
         # v6.2.92 (user order 2026-12-14): deleting a key removes
         # its sales-list entry too — a deleted test key must never
@@ -2450,6 +2637,25 @@ def note_key_renamed(server_id, old_name, new_name,
                     "INSERT INTO meta(key, value) VALUES(?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (_mk, json.dumps(sorted(_done))))
+    except sqlite3.Error:
+        pass
+    # v6.3.39: the preserved Created/Updated record follows a
+    # rename (Edit itself re-stamps Updated right after).
+    try:
+        _ensure_v6339_tables(db)
+        _er = db.execute(
+            "SELECT orig_created_at, orig_source, updated_at "
+            "FROM key_edit_times WHERE server_id=? AND name=?",
+            (server_id, old_name)).fetchone()
+        if _er and old_name != new_name:
+            db.execute(
+                "DELETE FROM key_edit_times "
+                "WHERE server_id=? AND name=?",
+                (server_id, old_name))
+            record_key_edited_times(
+                server_id, new_name, new_name,
+                (int(_er[0] or 0), _er[1] or ""),
+                updated_at=int(_er[2] or 0))
     except sqlite3.Error:
         pass
     db.commit()
@@ -2773,17 +2979,17 @@ def original_created_candidates():
             "FROM audit_log WHERE action='key_created' "
             "AND target IS NOT NULL AND target != '' "
             "GROUP BY target"):
-        out.setdefault(r["name"], [0, 0, 0, 0])[0] = r["ts"] or 0
+        out.setdefault(r["name"], [0, 0, 0, 0, 0, 0])[0] = r["ts"] or 0
     for r in db.execute(
             "SELECT key_name AS name, MIN(orig_created_at) AS ts "
             "FROM panel_moves WHERE orig_created_at > 0 "
             "GROUP BY key_name"):
-        out.setdefault(r["name"], [0, 0, 0, 0])[1] = r["ts"] or 0
+        out.setdefault(r["name"], [0, 0, 0, 0, 0, 0])[1] = r["ts"] or 0
     for r in db.execute(
             "SELECT name, MIN(created_at) AS ts FROM panel_keys "
             "WHERE created_at > 0 AND (source IS NULL "
             "OR source IN ('add', 'credit')) GROUP BY name"):
-        out.setdefault(r["name"], [0, 0, 0, 0])[2] = r["ts"] or 0
+        out.setdefault(r["name"], [0, 0, 0, 0, 0, 0])[2] = r["ts"] or 0
     # v6.3.38 (ShweShwe__6_3_2027): sold_ledger / sold_stage
     # created_at is true-issue evidence too — her Dec 6 sale sat
     # in the ledger while the Dec 18 move stamped Dec 18 as
@@ -2795,12 +3001,30 @@ def original_created_candidates():
                     "SELECT name, MIN(created_at) AS ts FROM "
                     + _tbl + " WHERE created_at > 0 "
                     "GROUP BY name"):
-                _slot = out.setdefault(r["name"], [0, 0, 0, 0])
+                _slot = out.setdefault(r["name"], [0, 0, 0, 0, 0, 0])
                 if r["ts"] and (not _slot[3]
                                 or r["ts"] < _slot[3]):
                     _slot[3] = r["ts"]
         except sqlite3.Error:
             pass
+    # v6.3.39: Edit records — slot 4 = preserved original
+    # Created (-1 = edited, original unknown), slot 5 = latest
+    # Updated (edit) time. An edited key's native/sold/panel
+    # stamps AT the edit are the edit, never creation.
+    try:
+        for r in db.execute(
+                "SELECT name, orig_created_at, updated_at "
+                "FROM key_edit_times"):
+            _slot = out.setdefault(r["name"], [0, 0, 0, 0, 0, 0])
+            _o = int(r["orig_created_at"] or 0)
+            if _o:
+                if not _slot[4] or _slot[4] < 0 or _o < _slot[4]:
+                    _slot[4] = _o
+            elif not _slot[4]:
+                _slot[4] = -1
+            _slot[5] = max(_slot[5], int(r["updated_at"] or 0))
+    except sqlite3.Error:
+        pass
     return {k: tuple(v) for k, v in out.items()}
 
 
@@ -2813,10 +3037,41 @@ def resolve_original_created(name, current, candidates):
     by over a day starts a new incarnation of the name (deleted
     and re-issued), so that audit date is the creation — the old
     incarnation's evidence must not stretch the term."""
-    _cand = candidates.get(name, (0, 0, 0, 0))
+    _cand = candidates.get(name, (0, 0, 0, 0, 0, 0))
     audit, orig, panel_add = _cand[0], _cand[1], _cand[2]
     sold = _cand[3] if len(_cand) > 3 else 0
+    edit_orig = _cand[4] if len(_cand) > 4 else 0
+    edit_updated = _cand[5] if len(_cand) > 5 else 0
     current = int(current or 0)
+    # v6.3.39: a key_created audit over a day AFTER the latest
+    # Edit is a re-issue of the name — the old incarnation's
+    # edit record must not date the new key.
+    if (edit_updated and audit
+            and audit > edit_updated + 86400
+            and (not current or audit <= current + 86400)):
+        return audit
+    if edit_updated:
+        # Edited key: only evidence that genuinely predates the
+        # edit (or the preserved original itself) is creation.
+        # Stamps at/after the edit — recreated native created_at,
+        # extension/scan sold rows, credit-flip panel rows — are
+        # the Updated time, never Created.
+        genuine = [v for v in (orig,) if v and v < edit_updated]
+        genuine += [v for v in (panel_add, sold)
+                    if v and v < edit_updated - 3600]
+        if audit and audit < edit_updated:
+            genuine.append(audit)
+        if edit_orig and edit_orig > 0:
+            genuine.append(edit_orig)
+        if not genuine:
+            return 0
+        # A panel re-issue (key_created audit) over a day after
+        # the earliest evidence starts a new incarnation — the
+        # old one's sold/panel rows must not stretch this term.
+        if audit and audit < edit_updated \
+                and min(genuine) < audit - 86400:
+            return audit
+        return min(genuine)
     earliest = min([v for v in (orig, panel_add, sold) if v],
                    default=0)
     if (audit and earliest and audit > earliest + 86400
@@ -2842,9 +3097,141 @@ def warnings_created(name, current, source, candidates, native=0):
         name, current or native, candidates)
     if resolved:
         return resolved
+    # v6.3.39: an Edited key with no genuine pre-edit evidence
+    # is unknown — the recreated native stamp / edit-day panel
+    # row must never be judged as the creation (no flag).
+    _cand = candidates.get(name, ())
+    if len(_cand) > 5 and _cand[5]:
+        _audit = _cand[0] if _cand else 0
+        if not (_audit and _audit > _cand[5] + 86400):
+            return 0
     if source in (None, "", "add", "credit"):
         return int(current or native or 0)
     return 0
+
+
+def capture_original_created(server_id, name, old_rec,
+                             server_type=""):
+    """v6.3.39: (orig_created_at, orig_source) for a key ABOUT to
+    be Edited — captured BEFORE the backend edit, because a
+    Marzban rename recreates the user (native created_at resets
+    to the edit day) and a 3X-UI rename can orphan the global
+    record. Edit is Updated only; this is the Created that must
+    survive it. Evidence first (audit / move orig / panel add /
+    sold / a previous edit record); then the native stamp for a
+    key with no panel row or a genuine add/credit row (an old
+    native key's own Created). A move/swap/stamp/renew row's
+    native stamp is an arrival/recreate time, never creation —
+    with no evidence the answer is (0, '') = unknown."""
+    db = get_db()
+    _ensure_v6339_tables(db)
+    native = int((old_rec or {}).get("created_at") or 0)
+    candidates = original_created_candidates()
+    resolved = resolve_original_created(name, native, candidates)
+    if resolved:
+        _c = candidates.get(name, ())
+        if len(_c) > 4 and _c[4] and int(_c[4]) == resolved:
+            _r = db.execute(
+                "SELECT orig_source FROM key_edit_times "
+                "WHERE name=? AND orig_created_at=? "
+                "AND orig_source != '' LIMIT 1",
+                (name, resolved)).fetchone()
+            if _r and _r[0]:
+                return resolved, _r[0]
+        return resolved, "KHP Panel"
+    _cand = candidates.get(name, ())
+    if len(_cand) > 5 and _cand[5]:
+        return 0, ""  # edited before, original still unknown
+    row = db.execute(
+        "SELECT created_at, source FROM panel_keys "
+        "WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    source = (row["source"] if row else None)
+    if native and (row is None or source in (None, "", "add",
+                                             "credit")):
+        return native, ("3X-UI" if server_type == "xui"
+                        else "Marzban")
+    if row and source in (None, "", "add", "credit") \
+            and row["created_at"]:
+        return int(row["created_at"]), "KHP Panel"
+    return 0, ""
+
+
+def record_key_edited_times(server_id, old_name, new_name,
+                            captured, updated_at=None):
+    """v6.3.39: stamp the Edit as Updated under the (new) name,
+    preserving the captured original Created. A known original
+    is never overwritten by an unknown or a later one; the
+    earliest genuine original wins across an edit chain."""
+    orig, orig_source = captured or (0, "")
+    now = int(time.time()) if updated_at is None \
+        else int(updated_at or 0)
+    db = get_db()
+    _ensure_v6339_tables(db)
+    # Carry any record sitting under the old name (rename chain).
+    if old_name and old_name != new_name:
+        _r = db.execute(
+            "SELECT orig_created_at, orig_source, updated_at "
+            "FROM key_edit_times WHERE server_id=? AND name=?",
+            (server_id, old_name)).fetchone()
+        if _r and _r[0] and (not orig or _r[0] < orig):
+            orig, orig_source = int(_r[0]), _r[1] or orig_source
+        db.execute(
+            "DELETE FROM key_edit_times "
+            "WHERE server_id=? AND name=?",
+            (server_id, old_name))
+    db.execute(
+        "INSERT INTO key_edit_times(server_id, name, "
+        "orig_created_at, orig_source, updated_at) "
+        "VALUES(?, ?, ?, ?, ?) "
+        "ON CONFLICT(server_id, name) DO UPDATE SET "
+        "orig_created_at=CASE "
+        "WHEN excluded.orig_created_at > 0 AND "
+        "(key_edit_times.orig_created_at = 0 OR "
+        "excluded.orig_created_at < "
+        "key_edit_times.orig_created_at) "
+        "THEN excluded.orig_created_at "
+        "ELSE key_edit_times.orig_created_at END, "
+        "orig_source=CASE "
+        "WHEN excluded.orig_created_at > 0 AND "
+        "(key_edit_times.orig_created_at = 0 OR "
+        "excluded.orig_created_at < "
+        "key_edit_times.orig_created_at) "
+        "THEN excluded.orig_source "
+        "ELSE key_edit_times.orig_source END, "
+        "updated_at=MAX(key_edit_times.updated_at, "
+        "excluded.updated_at)",
+        (server_id, new_name, int(orig or 0), orig_source or "",
+         now))
+    db.commit()
+
+
+def carry_key_edit_times(from_server_id, to_server_id, name,
+                         target_name=None):
+    """v6.3.39: a Change Server carries the edit record to the
+    target entry/name — Created/Updated history rides along
+    like every other badge. The grace old key keeps its own
+    row on the source (it is the same key for 24h)."""
+    target_name = target_name or name
+    db = get_db()
+    _ensure_v6339_tables(db)
+    _r = db.execute(
+        "SELECT orig_created_at, orig_source, updated_at "
+        "FROM key_edit_times WHERE server_id=? AND name=?",
+        (from_server_id, name)).fetchone()
+    if not _r:
+        # Sibling entry of the same backend may hold it.
+        _r = db.execute(
+            "SELECT orig_created_at, orig_source, updated_at "
+            "FROM key_edit_times WHERE name=? "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (name,)).fetchone()
+    if not _r or not _r[2]:
+        return
+    record_key_edited_times(
+        to_server_id, target_name, target_name,
+        (int(_r[0] or 0), _r[1] or ""),
+        updated_at=int(_r[2]))
 
 
 def swap_names(server_id):
@@ -3049,6 +3436,25 @@ def _move_sale_attribution(server_id, name, rec):
     orig = None
     if row and (row["source"] or "add") == "add":
         orig = row["created_at"] or None
+    # v6.3.39: an Edited key's native stamp is the edit day,
+    # never the issue day — use the preserved original, and
+    # with none known, do not re-attribute a sale from the
+    # edit date (the original ledger row stays where it was).
+    try:
+        _ensure_v6339_tables(db)
+        _er = db.execute(
+            "SELECT orig_created_at, updated_at "
+            "FROM key_edit_times WHERE server_id=? AND name=?",
+            (server_id, name)).fetchone()
+    except sqlite3.Error:
+        _er = None
+    if _er and _er[1]:
+        if _er[0]:
+            orig = int(_er[0])
+        elif orig and orig >= int(_er[1]) - 3600:
+            orig = None
+        if not orig:
+            return None, None
     if not orig:
         orig = rec.get("created_at") or None
     if not orig:
@@ -10789,7 +11195,7 @@ def key_times(server, name, native_created=0, native_updated=0):
     evidence = resolve_original_created(
         name, native_created, candidates)
     audit_created = db.execute(
-        "SELECT MIN(created_at) FROM audit_log "
+        "SELECT MAX(created_at) FROM audit_log "
         "WHERE action='key_created' AND target=?",
         (name,)).fetchone()[0] or 0
     audit_edited = db.execute(
@@ -10807,8 +11213,34 @@ def key_times(server, name, native_created=0, native_updated=0):
     moved_at = int(moves[-1]["moved_at"]) if moves else 0
     orig = min([int(m["orig_created_at"]) for m in moves
                 if m.get("orig_created_at")], default=0)
+    # v6.3.39: the preserved Edit record — Created is the
+    # original captured before the edit (0 = unknown), Updated
+    # is the edit. The recreated native stamp is never Created.
+    _edit_rec = None
+    try:
+        _ensure_v6339_tables(db)
+        _edit_rec = db.execute(
+            "SELECT orig_created_at, orig_source, updated_at "
+            "FROM key_edit_times WHERE server_id=? AND name=?",
+            (server["id"], name)).fetchone() or db.execute(
+            "SELECT orig_created_at, orig_source, updated_at "
+            "FROM key_edit_times WHERE name=? "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (name,)).fetchone()
+    except sqlite3.Error:
+        _edit_rec = None
+    _recreated = bool(
+        _edit_rec and audit_created
+        and audit_created > int(_edit_rec[2] or 0) + 86400)
+    if _recreated:
+        _edit_rec = None
+        audit_edited = 0
     # Created
-    if panel_issued or moves:
+    if _edit_rec is not None:
+        created = int(evidence or _edit_rec[0] or 0)
+        created_src = (_edit_rec[1] or "KHP Panel") \
+            if created else ""
+    elif panel_issued or moves:
         created = evidence or orig or 0
         created_src = "KHP Panel"
         if not created and native_created and not moves:
@@ -10831,6 +11263,9 @@ def key_times(server, name, native_created=0, native_updated=0):
     updated, updated_src = 0, ""
     if audit_edited and audit_edited > (created or 0) + 60:
         updated, updated_src = int(audit_edited), "KHP Panel"
+    if _edit_rec is not None and int(_edit_rec[2] or 0) > updated:
+        updated = int(_edit_rec[2])
+        updated_src = "KHP Panel"
     if server["type"] == "xui" and native_updated:
         # Native Updated counts when it is a real later edit, or
         # always for an old native key (its dialog shows it).
@@ -12246,6 +12681,12 @@ def _finalize_move(plan, invalidate=True):
                      display_name=(_display_name
                                    if _display_name != target_name
                                    else ""))
+    # v6.3.39: Created/Updated history rides to the target.
+    try:
+        carry_key_edit_times(server_id, target_id, name,
+                             target_name)
+    except Exception:  # noqa: BLE001 - history polish only
+        pass
     # v6.2.96 (item 11): a credit key's debt row MOVES to the
     # target — CREDIT shows the target, Paid books there.
     if plan["credit_row"]:
@@ -13650,6 +14091,20 @@ def api_edit_key(server_id, name):
             _old_rec = None
         _old_terms = _edit_old_terms(server_id, name, _old_rec,
                                      "outline")
+        # v6.3.39: capture the ORIGINAL Created BEFORE the edit
+        # (Marzban rename recreates; 3X-UI merged list may not
+        # carry native times, so read the global record too).
+        if server["type"] == "xui" and not (
+                _old_rec or {}).get("created_at"):
+            try:
+                _gc = client.get_client(name)
+                if _gc and _gc.get("created_at"):
+                    _old_rec = dict(_old_rec or {},
+                                    created_at=_gc["created_at"])
+            except Exception:  # noqa: BLE001
+                pass
+        _captured_created = capture_original_created(
+            server_id, name, _old_rec, server["type"])
         # v6.2.60 (item 5): a Preset pick in Edit moves the expiry
         # to the Preset date (edit day + preset months, same as Add
         # Key's expiry_for) and renames the key's date to match —
@@ -13713,6 +14168,9 @@ def api_edit_key(server_id, name):
     if new_name != name:
         note_key_renamed(server_id, name, new_name,
                          carry_first_seen=not _terms_changed or bool(data.get("from_check_keys")) or check_checked_contains(current_user()["username"], name))
+    # v6.3.39: Edit = Updated only; original Created preserved.
+    record_key_edited_times(server_id, name, new_name,
+                            _captured_created)
     # v6.2.97 (item 3): record the lifetime carry (rename or GB
     # change, either backend) so the card shows used / intended,
     # never a reset. A GB-only edit keeps the carried record.
@@ -18021,6 +18479,18 @@ def api_edit_vless_key(server_id, name):
             _old_rec = None
         _old_terms = _edit_old_terms(server_id, name, _old_rec,
                                      "vless")
+        # v6.3.39: capture original Created before the edit
+        # (see the Outline edit endpoint).
+        if not (_old_rec or {}).get("created_at"):
+            try:
+                _gc = client.get_client(name)
+                if _gc and _gc.get("created_at"):
+                    _old_rec = dict(_old_rec or {},
+                                    created_at=_gc["created_at"])
+            except Exception:  # noqa: BLE001
+                pass
+        _captured_created = capture_original_created(
+            server_id, name, _old_rec, server["type"])
         # v6.2.60 (item 5): same Preset-date rule as the Outline
         # edit endpoint above — a picked tier that differs from the
         # key's current term months moves the expiry to the Preset
@@ -18059,6 +18529,9 @@ def api_edit_vless_key(server_id, name):
     if new_name != name:
         note_key_renamed(server_id, name, new_name,
                          carry_first_seen=not _terms_changed or bool(data.get("from_check_keys")) or check_checked_contains(current_user()["username"], name))
+    # v6.3.39: Edit = Updated only; original Created preserved.
+    record_key_edited_times(server_id, name, new_name,
+                            _captured_created)
     # v6.2.97 (item 3): lifetime carry record (see Outline edit).
     record_edit_carried(server_id, new_name, rec, gb is not None)
     if _extension_months:
