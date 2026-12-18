@@ -3527,3 +3527,20 @@ body[data-role="reseller"] main {
   padding-left: 6px; }
 .online-runner .or-ch:last-child { border-radius: 0 9px 9px 0;
   padding-right: 6px; }
+
+/* ---- v6.3.26 ---- */
+/* (1) ONE standard key-name font (13px — the longest
+   real name ChawsuHlaing__18_3_2027 fits one line at
+   390px beside the 84px badges; 14px wrapped it) in every list; the
+   blue pill hugs/widens to the name, never truncates.
+   Extreme names wrap inside the pill at the same size. */
+.client .name { font-size: 13px; flex: 0 1 auto;
+  max-width: 100%; padding: 3px 9px; }
+.client .name-text { font-size: 13px; overflow: visible;
+  white-space: normal; overflow-wrap: anywhere;
+  flex: 0 1 auto; min-width: 0; }
+.client .cc-name { gap: 6px; }
+.client .cc-name .name { flex: 0 1 auto; }
+/* (3) Online Now runners gone — hide any stale runner
+   element from an older cached page. Online badge stays. */
+.online-runner { display: none !important; }
