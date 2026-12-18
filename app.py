@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.34"
+APP_VERSION = "6.3.35"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -11032,6 +11032,11 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
             credit_param = None
         if dont_count_param is False and _row and _row[3]:
             dont_count_param = True
+        # Scan-derived sale guard: a check-key edit rename/recreate
+        # must not look like a fresh sale on next scan. No existing
+        # sale -> Don't-count on. Existing sale preserved untouched.
+        if not (_row and _row[1] == "add" and _row[0]):
+            dont_count_param = True
     _old_price = int((_row[2] if _row else 0) or 0)
     if not _old_price and _cred:
         _old_price = int(_cred["price_ks"] or 0)
@@ -11085,7 +11090,7 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
         # the terms refresh (they equal the current ones anyway).
         # A NEW credit (was a sale) is created under the editor.
         if _cred:
-            if terms_changed:
+            if terms_changed and not suppress_new_sale:
                 db.execute("UPDATE panel_credits SET owner=?, months=?, "
                            "gb=?, price_ks=?, protocol=?, created_by=? "
                            "WHERE server_id=? AND name=?",
@@ -11128,7 +11133,7 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
         # only moves to the editor when the terms actually changed —
         # a no-change edit of a pending credit leaves the owner
         # alone, exactly like the panel row below.
-        if terms_changed:
+        if terms_changed and not suppress_new_sale:
             db.execute("UPDATE panel_credits SET owner=?, months=?, gb=?, "
                        "price_ks=?, protocol=?, created_by=? "
                        "WHERE server_id=? AND name=?",
@@ -11219,11 +11224,11 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
         # merges into the same staged PK by summing.
         _stage_sale_today(
             server_id, new_name, _row2["issuer"] or editor,
-            (old_months or final_months) if extension_months
+            (old_months or final_months) if (extension_months or suppress_new_sale)
             else final_months,
             _row2["created_at"], protocol,
             final_gb if protocol == "vless" else None,
-            (_old_price or final_price) if extension_months
+            (_old_price or final_price) if (extension_months or suppress_new_sale)
             else final_price)
     # v6.2.96: record the extension as a sale ON THE EDIT DAY
     # (extension_sales — the scan merges it into that day's list
@@ -13398,7 +13403,7 @@ def api_edit_key(server_id, name):
         rec.get("expiry") or 0) or bool(_extension_months)
     if new_name != name:
         note_key_renamed(server_id, name, new_name,
-                         carry_first_seen=not _terms_changed)
+                         carry_first_seen=not _terms_changed or bool(data.get("from_check_keys")) or check_checked_contains(current_user()["username"], name))
     # v6.2.97 (item 3): record the lifetime carry (rename or GB
     # change, either backend) so the card shows used / intended,
     # never a reset. A GB-only edit keeps the carried record.
@@ -17744,7 +17749,7 @@ def api_edit_vless_key(server_id, name):
         rec.get("expiry") or 0) or bool(_extension_months)
     if new_name != name:
         note_key_renamed(server_id, name, new_name,
-                         carry_first_seen=not _terms_changed)
+                         carry_first_seen=not _terms_changed or bool(data.get("from_check_keys")) or check_checked_contains(current_user()["username"], name))
     # v6.2.97 (item 3): lifetime carry record (see Outline edit).
     record_edit_carried(server_id, new_name, rec, gb is not None)
     if _extension_months:
