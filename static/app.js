@@ -1448,10 +1448,17 @@ function onlineSmoothAngle(g, s) {
   return Math.atan2(vy, vx) * 180 / Math.PI;
 }
 function onlinePlace(e) {
-  const p = onlinePoint(e.geom, e.dist);
-  e.el.style.transform = 'translate(' + (p[0] - e.ew / 2) +
-    'px,' + (p[1] - e.eh / 2) + 'px) rotate(' +
-    onlineSmoothAngle(e.geom, e.dist).toFixed(2) + 'deg)';
+  // v6.3.23: flexible ribbon — each letter rides the frame
+  // path at its own point/tangent, so the text hugs and bends
+  // softly around corners (ပျော့ပျော့ပြောင်းပြောင်း), never a
+  // rigid block rotating stiffly.
+  const n = e.chars.length, step = 7.5;
+  for (let i = 0; i < n; i++) {
+    const d = e.dist + (i - (n - 1) / 2) * step;
+    const p = onlinePoint(e.geom, d);
+    e.chars[i].style.transform = 'translate(' + (p[0] - 4) +
+      'px,' + (p[1] - 9) + 'px) rotate(' + p[2].toFixed(1) + 'deg)';
+  }
 }
 function onlineLoop(ts) {
   ONLINE_RAF = 0;
@@ -1489,11 +1496,12 @@ function ensureOnlineRunner(card, continuous) {
   if (old) return old;
   const el = document.createElement('div');
   el.className = 'online-runner';
-  el.innerHTML = '<span class="lo-dot"></span><span>Online Now</span>';
+  el.innerHTML = 'Online Now'.split('').map(c =>
+    '<span class="or-ch">' + (c === ' ' ? '&nbsp;' : c) + '</span>').join('');
   card.appendChild(el);
   const geom = onlineGeom(card);
   const e = {el, card, geom, continuous: !!continuous,
-    visible: true, ew: el.offsetWidth, eh: el.offsetHeight,
+    visible: true, chars: Array.from(el.querySelectorAll('.or-ch')),
     dist: onlineGlobalDist(performance.now())};
   e.startDist = e.dist;
   card._onlineEntry = e;
