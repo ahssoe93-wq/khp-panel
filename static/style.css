@@ -3555,3 +3555,15 @@ body[data-role="reseller"] main {
   will-change: transform; }
 #client-list .pill-online::after {
   animation: pill-online-glow 1.1s ease-in-out infinite !important; }
+
+/* ---- v6.3.28 ---- */
+/* Key name ONE line at standard 13px (TitWan__19_3_2027
+   wrapped to 2 lines: flex-shrink + overflow-wrap:anywhere
+   let the pill shrink and break instead of hugging). */
+.client .name { flex: 0 0 auto; }
+.client .name-text { white-space: nowrap; overflow-wrap: normal;
+  flex: 0 0 auto; }
+.client .cc-name .name { flex: 0 0 auto; }
+/* Green server dots twinkle — JS-driven (twinkleDots in
+   app.js), resting state fully visible. */
+.servers-row .dot.on, #srv-dot.on { will-change: transform, opacity; }
