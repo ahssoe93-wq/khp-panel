@@ -3506,3 +3506,7 @@ body[data-role="reseller"] main {
   will-change: transform; }
 .online-runner .lo-dot { width: 6px; height: 6px; border-radius: 50%;
   background: currentColor; flex: none; animation: none; }
+
+/* ---- v6.3.22: runner sync/smooth-corner fix is JS-side
+   (one global clock, tangent rotation); pill style unchanged
+   from v6.3.21 — small, on the frame wire, no CSS animation. */
