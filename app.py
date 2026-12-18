@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.31"
+APP_VERSION = "6.3.32"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -19389,7 +19389,7 @@ def api_import_servers():
 
 # ---------------------------------------------------------------- v6.2.0 backup & cleanup
 # #4 (user picked 2026-11-28, ordered 2026-11-29): every night the
-# panel backs itself up, then deletes keys expired >30 days.
+# panel backs itself up, then deletes keys expired >=10 days.
 #
 # How it runs: the VPS cron (install.sh) runs backup_cli.py at 03:00
 # Myanmar time — create a backup, then (ONLY if the backup succeeded)
@@ -19406,7 +19406,7 @@ def api_import_servers():
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 BACKUP_KEEP = 7
 BACKUP_NAME_RE = re.compile(r"^khp-panel-backup-\d{8}-\d{6}\.zip$")
-CLEANUP_MIN_DAYS = 30
+CLEANUP_MIN_DAYS = 10  # v6.3.32: his order — Exp key auto-delete after 10 days
 CLEANUP_BACKUP_MAX_AGE = 26 * 3600  # cleanup needs a good backup <26h old
 
 # v6.2.25 (item p): in-panel update — the installer one-liner the
@@ -19595,9 +19595,9 @@ def backup_status():
 
 def select_cleanup_candidates(clients, now=None):
     """v6.2.0 (pure — unit-tested): from one server's merged client
-    list, the keys the nightly cleanup may delete: date-expired MORE
-    than 30 days ago. NEVER: active keys, keys with no expiry
-    (unlimited), keys expired <=30 days, or keys that only hit their
+    list, the keys the nightly cleanup may delete: date-expired 10
+    days ago or more. NEVER: active keys, keys with no expiry
+    (unlimited), keys expired <10 days, or keys that only hit their
     GB limit while the expiry date is still in the future — only the
     DATE decides. Returns (candidates, stats)."""
     now = now or time.time()
@@ -19616,12 +19616,12 @@ def select_cleanup_candidates(clients, now=None):
             else:
                 stats["active"] += 1
             continue
-        if exp >= cutoff:
-            # expired within the last 30 days (including exactly 30
-            # days ago — "more than 30 days" excludes the boundary).
+        if exp > cutoff:
+            # expired within the last 10 days — kept. Exactly
+            # 10 days ago (exp == cutoff) IS deleted (v6.3.32).
             stats["expired_recent"] += 1
             continue
-        # exp < cutoff: date-expired MORE than 30 days ago.
+        # exp <= cutoff: date-expired 10 days ago or more.
         cands.append(c)
     return cands, stats
 
@@ -19659,7 +19659,7 @@ def _release_cleanup_lock():
 
 
 def run_cleanup(dry_run=False):
-    """v6.2.0: scan ALL servers, delete keys date-expired >30 days.
+    """v6.2.0: scan ALL servers, delete keys date-expired >=10 days.
     Runs ONLY after a good backup <26h old (dry runs skip the gate —
     they delete nothing). Each deletion uses the SAME delete path as
     the UI (delete_merged_client / delete_user, which verify the key
