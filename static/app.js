@@ -1376,23 +1376,32 @@ async function fetchLastOnline(serverId, name) {
    (the bottom toast left him unsure whose key it was).
    Offline tap -> grey bar "Last online: ..."; Online tap ->
    green bar "Online Now". Auto-hides after a few seconds. */
-/* v6.3.21: "Online Now" ONE piece (his order မနက် ၆:၃၂ — the
-   v6.3.19/20 snake-bead letters looked mirror-like inside the
-   frame; he wants the previous style back). The small pill
-   rides ON the frame wire, bending smoothly around corners,
-   text always readable (never upside-down / mirrored).
-   JS-driven transform only (CSS animation never ran on his
-   MIUI remove-animations phone — v6.3.19 invisible bug).
-   LIGHT: only the entered server page (#client-list), only
-   Online keys, ONE shared rAF loop throttled to ~30fps,
-   IntersectionObserver pauses offscreen cards, rAF itself
-   pauses when the tab is hidden. Offline = no motion. */
+/* v6.3.22: "Online Now" ONE piece on the frame wire (his
+   video မနက် ၆:၃၉ — v6.3.21 runners each had their own
+   phase and the corner rotation reversed, so they looked
+   uneven / dizzying and stiff like a stick at corners).
+   FIX: every runner reads ONE global clock — same clockwise
+   direction, same speed, same synchronized phase on every
+   card (ညီညီညာညာ). Rotation is the true tangent, turning
+   gradually 0→90→180→270→360 around the rounded corners,
+   never reversing or snapping. JS-driven transform only
+   (CSS animation never ran on his MIUI remove-animations
+   phone — v6.3.19 invisible bug). LIGHT: only the entered
+   server page (#client-list), only Online keys, ONE shared
+   rAF loop throttled to ~30fps, IntersectionObserver pauses
+   offscreen cards (they rejoin in sync), rAF pauses when
+   the tab is hidden. Offline = no motion. */
 let ONLINE_RUNNERS = [], ONLINE_RAF = 0, ONLINE_LAST = 0,
   ONLINE_IO = null;
+const ONLINE_SPEED = 70; // px/s, same for every runner
+const ONLINE_EPOCH = performance.now();
+function onlineGlobalDist(ts) {
+  return ((ts - ONLINE_EPOCH) / 1000) * ONLINE_SPEED;
+}
 function onlineGeom(card) {
   const W = card.offsetWidth, H = card.offsetHeight;
-  const R = 15;
-  const x0 = -1, y0 = -1, x1 = W - 3, y1 = H - 3;
+  const R = 16; // card border-radius — bend follows the frame
+  const x0 = 0, y0 = 0, x1 = W - 1, y1 = H - 1;
   const sw = Math.max(0, (x1 - x0) - 2 * R),
     sh = Math.max(0, (y1 - y0) - 2 * R);
   const arc = Math.PI * R / 2;
@@ -1412,19 +1421,19 @@ function onlinePoint(g, s) {
   s -= sh;
   if (s < arc) { const f = s / R, a = f;
     return [x1 - R + R * Math.cos(a), y1 - R + R * Math.sin(a),
-      90 - 90 * f / (Math.PI / 2)]; }
+      90 + 90 * f / (Math.PI / 2)]; }
   s -= arc;
-  if (s < sw) return [x1 - R - s, y1, 0];
+  if (s < sw) return [x1 - R - s, y1, 180];
   s -= sw;
   if (s < arc) { const f = s / R, a = Math.PI / 2 + f;
     return [x0 + R + R * Math.cos(a), y1 - R + R * Math.sin(a),
-      -90 * f / (Math.PI / 2)]; }
+      180 + 90 * f / (Math.PI / 2)]; }
   s -= arc;
-  if (s < sh) return [x0, y1 - R - s, -90];
+  if (s < sh) return [x0, y1 - R - s, 270];
   s -= sh;
   const f = s / R, a = Math.PI + f;
   return [x0 + R + R * Math.cos(a), y0 + R + R * Math.sin(a),
-    -90 + 90 * f / (Math.PI / 2)];
+    270 + 90 * f / (Math.PI / 2)];
 }
 function onlinePlace(e) {
   const p = onlinePoint(e.geom, e.dist);
@@ -1437,11 +1446,11 @@ function onlineLoop(ts) {
   ONLINE_RUNNERS = ONLINE_RUNNERS.filter(e => e.el.isConnected);
   if (!ONLINE_RUNNERS.length) return;
   if (ts - ONLINE_LAST >= 33) {
-    const dt = Math.min(0.1, (ts - ONLINE_LAST) / 1000 || 0.033);
     ONLINE_LAST = ts;
+    const dist = onlineGlobalDist(ts); // one clock, all in sync
     ONLINE_RUNNERS.slice().forEach(e => {
       if (!e.visible) return;
-      e.dist += 85 * dt; // gentle, light
+      e.dist = dist;
       if (!e.continuous && e.dist - e.startDist >= e.geom.per) {
         e.el.remove(); return;
       }
@@ -1461,7 +1470,7 @@ function onlineKick() {
     ONLINE_RAF = requestAnimationFrame(onlineLoop);
 }
 document.addEventListener('visibilitychange', onlineKick);
-function ensureOnlineRunner(card, continuous, phase) {
+function ensureOnlineRunner(card, continuous) {
   if (!card) return null;
   const old = card.querySelector(':scope > .online-runner');
   if (old) return old;
@@ -1472,7 +1481,7 @@ function ensureOnlineRunner(card, continuous, phase) {
   const geom = onlineGeom(card);
   const e = {el, card, geom, continuous: !!continuous,
     visible: true, ew: el.offsetWidth, eh: el.offsetHeight,
-    dist: (phase || 0) * geom.per};
+    dist: onlineGlobalDist(performance.now())};
   e.startDist = e.dist;
   card._onlineEntry = e;
   ONLINE_RUNNERS.push(e);
@@ -1491,9 +1500,9 @@ function ensureOnlineRunner(card, continuous, phase) {
 function scanOnlineRunners() {
   const list = document.getElementById('client-list');
   if (!list) return;
-  list.querySelectorAll('.card.client').forEach((card, i) => {
+  list.querySelectorAll('.card.client').forEach(card => {
     if (card.querySelector('.pill-online'))
-      ensureOnlineRunner(card, true, (i * 0.37) % 1);
+      ensureOnlineRunner(card, true); // same phase for all
   });
 }
 function lastOnlineBar(pill, text, online) {
@@ -1504,7 +1513,7 @@ function lastOnlineBar(pill, text, online) {
       .forEach(el => el.remove());
     // Entered server page: already running continuously.
     // Elsewhere: one lap on tap, then it folds away.
-    ensureOnlineRunner(card, !!card.closest('#client-list'), 0);
+    ensureOnlineRunner(card, !!card.closest('#client-list'));
     return;
   }
   card.querySelectorAll('.last-online-bar')
@@ -10631,7 +10640,7 @@ function renderClients() {
   try { bindScrollArrows(); } catch (e) {}
   restoreMovePicker(); // v6.2.62 (W2, item 3): a quiet re-render must
   // not silently drop an open picker (with its armed row).
-  scanOnlineRunners(); // v6.3.21: entered server's Online keys run
+  scanOnlineRunners(); // v6.3.22: entered server's Online keys run in sync
 }
 function updateClientListFooter(list) {
   // v6.3.15 item 16: sample pager — Showing 1-20 of N keys +
