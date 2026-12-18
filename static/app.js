@@ -1435,17 +1435,30 @@ function onlinePoint(g, s) {
   return [x0 + R + R * Math.cos(a), y0 + R + R * Math.sin(a),
     270 + 90 * f / (Math.PI / 2)];
 }
+function onlineSmoothAngle(g, s) {
+  // v6.3.23: corner bend spread over the text length — average
+  // the frame tangent over +-42px so rotation turns gradually
+  // through the arc (was: 90deg inside the 25px corner arc =
+  // stiff stick snap, his video မနက် ၆:၅၀).
+  let vx = 0, vy = 0;
+  for (let d = -42; d <= 42; d += 7) {
+    const a = onlinePoint(g, s + d)[2] * Math.PI / 180;
+    vx += Math.cos(a); vy += Math.sin(a);
+  }
+  return Math.atan2(vy, vx) * 180 / Math.PI;
+}
 function onlinePlace(e) {
   const p = onlinePoint(e.geom, e.dist);
   e.el.style.transform = 'translate(' + (p[0] - e.ew / 2) +
-    'px,' + (p[1] - e.eh / 2) + 'px) rotate(' + p[2] + 'deg)';
+    'px,' + (p[1] - e.eh / 2) + 'px) rotate(' +
+    onlineSmoothAngle(e.geom, e.dist).toFixed(2) + 'deg)';
 }
 function onlineLoop(ts) {
   ONLINE_RAF = 0;
   if (document.hidden) return;
   ONLINE_RUNNERS = ONLINE_RUNNERS.filter(e => e.el.isConnected);
   if (!ONLINE_RUNNERS.length) return;
-  if (ts - ONLINE_LAST >= 33) {
+  if (ts - ONLINE_LAST >= 16) {
     ONLINE_LAST = ts;
     const dist = onlineGlobalDist(ts); // one clock, all in sync
     ONLINE_RUNNERS.slice().forEach(e => {
