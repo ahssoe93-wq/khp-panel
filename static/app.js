@@ -7108,6 +7108,14 @@ function closeAllDashboardSectionsExcept(kind, key) {
         groupAncestors(gk).forEach(k => keep.add(k));
       }
     }
+    if (['moved','credit','check','reminder','sales'].includes(kind) && key && key !== 'total') {
+      // v6.3.34: opening an owner box must keep its MINE/channel
+      // group open, or the opened list is rendered inside a closed
+      // group and tap shows nothing (KEYS TO CHECK/MOVED/CREDIT).
+      const gk = 'owner:' + key;
+      keep.add(gk);
+      groupAncestors(gk).forEach(k => keep.add(k));
+    }
     if (kind === 'servers' && key) {
       // v6.2.51 (item 7): the SERVERS card itself is NOT in
       // EXPANDED (its open state lives in localStorage), but its
@@ -7644,6 +7652,13 @@ function goSoldKey(serverId, key, ev) {
   // v6.2.25 (item c/h): via openServer, so the return remembers
   // this server's country group (B), like every other entry.
   if (ev) ev.stopPropagation();
+  // v6.3.34: entered from KEYS TO CHECK -> Edit must never add sale.
+  try {
+    const _cr = ev && ev.target && ev.target.closest
+      ? ev.target.closest('.check-row') : null;
+    if (_cr) sessionStorage.setItem('khp_from_check', serverId + '|' + key);
+    else sessionStorage.removeItem('khp_from_check');
+  } catch (e) {}
   const s = serverOf(serverId);
   if (s) {
     captureBackB('list', _hl || ('[data-server-row="' + serverId + '"]'), _hl);
@@ -10170,12 +10185,13 @@ function updateSelBar() {
     expBtn.textContent = 'Exp Keys (' + expKeyCount() + ')';
     expBtn.classList.toggle('sel', EXP_ONLY);
   }
+  bar.classList.toggle('has-sel', SEL.size > 0);
   const btn = document.getElementById('del-sel-btn');
   btn.style.display = SEL.size ? '' : 'none';
   btn.textContent = 'Delete selected (' + SEL.size + ')';
   const bm = document.getElementById('bulk-move-btn');
   if (bm) { bm.style.display = SEL.size ? '' : 'none';
-    bm.textContent = 'Change Servers in Bulk (' + SEL.size + ')'; }
+    bm.textContent = 'Change in Bulk (' + SEL.size + ')'; }
 }
 async function deleteSelected() {
   const btn = document.getElementById('del-sel-btn');
@@ -11459,6 +11475,10 @@ async function submitEdit(serverId, name, btn, proto) {
   // v6.2.59 (item 1): source — ALWAYS sent, like Credit /
   // dont_count, so switching back to Facebook (both unticked)
   // sticks. TG wins if both are somehow ticked.
+  try {
+    if (sessionStorage.getItem('khp_from_check') === serverId + '|' + name)
+      body.from_check_keys = true;
+  } catch (e) {}
   const tgEl = document.getElementById('edit-src-tg');
   const vbEl = document.getElementById('edit-src-viber');
   body.channel = (tgEl && tgEl.checked) ? 'tg'
@@ -11502,6 +11522,7 @@ async function submitEdit(serverId, name, btn, proto) {
       channel: body.channel,
       is_new: _ext ? true : undefined});
     scheduleQuietSync(serverId);
+    try { sessionStorage.removeItem('khp_from_check'); } catch (e) {}
   } catch (e) { toast('Failed: ' + e.message); }
   btn.disabled = false; btn.textContent = 'Save changes';
 }
