@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.25"
+APP_VERSION = "6.3.26"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -10453,9 +10453,23 @@ def api_clients(server_id):
             _credit_map)
         if _legacy_list or _pc["owner"] == _entry_owner:
             _owned_out.append(_pc)
+    # v6.3.26: shared backend header — this entry owner's
+    # ACTIVE keys / total ACTIVE keys on the backend
+    # (e.g. WWW = 10 keys / Active 33 keys on WWW+SBH-JP2).
+    _owners_here = _backend_owners.get(backend_key(server)) or set()
+    _shared_active = None
+    if len(_owners_here) > 1:
+        _shared_active = {
+            "label": _notice_short_label(_entry_owner),
+            "own": sum(1 for _pc in _clients_out
+                       if _pc.get("owner") == _entry_owner
+                       and _pc.get("status") == "active"),
+            "total": sum(1 for _pc in _clients_out
+                         if _pc.get("status") == "active")}
     _payload = {"ok": True, "server": server["name"],
                 "vless": vless_info,
                 "owner": _entry_owner,
+                "shared_active": _shared_active,
                 "total_clients": _total_clients,
                 # v6.2.8 (item 4): the panel's own created_at wins;
                 # otherwise the server's own (Marzban users carry
