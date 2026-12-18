@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.37"
+APP_VERSION = "6.3.38"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1451,6 +1451,54 @@ def ensure_schema():
             except Exception as exc:  # noqa: BLE001
                 print("v6.2.86 khp77777 nosale cleanup failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
+            # v6.3.38: repair moved keys whose Created was stamped
+            # with the MOVE day (Marzban get_user dropped
+            # created_at — ShweShwe__6_3_2027: issued Dec 6,
+            # moved Dec 18, orig_created_at=Dec 18, false 78d
+            # flag). Evidence only: a sold_ledger/sold_stage
+            # created_at EARLIER than the move by >1 day is the
+            # true issue time; panel_moves.orig_created_at and
+            # the move/moved_grace panel_keys rows are corrected
+            # to it. Idempotent — once corrected, the evidence
+            # is no longer earlier than the stamp by >1 day in a
+            # way this touches (orig == sold). Sales lists,
+            # GB and expiry are never touched.
+            try:
+                for _mv in db.execute(
+                        "SELECT id, key_name, target_name, "
+                        "from_server_id, to_server_id, moved_at, "
+                        "orig_created_at FROM panel_moves").fetchall():
+                    _names = {_mv[1], _mv[2]} - {None, ""}
+                    _sold = 0
+                    for _tbl in ("sold_ledger", "sold_stage"):
+                        for _n in _names:
+                            _r = db.execute(
+                                "SELECT MIN(created_at) FROM "
+                                + _tbl + " WHERE name=? "
+                                "AND created_at > 0",
+                                (_n,)).fetchone()
+                            if _r and _r[0] and (
+                                    not _sold or _r[0] < _sold):
+                                _sold = int(_r[0])
+                    _orig = int(_mv[6] or 0)
+                    if not _sold or _sold >= int(_mv[5] or 0) - 86400:
+                        continue
+                    if _orig and _orig <= _sold + 86400:
+                        continue
+                    db.execute(
+                        "UPDATE panel_moves SET "
+                        "orig_created_at=? WHERE id=?",
+                        (_sold, _mv[0]))
+                    for _n in _names:
+                        db.execute(
+                            "UPDATE panel_keys SET created_at=? "
+                            "WHERE name=? AND source IN "
+                            "('move', 'moved_grace') AND "
+                            "created_at > ?",
+                            (_sold, _n, _sold + 86400))
+            except Exception as exc:  # noqa: BLE001
+                print("v6.3.38 moved-created repair failed: %r"
+                      % (exc,), file=sys.stderr, flush=True)
             try:
                 _fix_th45_country_v6293(db)
             except Exception as exc:  # noqa: BLE001
@@ -2725,17 +2773,34 @@ def original_created_candidates():
             "FROM audit_log WHERE action='key_created' "
             "AND target IS NOT NULL AND target != '' "
             "GROUP BY target"):
-        out.setdefault(r["name"], [0, 0, 0])[0] = r["ts"] or 0
+        out.setdefault(r["name"], [0, 0, 0, 0])[0] = r["ts"] or 0
     for r in db.execute(
             "SELECT key_name AS name, MIN(orig_created_at) AS ts "
             "FROM panel_moves WHERE orig_created_at > 0 "
             "GROUP BY key_name"):
-        out.setdefault(r["name"], [0, 0, 0])[1] = r["ts"] or 0
+        out.setdefault(r["name"], [0, 0, 0, 0])[1] = r["ts"] or 0
     for r in db.execute(
             "SELECT name, MIN(created_at) AS ts FROM panel_keys "
             "WHERE created_at > 0 AND (source IS NULL "
             "OR source IN ('add', 'credit')) GROUP BY name"):
-        out.setdefault(r["name"], [0, 0, 0])[2] = r["ts"] or 0
+        out.setdefault(r["name"], [0, 0, 0, 0])[2] = r["ts"] or 0
+    # v6.3.38 (ShweShwe__6_3_2027): sold_ledger / sold_stage
+    # created_at is true-issue evidence too — her Dec 6 sale sat
+    # in the ledger while the Dec 18 move stamped Dec 18 as
+    # Created (Marzban get_user dropped created_at), and KEYS
+    # TO CHECK read 78d against std 90d. The ledger wins now.
+    for _tbl in ("sold_ledger", "sold_stage"):
+        try:
+            for r in db.execute(
+                    "SELECT name, MIN(created_at) AS ts FROM "
+                    + _tbl + " WHERE created_at > 0 "
+                    "GROUP BY name"):
+                _slot = out.setdefault(r["name"], [0, 0, 0, 0])
+                if r["ts"] and (not _slot[3]
+                                or r["ts"] < _slot[3]):
+                    _slot[3] = r["ts"]
+        except sqlite3.Error:
+            pass
     return {k: tuple(v) for k, v in out.items()}
 
 
@@ -2748,13 +2813,16 @@ def resolve_original_created(name, current, candidates):
     by over a day starts a new incarnation of the name (deleted
     and re-issued), so that audit date is the creation — the old
     incarnation's evidence must not stretch the term."""
-    audit, orig, panel_add = candidates.get(name, (0, 0, 0))
+    _cand = candidates.get(name, (0, 0, 0, 0))
+    audit, orig, panel_add = _cand[0], _cand[1], _cand[2]
+    sold = _cand[3] if len(_cand) > 3 else 0
     current = int(current or 0)
-    earliest = min([v for v in (orig, panel_add) if v], default=0)
+    earliest = min([v for v in (orig, panel_add, sold) if v],
+                   default=0)
     if (audit and earliest and audit > earliest + 86400
             and (not current or audit <= current + 86400)):
         return audit
-    best = min([v for v in (audit, orig, panel_add) if v],
+    best = min([v for v in (audit, orig, panel_add, sold) if v],
                default=0)
     if best and (not current or best <= current):
         return best
@@ -10701,6 +10769,112 @@ def api_clients(server_id):
     # v6.2.85: persist for instant paint next open (paint aid).
     _clients_last_known_save(server_id, _payload, _now)
     return jsonify(dict(_payload, cached=False, checked_at=_now))
+
+
+def key_times(server, name, native_created=0, native_updated=0):
+    """v6.3.38: Created / Updated / Moved lines for the exp-date
+    tap, per the user's source rules (2026-12-19):
+    - old 3X-UI native key: Created + Updated from 3X-UI itself,
+      Moved from the KHP Panel when it was moved;
+    - Marzban key: Created from Marzban (it records no Updated),
+      Updated + Moved from the KHP Panel;
+    - KHP-Panel-issued key: Created from the Panel record,
+      Updated / Moved only when they exist.
+    A moved key's target-side native Created is the arrival, not
+    the issue — evidence (audit / panel add / sold ledger /
+    panel_moves.orig_created_at) wins there. Only times that
+    actually exist are returned; nothing is guessed."""
+    db = get_db()
+    candidates = original_created_candidates()
+    evidence = resolve_original_created(
+        name, native_created, candidates)
+    audit_created = db.execute(
+        "SELECT MIN(created_at) FROM audit_log "
+        "WHERE action='key_created' AND target=?",
+        (name,)).fetchone()[0] or 0
+    audit_edited = db.execute(
+        "SELECT MAX(created_at) FROM audit_log "
+        "WHERE action='key_edited' AND target=?",
+        (name,)).fetchone()[0] or 0
+    panel_issued = bool(audit_created) or bool(db.execute(
+        "SELECT 1 FROM panel_keys WHERE name=? AND "
+        "(source IS NULL OR source IN ('add', 'credit')) LIMIT 1",
+        (name,)).fetchone())
+    moves = [dict(r) for r in db.execute(
+        "SELECT * FROM panel_moves WHERE key_name=? "
+        "OR target_name=? ORDER BY moved_at, id",
+        (name, name)).fetchall()]
+    moved_at = int(moves[-1]["moved_at"]) if moves else 0
+    orig = min([int(m["orig_created_at"]) for m in moves
+                if m.get("orig_created_at")], default=0)
+    # Created
+    if panel_issued or moves:
+        created = evidence or orig or 0
+        created_src = "KHP Panel"
+        if not created and native_created and not moves:
+            created = int(native_created)
+            created_src = ("3X-UI" if server["type"] == "xui"
+                           else "Marzban")
+    else:
+        created = int(native_created or evidence or 0)
+        created_src = ("3X-UI" if server["type"] == "xui"
+                       else "Marzban") if native_created \
+            else "KHP Panel"
+    lines = []
+    if created:
+        lines.append({"label": "Created", "ts": int(created),
+                      "source": created_src})
+    else:
+        lines.append({"label": "Created", "ts": 0,
+                      "source": ""})
+    # Updated
+    updated, updated_src = 0, ""
+    if audit_edited and audit_edited > (created or 0) + 60:
+        updated, updated_src = int(audit_edited), "KHP Panel"
+    if server["type"] == "xui" and native_updated:
+        # Native Updated counts when it is a real later edit, or
+        # always for an old native key (its dialog shows it).
+        if (not panel_issued and not moves) or (
+                native_updated > max(created or 0, moved_at) + 60
+                and native_updated > updated):
+            updated, updated_src = int(native_updated), "3X-UI"
+    if updated:
+        lines.append({"label": "Updated", "ts": updated,
+                      "source": updated_src})
+    if moved_at:
+        lines.append({"label": "Moved", "ts": moved_at,
+                      "source": "KHP Panel"})
+    return lines
+
+
+@app.route("/api/server/<int:server_id>/key-times/<path:name>")
+@key_api_auth
+def api_key_times(server_id, name):
+    """v6.3.38: exp-date tap — one backend read (only on tap, so
+    lists stay light) + Panel evidence. A backend failure still
+    returns the Panel-side lines, never an error toast."""
+    server, err = _owned_server(server_id)
+    if err:
+        return err
+    native_created = native_updated = 0
+    try:
+        client = make_client(server)
+        if server["type"] == "xui":
+            rec = client.get_client(name) \
+                or client.get_merged_client(name)
+        else:
+            rec = client.get_user(name)
+        if rec:
+            native_created = int(rec.get("created_at") or 0)
+            native_updated = int(
+                rec.get("native_updated_at") or 0)
+    except Exception:  # noqa: BLE001
+        pass
+    return jsonify({"ok": True, "name": name,
+                    "server_type": server["type"],
+                    "lines": key_times(server, name,
+                                       native_created,
+                                       native_updated)})
 
 
 @app.route("/api/server/<int:server_id>/link/<path:name>")
