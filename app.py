@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.40"
+APP_VERSION = "6.3.41"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -218,13 +218,15 @@ def server_identity(server):
 # proves — the sold scan, the stage cleanup and the first-seen filter all
 # read it, so the three paths can never disagree again.
 #   SBH anywhere in the name -> sbh04
-#   "WWW" anywhere (any case) or a "ထိW" suffix -> www93
+#   "WWW" anywhere (any case), a "ထိW" suffix, or a W right after
+#   the date year ("...20_1_2027W", user 2026-12-19) -> www93
 #   "X-" prefix, or an "end" suffix ON TH-XI ONLY -> xxx09
 #   anything else -> None (untagged; the panel genuinely can't tell)
 # Two traps the live data proved (see SPEC-v6246):
 #   * a bare trailing "w" is NOT a WWW tag — "MaMaSaw", "ZawZaw", "Saw",
 #     "KhineZaw", "PSW" are STH/MK keys. Only "www" (three w's, any case)
 #     or "ထိW" counts. ("PinGoSlayWithww" has "ww", not "www" — untagged.)
+#     A W after the 4-digit year IS a tag: "DD_3_2_2027W" is WWW's.
 #   * an "end" suffix is a Marzban date marker ("Name-D.M.YYYYend") that
 #     STH/MT use on their OWN servers too — it only marks X on TH-XI.
 #     ("X__5_1_2027" is the admin's customer named X — the hyphen matters.)
@@ -234,13 +236,95 @@ def tag_owner_for_name(name, th_xi=False):
     if "SBH" in n:
         return "sbh04"
     u = n.upper()
-    if "WWW" in u or n.endswith("ထိW") or n.endswith("ထိw"):
+    if ("WWW" in u or n.endswith("ထိW") or n.endswith("ထိw")
+            or re.search(r"\d{4}[-_]?[Ww]$", n)):
         return "www93"
     if n.startswith("X-"):
         return "xxx09"
     if th_xi and u.endswith("END"):
         return "xxx09"
     return None
+
+
+def _fix_www_date_w_v6341(db):
+    """v6.3.41: a W right after the date year ("DD_3_2_2027W") is a
+    WWW tag (user 2026-12-19) — those keys sat in admin's KEYS TO
+    CHECK / sales list. One-time re-own: panel_keys issuer and
+    panel_credits owner admin -> www93 for date-W names, and
+    December sold_stage/sold_ledger rows move to www93 (onto
+    WWW's entry of the same backend when one exists; a duplicate
+    www93 row already there drops the admin copy, never double).
+    Older frozen sales stay as they are. Guarded by meta flag;
+    does NOT commit. Returns (keys, credits, sales_moved)."""
+    if db.execute("SELECT value FROM meta WHERE key="
+                  "'www_date_w_fix_v6341'").fetchone():
+        return (0, 0, 0)
+    def _is_w(name):
+        return bool(re.search(r"\d{4}[-_]?[Ww]$", name or ""))
+    keys = credits = moved = 0
+    for sid, name in db.execute(
+            "SELECT server_id, name FROM panel_keys "
+            "WHERE issuer='admin'").fetchall():
+        if _is_w(name):
+            db.execute("UPDATE panel_keys SET issuer='www93' "
+                       "WHERE server_id=? AND name=?", (sid, name))
+            keys += 1
+    for sid, name in db.execute(
+            "SELECT server_id, name FROM panel_credits "
+            "WHERE owner='admin'").fetchall():
+        if _is_w(name):
+            db.execute("UPDATE panel_credits SET owner='www93' "
+                       "WHERE server_id=? AND name=?", (sid, name))
+            credits += 1
+    servers = {}
+    for _sid, _typ, _url, _path, _own, _nm in db.execute(
+            "SELECT id, type, base_url, panel_path, owner, name "
+            "FROM servers"):
+        servers[_sid] = ({"type": _typ, "base_url": _url or "",
+                          "panel_path": _path or ""}, _own, _nm or "")
+    www_entry = {}
+    for _sid, (_s, _own, _nm) in servers.items():
+        if _own == "www93":
+            www_entry[(_s["type"], _s["base_url"], _s["panel_path"])] = (_sid, _nm)
+    for tbl in ("sold_stage", "sold_ledger"):
+        rows = db.execute(
+            "SELECT sale_date, server_id, name FROM " + tbl +
+            " WHERE owner != 'www93' AND sale_date >= '2026-12-01'"
+        ).fetchall()
+        for sale_date, sid, name in rows:
+            if not _is_w(name):
+                continue
+            target_sid, target_name = sid, None
+            if sid in servers:
+                ent = www_entry.get((servers[sid][0]["type"], servers[sid][0]["base_url"], servers[sid][0]["panel_path"]))
+                if ent:
+                    target_sid, target_name = ent
+            dup = db.execute(
+                "SELECT 1 FROM " + tbl + " WHERE sale_date=? AND "
+                "server_id=? AND name=?",
+                (sale_date, target_sid, name)).fetchone()
+            if dup and target_sid != sid:
+                db.execute(
+                    "DELETE FROM " + tbl + " WHERE sale_date=? AND "
+                    "server_id=? AND name=?", (sale_date, sid, name))
+            elif target_name is not None:
+                db.execute(
+                    "UPDATE " + tbl + " SET owner='www93', "
+                    "server_id=?, server_name=? WHERE sale_date=? "
+                    "AND server_id=? AND name=?",
+                    (target_sid, target_name, sale_date, sid, name))
+            else:
+                db.execute(
+                    "UPDATE " + tbl + " SET owner='www93' WHERE "
+                    "sale_date=? AND server_id=? AND name=?",
+                    (sale_date, sid, name))
+            moved += 1
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('www_date_w_fix_v6341', '1')")
+    print("v6.3.41 date-W WWW fix: %d key(s), %d credit(s), "
+          "%d sale row(s) -> www93" % (keys, credits, moved),
+          flush=True)
+    return (keys, credits, moved)
 
 
 def _is_th_xi_entry(server):
@@ -273,7 +357,9 @@ def owner_name_filter_sql(owner, th_xi=False):
     if owner == "sbh04":
         return "name LIKE '%SBH%'", ()
     if owner == "www93":
-        return ("(name LIKE '%WWW%' OR name LIKE '%ထိW')", ())
+        return ("(name LIKE '%WWW%' OR name LIKE '%ထိW' OR "
+                "name GLOB '*[0-9][0-9][0-9][0-9][Ww]' OR "
+                "name GLOB '*[0-9][0-9][0-9][0-9][-_][Ww]')", ())
     return "1=0", ()
 
 
@@ -1674,6 +1760,12 @@ def ensure_schema():
             except Exception as exc:  # noqa: BLE001
                 print("v6.3.39 edit-created repair failed: %r"
                       % (exc,), file=sys.stderr, flush=True)
+            # v6.3.41: date-W = WWW tag — re-own admin rows.
+            try:
+                _fix_www_date_w_v6341(db)
+            except Exception as exc:  # noqa: BLE001
+                print("v6.3.41 date-W fix failed: %r" % (exc,),
+                      file=sys.stderr, flush=True)
             try:
                 _fix_th45_country_v6293(db)
             except Exception as exc:  # noqa: BLE001
@@ -6934,6 +7026,7 @@ def clean_misattributed_stage_rows(db=None):
             "DELETE FROM sold_stage WHERE sale_date=? AND owner=? "
             "AND server_id=? AND name=?", (d, o, sid, n))
     return len(doomed)
+
 
 
 def _fix_ledger_tag_v6249(db):
