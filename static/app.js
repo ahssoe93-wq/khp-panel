@@ -283,10 +283,11 @@ function fitKeyNames(root) {
       document.body.appendChild(probe);
     }
     probe.style.font = getComputedStyle(el).font;
+    probe.style.letterSpacing = getComputedStyle(el).letterSpacing;
     probe.textContent = el.textContent;
-    while (size > 8.5) {
+    while (size > 7) { /* v6.3.40 extreme names never truncate */
       probe.style.fontSize = size + 'px';
-      if (probe.offsetWidth <= avail - 19) break;
+      if (probe.offsetWidth <= avail - 17) break; /* v6.3.40 pill padding 8+8 */
       size -= 0.25;
       el.style.fontSize = size + 'px';
     }
@@ -294,7 +295,7 @@ function fitKeyNames(root) {
        overflows (late badge/font layout), shrink a touch
        more. Pill never widens, name never truncates. */
     var guard = 0;
-    while (size > 8.5 && guard++ < 24 &&
+    while (size > 7 && guard++ < 32 &&
            pill.scrollWidth > pill.clientWidth + 1) {
       size -= 0.25;
       el.style.fontSize = size + 'px';
