@@ -3645,3 +3645,23 @@ body[data-role="reseller"] main {
 .client .grow .name { display: flex; width: 100%;
   padding: 3px 8px; }
 .client .name-text { letter-spacing: -0.3px; }
+
+/* v6.3.41 batch (user 2026-12-19) */
+/* Copied lands at the card CENTER (JS rise, slower) */
+.copied-in-card { left: 50%; top: 50%; right: auto; bottom: auto;
+  transform: translate(-50%, -50%); }
+/* Pagination < > arrows: LIME arrow only, dark button kept —
+   every list (pagerHtml is the one helper for all) */
+.pager-btn.pager-arrow { color: #BFFF00; }
+/* Per-server search under the server card (approved sample:
+   white pill, SEARCH IN THIS SERVER, magnifier right) */
+.srv-search { display: flex; align-items: center; gap: 8px;
+  background: #F8FAFC; border-radius: 999px;
+  padding: 4px 8px 4px 18px; margin: 0 0 16px; }
+.srv-search input { flex: 1; min-width: 0; border: 0; outline: 0;
+  background: transparent; color: #0b1220; font-size: 16px;
+  font-weight: 800; letter-spacing: .4px; padding: 10px 0;
+  text-transform: uppercase; }
+.srv-search input::placeholder { color: #0b1220; opacity: .85; }
+.srv-search .srv-search-mag { flex: none; color: #0b1220;
+  display: flex; padding-right: 8px; }
