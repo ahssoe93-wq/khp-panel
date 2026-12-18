@@ -1376,13 +1376,20 @@ async function fetchLastOnline(serverId, name) {
    (the bottom toast left him unsure whose key it was).
    Offline tap -> grey bar "Last online: ..."; Online tap ->
    green bar "Online Now". Auto-hides after a few seconds. */
-/* v6.3.22: "Online Now" ONE piece on the frame wire (his
-   video မနက် ၆:၃၉ — v6.3.21 runners each had their own
-   phase and the corner rotation reversed, so they looked
-   uneven / dizzying and stiff like a stick at corners).
-   FIX: every runner reads ONE global clock — same clockwise
-   direction, same speed, same synchronized phase on every
-   card (ညီညီညာညာ). Rotation is the true tangent, turning
+/* v6.3.25: "Online Now" ONE piece on the frame wire.
+   SYNC = same RELATIVE place (phase fraction of each card's
+   own perimeter), his choice — v6.3.22-24 used one global
+   px/s distance, so different-height cards (different
+   perimeters) sat in different relative places. Now every
+   runner reads ONE global phase 0..1 over one lap, mapped
+   segment by segment (top / corner / right / corner /
+   bottom / corner / left / corner, shares from a typical
+   card): at any phase every runner is on the SAME segment
+   at the SAME fraction along it — all mid-right-edge
+   together, all rounding the same corner together —
+   whatever the card height. Taller cards therefore move
+   a little faster in px/s along their longer sides.
+   Rotation is the true tangent, turning
    gradually 0→90→180→270→360 around the rounded corners,
    never reversing or snapping. JS-driven transform only
    (CSS animation never ran on his MIUI remove-animations
@@ -1393,10 +1400,31 @@ async function fetchLastOnline(serverId, name) {
    the tab is hidden. Offline = no motion. */
 let ONLINE_RUNNERS = [], ONLINE_RAF = 0, ONLINE_LAST = 0,
   ONLINE_IO = null;
-const ONLINE_SPEED = 70; // px/s, same for every runner
+const ONLINE_LAP_MS = 14000; // one lap, same for every runner
 const ONLINE_EPOCH = performance.now();
-function onlineGlobalDist(ts) {
-  return ((ts - ONLINE_EPOCH) / 1000) * ONLINE_SPEED;
+function onlineGlobalPhase(ts) {
+  const laps = (ts - ONLINE_EPOCH) / ONLINE_LAP_MS;
+  return laps - Math.floor(laps); // 0..1 fraction of the lap
+}
+// Segment phase shares from a typical 358x150 card, so the
+// speed looks even on a normal card while the relative
+// place is identical on short and tall cards alike.
+const ONLINE_SEG_REF = [326, 25.13, 118, 25.13,
+  326, 25.13, 118, 25.13];
+const ONLINE_SEG_TOTAL = ONLINE_SEG_REF.reduce((a, b) => a + b, 0);
+function onlineDistForPhase(geom, phase) {
+  const lens = [geom.sw, geom.arc, geom.sh, geom.arc,
+    geom.sw, geom.arc, geom.sh, geom.arc];
+  let cumPhase = 0, cumDist = 0;
+  for (let i = 0; i < lens.length; i++) {
+    const share = ONLINE_SEG_REF[i] / ONLINE_SEG_TOTAL;
+    if (phase < cumPhase + share || i === lens.length - 1) {
+      const f = share > 0 ? (phase - cumPhase) / share : 0;
+      return cumDist + Math.min(1, Math.max(0, f)) * lens[i];
+    }
+    cumPhase += share; cumDist += lens[i];
+  }
+  return 0;
 }
 function onlineGeom(card) {
   const W = card.offsetWidth, H = card.offsetHeight;
@@ -1469,17 +1497,18 @@ function onlineLoop(ts) {
   if (!ONLINE_RUNNERS.length) return;
   if (ts - ONLINE_LAST >= 16) {
     ONLINE_LAST = ts;
-    const dist = onlineGlobalDist(ts); // one clock, all in sync
+    const phase = onlineGlobalPhase(ts); // one phase, all in sync
     ONLINE_RUNNERS.slice().forEach(e => {
       if (!e.visible) return;
-      e.dist = dist;
-      if (!e.continuous && e.dist - e.startDist >= e.geom.per) {
+      if (!e.continuous && ts - e.startTs >= ONLINE_LAP_MS) {
         e.el.remove(); return;
       }
       if ((e.frames = (e.frames || 0) + 1) % 30 === 0 &&
           (e.card.offsetWidth !== e.geom.W ||
            e.card.offsetHeight !== e.geom.H))
         e.geom = onlineGeom(e.card);
+      e.phase = phase;
+      e.dist = onlineDistForPhase(e.geom, phase);
       onlinePlace(e);
     });
     ONLINE_RUNNERS = ONLINE_RUNNERS.filter(e => e.el.isConnected);
@@ -1509,10 +1538,12 @@ function ensureOnlineRunner(card, continuous) {
   const offsets = [];
   let cursor = -widths.reduce((a, b) => a + b, 0) / 2;
   widths.forEach(w => { offsets.push(cursor + w / 2); cursor += w; });
+  const now = performance.now();
+  const phase = onlineGlobalPhase(now);
   const e = {el, card, geom, continuous: !!continuous,
-    visible: true, chars, widths, offsets,
-    dist: onlineGlobalDist(performance.now())};
-  e.startDist = e.dist;
+    visible: true, chars, widths, offsets, phase,
+    dist: onlineDistForPhase(geom, phase)};
+  e.startTs = now;
   card._onlineEntry = e;
   ONLINE_RUNNERS.push(e);
   if (window.IntersectionObserver) {
