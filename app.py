@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.32"
+APP_VERSION = "6.3.33"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -899,6 +899,31 @@ def _ensure_v6312_columns(db):
                        "DEFAULT ''" % (table, col))
 
 
+def _ensure_v6333_tables(db):
+    """v6.3.33 bulk Change job state (CREATE TABLE IF NOT EXISTS,
+    SQLite 3.31-safe). One row per bulk-move job so progress
+    survives across gunicorn workers; names/moved names are JSON
+    lists. Move plans (passwords/UUIDs) are NEVER stored here."""
+    db.execute("""CREATE TABLE IF NOT EXISTS bulk_move_jobs (
+                      id TEXT PRIMARY KEY,
+                      username TEXT NOT NULL,
+                      source_server_id INTEGER NOT NULL,
+                      target_server_id INTEGER NOT NULL,
+                      names_json TEXT NOT NULL DEFAULT '[]',
+                      total INTEGER NOT NULL DEFAULT 0,
+                      done INTEGER NOT NULL DEFAULT 0,
+                      moved INTEGER NOT NULL DEFAULT 0,
+                      status TEXT NOT NULL DEFAULT 'queued',
+                      phase TEXT NOT NULL DEFAULT 'queued',
+                      error TEXT NOT NULL DEFAULT '',
+                      moved_names_json TEXT NOT NULL DEFAULT '[]',
+                      created_at INTEGER NOT NULL,
+                      updated_at INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_bulk_move_active "
+               "ON bulk_move_jobs(status, source_server_id, "
+               "target_server_id)")
+
+
 def ensure_schema():
     """v6.2.9: the app self-heals its schema on first use of a DB file.
     A restored/older backup DB gets the new tables/columns instead of
@@ -916,6 +941,7 @@ def ensure_schema():
             _ensure_v6297_columns(db)
             _ensure_v6298_columns(db)
             _ensure_v6312_columns(db)
+            _ensure_v6333_tables(db)
             db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
                               server_id INTEGER NOT NULL,
                               name TEXT NOT NULL,
@@ -1858,6 +1884,7 @@ def init_db():
     _ensure_v6297_columns(db)
     _ensure_v6298_columns(db)
     _ensure_v6312_columns(db)
+    _ensure_v6333_tables(db)
     _seed_telegram_mapping(db)
     db.commit()
     migrate_legacy_admin(db)
@@ -11391,6 +11418,652 @@ def marzban_move_names(name, gb_bytes, expiry):
     return backend, display
 
 
+# ---------------------------------------------------------------- v6.3.33: bulk Change Server (backend)
+# All-or-nothing batch move: preflight ALL keys, create+verify ALL
+# on the target, and only then finalize (grace / records / sales /
+# credit / audit) per key with the exact single-move invariants
+# below. Any preflight/create failure rolls back every target key
+# already created and leaves the source untouched. The job runs in
+# a background thread (100 keys = several remote calls each, far
+# past the gunicorn 120s timeout as one request) and its state
+# lives in the bulk_move_jobs DB table, so any gunicorn worker can
+# answer the progress poll. Plans (which hold passwords/UUIDs)
+# exist only in the job thread's memory — never in the DB.
+BULK_MOVE_MAX = 100
+BULK_MOVE_STALE_SECS = 1800
+
+
+class _MoveError(Exception):
+    """A move refusal with its HTTP status (single move) — the bulk
+    job records the same message as its error."""
+
+    def __init__(self, message, status=400):
+        Exception.__init__(self, message)
+        self.message = message
+        self.status = status
+
+
+def _prepare_move(source, target, name, me, sclient=None,
+                  tclient=None, reserved_target_names=None,
+                  created_candidates=None, prev_move_map=None,
+                  carried_map=None, target_inbounds=None):
+    """Preflight ONE move, creating nothing: source key exists,
+    remaining GB, everything that rides along (issuer / channel /
+    Don't-count / price / dates / credit / carried usage / sale
+    attribution), target name conflict + carry sides. Returns the
+    plan dict _create_move_target / _finalize_move consume.
+    Refusals raise _MoveError with the single-move status/message;
+    backend failures propagate (single move answers 502).
+    Bulk-only inputs (shared clients, reserved target names from
+    earlier keys in the batch, preloaded candidate/move/carried
+    maps, pre-detected target inbounds) change nothing about the
+    checks — they only avoid repeating the same remote/DB reads
+    100 times."""
+    server_id = source["id"]
+    sclient = sclient or make_client(source)
+    if source["type"] == "xui":
+        cur = sclient.get_merged_client(name)
+    else:
+        cur = sclient.get_user(name)
+    if not cur:
+        raise _MoveError("client not found", 404)
+    # Sides to move = the sides the source key actually has
+    # (Outline and/or VLESS); a dual customer moves both.
+    if source["type"] == "xui":
+        protocols = list(cur.get("protocols")
+                         or [cur.get("protocol", "outline")])
+    else:
+        protocols = ["outline"]  # Marzban users are shadowsocks
+    limit = cur.get("limit") or 0
+    used = cur.get("used") or 0
+    if limit:
+        remaining = limit - used
+        if remaining <= 0:
+            raise _MoveError("key has no GB left to move", 400)
+    else:
+        remaining = 0  # unlimited key: no cap on the target either
+    expiry = cur.get("expiry") or 0
+    expiry_ms = int(expiry * 1000) if expiry else 0
+    was_enabled = bool(cur.get("enable", True))
+    # Sale attribution for the source server/day, BEFORE the
+    # source panel_keys row is deleted (see _move_sale_attribution).
+    orig_created, orig_months = _move_sale_attribution(
+        server_id, name, cur)
+    # v6.2.49 (item 4): a credit key keeps its pending entry —
+    # capture it BEFORE note_key_deleted (below) drops it, so
+    # it can be re-recorded on the target server.
+    _credit_row = get_db().execute(
+        "SELECT owner, months, gb, price_ks, protocol, created_at, "
+        "created_by FROM panel_credits "
+        "WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    # v6.2.53 (item 3): the issuer rides along to the target —
+    # a moved panel-issued key keeps its sale attribution.
+    _moved_issuer_row = get_db().execute(
+        "SELECT COALESCE(issuer, '') FROM panel_keys "
+        "WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    # v6.2.76: a native key (no source row / blank issuer)
+    # records the ACTOR as issuer — never blank (see
+    # _issuer_or_actor). current_user() is the session user,
+    # the API token's admin, or the bot-mapped reseller.
+    _moved_issuer = (_moved_issuer_row[0]
+                     if _moved_issuer_row else "") or me
+    # v6.2.57 (item 2): the channel rides along too — a moved
+    # TG/VB key keeps its pill on the destination card.
+    _moved_channel_row = get_db().execute(
+        "SELECT COALESCE(channel, '') FROM panel_keys "
+        "WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    _moved_channel = (_moved_channel_row[0]
+                      if _moved_channel_row else "") or ""
+    # v6.2.58 (item 4): Don't-count rides along too — a moved
+    # Don't-count key stays excluded on the destination (the
+    # source row is deleted below, so the flag must be passed
+    # explicitly, exactly like the channel).
+    _moved_dc_row = get_db().execute(
+        "SELECT COALESCE(dont_count, 0) FROM panel_keys "
+        "WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    _moved_dont_count = bool(_moved_dc_row[0]) \
+        if _moved_dc_row else False
+    # v6.2.57 (item 4): the usage carried INTO the source (from
+    # its latest move in, if it was itself a move arrival) plus
+    # the live used on the source = the TOTAL used at move time;
+    # the original limit rides along too. The destination card
+    # shows the lifetime usage from these. v6.2.96: a
+    # key_carried record (Marzban Edit rename) counts the same.
+    if prev_move_map is None:
+        prev_move_map = latest_move_for_server(server_id)
+    if carried_map is None:
+        carried_map = key_carried_map(server_id)
+    _prev_move = effective_carried(
+        server_id, name, prev_move_map.get(name),
+        carried_map) or {}
+    _carried_total = ((_prev_move.get("carried_used_bytes") or 0)
+                      + used)
+    _orig_limit = ((_prev_move.get("orig_limit_bytes") or 0)
+                   or limit)
+    # v6.2.96: everything rides along — recorded price, the
+    # original created/renewed stamps.
+    _src_row = get_db().execute(
+        "SELECT created_at, source, "
+        "COALESCE(renewed_at, 0) AS renewed_at, "
+        "COALESCE(actual_price_ks, 0) AS actual_price_ks "
+        "FROM panel_keys WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    _moved_price = int(_src_row["actual_price_ks"]) \
+        if _src_row else 0
+    # v6.3.00: the TRUE issue time rides along, never the
+    # arrival date of an earlier move. A key created Dec 7
+    # and moved Dec 12 (before v6.2.96 carried the stamp)
+    # carries a Dec 12 move-row date; moving it again must
+    # restore Dec 7 from the audit / first-move evidence,
+    # not propagate Dec 12 (KEYS TO CHECK then read a 26d
+    # term on a 31d key).
+    if created_candidates is None:
+        created_candidates = original_created_candidates()
+    _moved_created = warnings_created(
+        name,
+        int(_src_row["created_at"])
+        if _src_row and _src_row["created_at"] else 0,
+        (_src_row["source"] if _src_row else ""),
+        created_candidates,
+        native=cur.get("created_at") or 0) or int(
+            (_src_row["created_at"] if _src_row else 0)
+            or cur.get("created_at") or time.time())
+    _moved_renewed = int(_src_row["renewed_at"]) \
+        if _src_row else 0
+    _src_password = cur.get("password") or None
+    _src_uuid = cur.get("uuid") or None
+    _src_method = cur.get("method") or None
+    # The target must not already hold a key with this name —
+    # refuse before creating anything. v6.2.86: a cached hit
+    # is re-checked LIVE (bypassing the 60s inbounds cache)
+    # before refusing, so a same-name key deleted moments ago
+    # cannot false-positive; the error names the target server
+    # and the side(s) found there.
+    # v6.3.12: only a 3X-UI -> Marzban Change renames (see
+    # marzban_move_names); every other direction keeps the
+    # name verbatim, exactly as before.
+    reserved = reserved_target_names or set()
+    target_name = name
+    _display_name = ""
+    tclient = tclient or make_client(target)
+    if target["type"] == "xui":
+        _existing = tclient.get_merged_client(name)
+        if _existing:
+            _existing = tclient.get_merged_client(name,
+                                                  refresh=True)
+        if _existing or name in reserved:
+            raise _MoveError(
+                target["name"] +
+                " already has a key named " + name +
+                " (" + "/".join(
+                    (_existing.get("protocols")
+                     if _existing else None)
+                    or ["outline"]) + ")", 409)
+        # v6.2.86 (user 2026-12-12): carry the side(s) the
+        # target CAN hold — a dual key moving to an
+        # Outline-only server carries Outline only (and vice
+        # versa), never a refusal for the missing protocol.
+        # Inbounds detected by protocol, never assumed (a
+        # panel's Outline is not always id 1; some panels
+        # have no Outline at all). Refuse only when NO wanted
+        # side can land.
+        inbounds = target_inbounds
+        if inbounds is None:
+            inbounds = tclient.detect_inbounds()
+        carry = [p for p in protocols
+                 if (inbounds.get("outline") if p == "outline"
+                     else inbounds.get("vless"))]
+        if not carry:
+            raise _MoveError(
+                target["name"] +
+                " has no " +
+                "/".join(protocols) +
+                " inbound for this key", 400)
+    else:
+        if source["type"] == "xui":
+            # v6.3.12: sanitize + GB segment; a name already
+            # on the target takes _2, _3, ... — the Change
+            # never blocks on the name. A name an earlier key
+            # in the same bulk batch will land under counts as
+            # taken the same way.
+            target_name, _display_name = marzban_move_names(
+                name, _orig_limit, expiry)
+            _base_target = target_name
+            _suffix = 2
+            while target_name in reserved or \
+                    tclient.get_user(target_name):
+                target_name = "%s_%d" % (_base_target, _suffix)
+                _suffix += 1
+        elif name in reserved or tclient.get_user(name):
+            # Marzban get_user is a live read already.
+            raise _MoveError(
+                target["name"] +
+                " already has a key named " + name +
+                " (outline)", 409)
+        # Marzban carries Outline only — a dual key carries
+        # its Outline side; a VLESS-only key cannot land.
+        carry = [p for p in protocols if p == "outline"]
+        if not carry:
+            raise _MoveError(
+                target["name"] +
+                " has no VLESS inbound for "
+                "this key", 400)
+    return {
+        "source": source, "target": target,
+        "server_id": server_id, "target_id": target["id"],
+        "name": name, "target_name": target_name,
+        "display_name": _display_name, "me": me,
+        "sclient": sclient, "tclient": tclient, "cur": cur,
+        "protocols": protocols, "carry": carry,
+        "limit": limit, "used": used, "remaining": remaining,
+        "expiry": expiry, "expiry_ms": expiry_ms,
+        "was_enabled": was_enabled,
+        "orig_created": orig_created,
+        "orig_months": orig_months,
+        "credit_row": bool(_credit_row),
+        "moved_issuer": _moved_issuer,
+        "moved_channel": _moved_channel,
+        "moved_dont_count": _moved_dont_count,
+        "prev_move": _prev_move,
+        "prev_carried_row": carried_map.get(name),
+        "carried_total": _carried_total,
+        "orig_limit": _orig_limit,
+        "moved_price": _moved_price,
+        "moved_created": _moved_created,
+        "moved_renewed": _moved_renewed,
+        "src_password": _src_password,
+        "src_uuid": _src_uuid, "src_method": _src_method,
+        "src_row_exists": bool(_src_row),
+        "src_source": (_src_row["source"] if _src_row else ""),
+        "created": False, "created_sides": [],
+        "rec": None, "link": "", "links": None,
+        "finalize_started": False, "finalized": False,
+        "grace_cap_ok": None, "credit_moved": False,
+        "sale_moved": False, "move_row_id": None,
+        "moved_at": 0,
+    }
+
+
+def _create_move_target(plan):
+    """Create + verify the plan's key on the TARGET. A failure
+    rolls back whatever landed for THIS key and re-raises; the
+    source is untouched either way."""
+    target = plan["target"]
+    tclient = plan["tclient"]
+    name = plan["name"]
+    target_name = plan["target_name"]
+    carry = plan["carry"]
+    # Create on the TARGET first; verify before touching the
+    # source. v6.2.86: both sides in ONE clients/add call
+    # (create_merged_client) — the old side-by-side adds
+    # collided with 3X-UI email uniqueness on the second side
+    # ("Email Already Exist"). A failure rolls back whatever
+    # landed on the target.
+    created_sides = []
+    try:
+        if target["type"] == "xui":
+            rec, created_sides = tclient.create_merged_client(
+                name, plan["remaining"], plan["expiry_ms"],
+                want_outline="outline" in carry,
+                want_vless="vless" in carry,
+                password=plan["src_password"]
+                if "outline" in carry else None,
+                uuid_value=plan["src_uuid"]
+                if "vless" in carry else None,
+                method=plan["src_method"]
+                if "outline" in carry else None)
+            if not rec:
+                raise PanelError("move: key not found on target "
+                                 "after create")
+            if not plan["was_enabled"]:
+                rec = tclient.toggle_merged_client(name, False)
+            rec = _annotate_intended(rec, plan["orig_limit"])
+            link, links = _merged_links(tclient, rec)
+        else:
+            tclient.create_user(target_name, plan["remaining"],
+                                plan["expiry"],
+                                password=plan["src_password"])
+            created_sides.append("outline")
+            rec = tclient.get_user(target_name)
+            if not rec:
+                raise PanelError("move: key not found on target "
+                                 "after create")
+            if not plan["was_enabled"]:
+                rec = tclient.update_user(target_name,
+                                          status="disabled")
+            rec = _annotate_intended(rec, plan["orig_limit"])
+            link = tclient.build_link(rec)
+            links = None
+    except Exception:  # noqa: BLE001 - roll back, source untouched
+        # v6.2.86: roll back whatever landed on the target —
+        # even when create_merged_client raised AFTER its add
+        # (a missing-side verify), created_sides is still
+        # empty, so delete by name, not by recorded side.
+        # Best effort: absent key = nothing to roll back.
+        try:
+            if target["type"] == "xui":
+                if tclient.get_merged_client(name,
+                                             refresh=True):
+                    tclient.delete_merged_client(name)
+            elif created_sides:
+                tclient.delete_user(target_name)
+        except Exception:  # noqa: BLE001 - best effort only
+            pass
+        raise
+    plan["created"] = True
+    plan["created_sides"] = created_sides
+    plan["rec"] = rec
+    plan["link"] = link
+    plan["links"] = links
+    return plan
+
+
+def _delete_created_target(plan):
+    """Bulk rollback: delete a target key this job created and
+    verified. Raises on failure so the job error can say the
+    rollback itself did not complete."""
+    if not plan.get("created"):
+        return
+    if plan["target"]["type"] == "xui":
+        if plan["tclient"].get_merged_client(plan["name"],
+                                             refresh=True):
+            plan["tclient"].delete_merged_client(plan["name"])
+    else:
+        plan["tclient"].delete_user(plan["target_name"])
+    plan["created"] = False
+
+
+def _finalize_move(plan, invalidate=True):
+    """Finalize ONE verified target key: 24h grace on the source
+    (20GB cap), grace/target records, credit row, move record,
+    same-day sale re-attribution, audit. Returns the single-move
+    response payload. Bulk passes invalidate=False and clears
+    the caches once after the whole batch (same end state)."""
+    source = plan["source"]
+    target = plan["target"]
+    server_id = plan["server_id"]
+    target_id = plan["target_id"]
+    name = plan["name"]
+    target_name = plan["target_name"]
+    _display_name = plan["display_name"]
+    me = plan["me"]
+    sclient = plan["sclient"]
+    cur = plan["cur"]
+    carry = plan["carry"]
+    rec = plan["rec"]
+    link = plan["link"]
+    links = plan["links"]
+    remaining = plan["remaining"]
+    _prev_move = plan["prev_move"]
+    _carried_total = plan["carried_total"]
+    _orig_limit = plan["orig_limit"]
+    _moved_created = plan["moved_created"]
+    _moved_issuer = plan["moved_issuer"]
+    _moved_channel = plan["moved_channel"]
+    _moved_dont_count = plan["moved_dont_count"]
+    _moved_price = plan["moved_price"]
+    _moved_renewed = plan["moved_renewed"]
+    orig_created = plan["orig_created"]
+    orig_months = plan["orig_months"]
+    plan["finalize_started"] = True
+    # v6.2.96: target verified — the OLD key stays on the source
+    # for exactly 24h. Its panel row flips to source='moved_grace'
+    # (issuer/channel/price/dates kept, so the card still buckets
+    # to its owner; every sales path skips it), a moved_grace row
+    # records delete_at = moved_at + 86400 with the key's
+    # fingerprint, and the opportunistic cleanup deletes it then.
+    _moved_at = int(time.time())
+    plan["moved_at"] = _moved_at
+    _delete_at = grace_delete_at(_moved_at)
+    # v6.2.97 (item 8): cap the OLD grace key at 20 GB total
+    # lifetime (limit = max(20 GiB, lifetime used) — see
+    # grace_cap_plan) while it stays usable for its 24h. The
+    # target key above already holds the full remaining GB.
+    # Best-effort with audit: the move itself has succeeded, so a
+    # cap failure never fails the response — it is logged and
+    # reported in the payload instead.
+    _grace_carried_before = int(
+        (_prev_move or {}).get("carried_used_bytes") or 0)
+    _grace_intended, _grace_backend = grace_cap_plan(
+        _carried_total, _grace_carried_before)
+    _grace_cap_ok = True
+    try:
+        if source["type"] == "xui":
+            sclient.set_gb_merged_client(name, _grace_backend)
+        else:
+            sclient.set_gb_user(name, _grace_backend)
+    except Exception as exc:  # noqa: BLE001 - audit + report
+        _grace_cap_ok = False
+        _audit("key_moved_grace_cap_failed",
+               "Moved old key %s on %s: 20GB grace cap failed: %s"
+               % (name, source["name"], str(exc)[:200]),
+               target=name, server_id=server_id, username="panel")
+    plan["grace_cap_ok"] = _grace_cap_ok
+    if _grace_cap_ok:
+        # Display follows the cap: lifetime used / 20.0 GB (or
+        # used / used when already past 20 GB).
+        record_key_carried(server_id, name, _grace_carried_before,
+                           _grace_intended)
+    db = get_db()
+    _grace_row = db.execute(
+        "SELECT 1 FROM panel_keys WHERE server_id=? AND name=?",
+        (server_id, name)).fetchone()
+    if _grace_row:
+        db.execute(
+            "UPDATE panel_keys SET source='moved_grace' "
+            "WHERE server_id=? AND name=?", (server_id, name))
+    else:
+        db.execute(
+            "INSERT INTO panel_keys(server_id, name, created_at, "
+            "source, issuer, channel, dont_count, actual_price_ks, "
+            "renewed_at) VALUES(?, ?, ?, 'moved_grace', ?, ?, ?, "
+            "?, ?)",
+            (server_id, name, _moved_created, _moved_issuer,
+             _moved_channel, 1 if _moved_dont_count else 0,
+             _moved_price, _moved_renewed))
+    db.execute(
+        "INSERT INTO moved_grace(key_name, from_server_id, "
+        "to_server_id, from_country, to_country, from_server_name, "
+        "to_server_name, moved_at, delete_at, grace_done, "
+        "key_fingerprint) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        (name, server_id, target_id,
+         source.get("country") or "", target.get("country") or "",
+         source.get("name") or "", target.get("name") or "",
+         _moved_at, _delete_at,
+         grace_fingerprint(plan["src_password"],
+                           plan["src_uuid"])))
+    db.commit()
+    # The target row carries EVERYTHING: issuer, channel,
+    # Don't-count, recorded price, original created/renewed
+    # stamps. source='move' — never a sale, on either server.
+    note_key_created(target_id, target_name,
+                     created_at=_moved_created,
+                     source="move", issuer=_moved_issuer,
+                     channel=_moved_channel,
+                     dont_count=_moved_dont_count,
+                     actual_price_ks=_moved_price,
+                     renewed_at=_moved_renewed,
+                     display_name=(_display_name
+                                   if _display_name != target_name
+                                   else ""))
+    # v6.2.96 (item 11): a credit key's debt row MOVES to the
+    # target — CREDIT shows the target, Paid books there.
+    if plan["credit_row"]:
+        move_credit_row(db, server_id, target_id, name,
+                        new_name=target_name)
+        plan["credit_moved"] = True
+    _proto = ("both" if len(carry) > 1 else carry[0]) if carry \
+        else (cur.get("protocol") or "outline")
+    # v6.3.00: orig_created_at records the true issue time even
+    # on a second move (months stays None there, so the sale
+    # re-add — which requires both — never double-counts).
+    note_move(name, source, target, me,
+              orig_created or _moved_created, orig_months,
+              _carried_total, _orig_limit, proto=_proto,
+              target_name=(target_name
+                           if target_name != name else ""))
+    _mr = db.execute(
+        "SELECT MAX(id) FROM panel_moves WHERE key_name=? "
+        "AND from_server_id=? AND to_server_id=?",
+        (name, server_id, target_id)).fetchone()
+    plan["move_row_id"] = _mr[0] if _mr else None
+    # v6.2.96 (item 7): bought + changed the SAME day — today's
+    # staged sale moves under the TARGET server/country. A later
+    # change leaves the original sale exactly where it was.
+    if orig_created and move_sale_server_id(
+            orig_created, _moved_at, server_id,
+            target_id) == target_id:
+        try:
+            db.execute(
+                "UPDATE sold_stage SET server_id=?, country=?, "
+                "server_name=? WHERE sale_date=? AND server_id=? "
+                "AND name=?",
+                (target_id, target.get("country") or "",
+                 target["name"], today_mm_date().isoformat(),
+                 server_id, name))
+            db.execute(
+                "UPDATE extension_sales SET server_id=? "
+                "WHERE sale_date=? AND server_id=? AND name=?",
+                (target_id, today_mm_date().isoformat(),
+                 server_id, name))
+            db.commit()
+            plan["sale_moved"] = True
+        except sqlite3.Error:
+            pass
+    _audit("key_moved", "Key %s moved %s -> %s" % (name, source["name"], target["name"]), target=name, server_id=target_id, username=me)
+    if invalidate:
+        HEALTH_CACHE.pop(server_id, None)
+        HEALTH_CACHE.pop(target_id, None)
+        invalidate_overview()
+    plan["finalized"] = True
+    resp = {"ok": True, "name": target_name, "link": link,
+            "display_name": _display_name or target_name,
+            "expiry": rec.get("expiry") or 0,
+            "limit": remaining,
+            "remaining_h": fmt_gb(remaining) if remaining else "∞",
+            "from_server": {"id": source["id"], "name": source["name"],
+                            "country": source.get("country") or ""},
+            "to_server": {"id": target["id"], "name": target["name"],
+                          "country": target.get("country") or ""},
+            "from_country": (source.get("country") or "").upper(),
+            "to_country": (target.get("country") or "").upper(),
+            "moved_by": me,
+            "moved_at": _moved_at,
+            "grace_delete_at": _delete_at,
+            "moved_old": {"to_server_id": target_id,
+                          "to_country":
+                              (target.get("country") or "").upper(),
+                          "from_server_name": source.get("name"),
+                          "to_server_name": target.get("name"),
+                          "delete_at": _delete_at,
+                          "moved_at": _moved_at},
+            "grace_limit_bytes": _grace_intended,
+            "grace_backend_limit_bytes": _grace_backend,
+            "grace_cap_ok": _grace_cap_ok,
+            "created_at": _moved_created}
+    if links:
+        resp["links"] = links
+    if target["type"] == "xui":
+        resp["protocol"] = rec.get("protocol", "outline")
+    return resp
+
+
+def _undo_finalized_move(plan):
+    """Bulk rollback of a key whose finalize already ran (or
+    partly ran): delete the created target key, restore the
+    source grace cap + panel row, drop the grace/move/target
+    records, move credit + same-day sale back. Best effort per
+    step; returns a list of step errors ([] = fully undone).
+    The key_moved audit row stays (history) and a rollback
+    audit row is added."""
+    errors = []
+    name = plan["name"]
+    server_id = plan["server_id"]
+    target_id = plan["target_id"]
+    try:
+        _delete_created_target(plan)
+    except Exception as exc:  # noqa: BLE001
+        errors.append("target delete: %s" % str(exc)[:150])
+    if plan.get("grace_cap_ok"):
+        try:
+            if plan["source"]["type"] == "xui":
+                plan["sclient"].set_gb_merged_client(
+                    name, plan["limit"])
+            else:
+                plan["sclient"].set_gb_user(name, plan["limit"])
+        except Exception as exc:  # noqa: BLE001
+            errors.append("grace cap restore: %s"
+                          % str(exc)[:150])
+        try:
+            _prev = plan.get("prev_carried_row")
+            if _prev:
+                record_key_carried(
+                    server_id, name,
+                    _prev.get("carried_used_bytes") or 0,
+                    _prev.get("orig_limit_bytes") or 0)
+            else:
+                db = get_db()
+                db.execute(
+                    "DELETE FROM key_carried WHERE server_id=? "
+                    "AND name=?", (server_id, name))
+                db.commit()
+        except Exception as exc:  # noqa: BLE001
+            errors.append("carried restore: %s" % str(exc)[:150])
+    try:
+        db = get_db()
+        if plan.get("credit_moved"):
+            move_credit_row(db, target_id, server_id,
+                            plan["target_name"], new_name=name)
+        if plan.get("sale_moved"):
+            db.execute(
+                "UPDATE sold_stage SET server_id=?, country=?, "
+                "server_name=? WHERE sale_date=? AND server_id=? "
+                "AND name=?",
+                (server_id, plan["source"].get("country") or "",
+                 plan["source"]["name"],
+                 today_mm_date().isoformat(), target_id, name))
+            db.execute(
+                "UPDATE extension_sales SET server_id=? "
+                "WHERE sale_date=? AND server_id=? AND name=?",
+                (server_id, today_mm_date().isoformat(),
+                 target_id, name))
+        db.execute(
+            "DELETE FROM panel_keys WHERE server_id=? AND name=?",
+            (target_id, plan["target_name"]))
+        if plan.get("src_row_exists"):
+            db.execute(
+                "UPDATE panel_keys SET source=? WHERE server_id=? "
+                "AND name=?",
+                (plan.get("src_source") or "add", server_id, name))
+        else:
+            db.execute(
+                "DELETE FROM panel_keys WHERE server_id=? "
+                "AND name=?", (server_id, name))
+        db.execute(
+            "DELETE FROM moved_grace WHERE key_name=? "
+            "AND from_server_id=? AND to_server_id=? "
+            "AND moved_at=?",
+            (name, server_id, target_id, plan.get("moved_at") or 0))
+        if plan.get("move_row_id"):
+            db.execute("DELETE FROM panel_moves WHERE id=?",
+                       (plan["move_row_id"],))
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        errors.append("records restore: %s" % str(exc)[:150])
+    _audit("key_moved_bulk_rollback",
+           "Bulk move rolled back: %s %s -> %s%s"
+           % (name, plan["source"]["name"], plan["target"]["name"],
+              ("; errors: " + "; ".join(errors)) if errors else ""),
+           target=name, server_id=target_id, username=plan["me"])
+    plan["finalized"] = False
+    plan["finalize_started"] = False
+    return errors
+
+
 @app.route("/api/server/<int:server_id>/clients/<path:name>/move",
            methods=["POST"])
 @key_api_auth
@@ -11434,396 +12107,353 @@ def api_move_key(server_id, name):
     if source.get("owner") != target.get("owner"):
         return jsonify({"ok": False,
                         "error": "target is another owner's server"}), 403
+    # v6.3.33: never race a running bulk job on either server.
+    if _active_bulk_move_conflict(server_id, target_id):
+        return jsonify({"ok": False,
+                        "error": "bulk move in progress on this "
+                                 "server"}), 409
     me = current_user()["username"]
     try:
-        sclient = make_client(source)
-        if source["type"] == "xui":
-            cur = sclient.get_merged_client(name)
-        else:
-            cur = sclient.get_user(name)
-        if not cur:
-            return jsonify({"ok": False,
-                            "error": "client not found"}), 404
-        # Sides to move = the sides the source key actually has
-        # (Outline and/or VLESS); a dual customer moves both.
-        if source["type"] == "xui":
-            protocols = list(cur.get("protocols")
-                             or [cur.get("protocol", "outline")])
-        else:
-            protocols = ["outline"]  # Marzban users are shadowsocks
-        limit = cur.get("limit") or 0
-        used = cur.get("used") or 0
-        if limit:
-            remaining = limit - used
-            if remaining <= 0:
-                return jsonify({"ok": False,
-                                "error": "key has no GB left to move"}), 400
-        else:
-            remaining = 0  # unlimited key: no cap on the target either
-        expiry = cur.get("expiry") or 0
-        expiry_ms = int(expiry * 1000) if expiry else 0
-        was_enabled = bool(cur.get("enable", True))
-        # Sale attribution for the source server/day, BEFORE the
-        # source panel_keys row is deleted (see _move_sale_attribution).
-        orig_created, orig_months = _move_sale_attribution(
-            server_id, name, cur)
-        # v6.2.49 (item 4): a credit key keeps its pending entry —
-        # capture it BEFORE note_key_deleted (below) drops it, so
-        # it can be re-recorded on the target server.
-        _credit_row = get_db().execute(
-            "SELECT owner, months, gb, price_ks, protocol, created_at, "
-            "created_by FROM panel_credits "
-            "WHERE server_id=? AND name=?",
-            (server_id, name)).fetchone()
-        # v6.2.53 (item 3): the issuer rides along to the target —
-        # a moved panel-issued key keeps its sale attribution.
-        _moved_issuer_row = get_db().execute(
-            "SELECT COALESCE(issuer, '') FROM panel_keys "
-            "WHERE server_id=? AND name=?",
-            (server_id, name)).fetchone()
-        # v6.2.76: a native key (no source row / blank issuer)
-        # records the ACTOR as issuer — never blank (see
-        # _issuer_or_actor). current_user() is the session user,
-        # the API token's admin, or the bot-mapped reseller.
-        _moved_issuer = (_moved_issuer_row[0]
-                         if _moved_issuer_row else "") or me
-        # v6.2.57 (item 2): the channel rides along too — a moved
-        # TG/VB key keeps its pill on the destination card.
-        _moved_channel_row = get_db().execute(
-            "SELECT COALESCE(channel, '') FROM panel_keys "
-            "WHERE server_id=? AND name=?",
-            (server_id, name)).fetchone()
-        _moved_channel = (_moved_channel_row[0]
-                          if _moved_channel_row else "") or ""
-        # v6.2.58 (item 4): Don't-count rides along too — a moved
-        # Don't-count key stays excluded on the destination (the
-        # source row is deleted below, so the flag must be passed
-        # explicitly, exactly like the channel).
-        _moved_dc_row = get_db().execute(
-            "SELECT COALESCE(dont_count, 0) FROM panel_keys "
-            "WHERE server_id=? AND name=?",
-            (server_id, name)).fetchone()
-        _moved_dont_count = bool(_moved_dc_row[0]) \
-            if _moved_dc_row else False
-        # v6.2.57 (item 4): the usage carried INTO the source (from
-        # its latest move in, if it was itself a move arrival) plus
-        # the live used on the source = the TOTAL used at move time;
-        # the original limit rides along too. The destination card
-        # shows the lifetime usage from these. v6.2.96: a
-        # key_carried record (Marzban Edit rename) counts the same.
-        _prev_move = effective_carried(
-            server_id, name,
-            latest_move_for_server(server_id).get(name),
-            key_carried_map(server_id)) or {}
-        _carried_total = ((_prev_move.get("carried_used_bytes") or 0)
-                          + used)
-        _orig_limit = ((_prev_move.get("orig_limit_bytes") or 0)
-                       or limit)
-        # v6.2.96: everything rides along — recorded price, the
-        # original created/renewed stamps.
-        _src_row = get_db().execute(
-            "SELECT created_at, source, "
-            "COALESCE(renewed_at, 0) AS renewed_at, "
-            "COALESCE(actual_price_ks, 0) AS actual_price_ks "
-            "FROM panel_keys WHERE server_id=? AND name=?",
-            (server_id, name)).fetchone()
-        _moved_price = int(_src_row["actual_price_ks"]) \
-            if _src_row else 0
-        # v6.3.00: the TRUE issue time rides along, never the
-        # arrival date of an earlier move. A key created Dec 7
-        # and moved Dec 12 (before v6.2.96 carried the stamp)
-        # carries a Dec 12 move-row date; moving it again must
-        # restore Dec 7 from the audit / first-move evidence,
-        # not propagate Dec 12 (KEYS TO CHECK then read a 26d
-        # term on a 31d key).
-        _moved_created = warnings_created(
-            name,
-            int(_src_row["created_at"])
-            if _src_row and _src_row["created_at"] else 0,
-            (_src_row["source"] if _src_row else ""),
-            original_created_candidates(),
-            native=cur.get("created_at") or 0) or int(
-                (_src_row["created_at"] if _src_row else 0)
-                or cur.get("created_at") or time.time())
-        _moved_renewed = int(_src_row["renewed_at"]) \
-            if _src_row else 0
-        _src_password = cur.get("password") or None
-        _src_uuid = cur.get("uuid") or None
-        _src_method = cur.get("method") or None
-        # The target must not already hold a key with this name —
-        # refuse before creating anything. v6.2.86: a cached hit
-        # is re-checked LIVE (bypassing the 60s inbounds cache)
-        # before refusing, so a same-name key deleted moments ago
-        # cannot false-positive; the error names the target server
-        # and the side(s) found there.
-        # v6.3.12: only a 3X-UI -> Marzban Change renames (see
-        # marzban_move_names); every other direction keeps the
-        # name verbatim, exactly as before.
-        target_name = name
-        _display_name = ""
-        tclient = make_client(target)
-        if target["type"] == "xui":
-            _existing = tclient.get_merged_client(name)
-            if _existing:
-                _existing = tclient.get_merged_client(name,
-                                                      refresh=True)
-            if _existing:
-                return jsonify({"ok": False,
-                                "error": target["name"] +
-                                " already has a key named " + name +
-                                " (" + "/".join(
-                                    _existing.get("protocols")
-                                    or ["outline"]) + ")"}), 409
-            # v6.2.86 (user 2026-12-12): carry the side(s) the
-            # target CAN hold — a dual key moving to an
-            # Outline-only server carries Outline only (and vice
-            # versa), never a refusal for the missing protocol.
-            # Inbounds detected by protocol, never assumed (a
-            # panel's Outline is not always id 1; some panels
-            # have no Outline at all). Refuse only when NO wanted
-            # side can land.
-            inbounds = tclient.detect_inbounds()
-            carry = [p for p in protocols
-                     if (inbounds.get("outline") if p == "outline"
-                         else inbounds.get("vless"))]
-            if not carry:
-                return jsonify({"ok": False,
-                                "error": target["name"] +
-                                " has no " +
-                                "/".join(protocols) +
-                                " inbound for this key"}), 400
-        else:
-            if source["type"] == "xui":
-                # v6.3.12: sanitize + GB segment; a name already
-                # on the target takes _2, _3, ... — the Change
-                # never blocks on the name.
-                target_name, _display_name = marzban_move_names(
-                    name, _orig_limit, expiry)
-                _base_target = target_name
-                _suffix = 2
-                while tclient.get_user(target_name):
-                    target_name = "%s_%d" % (_base_target, _suffix)
-                    _suffix += 1
-            elif tclient.get_user(name):
-                # Marzban get_user is a live read already.
-                return jsonify({"ok": False,
-                                "error": target["name"] +
-                                " already has a key named " + name +
-                                " (outline)"}), 409
-            # Marzban carries Outline only — a dual key carries
-            # its Outline side; a VLESS-only key cannot land.
-            carry = [p for p in protocols if p == "outline"]
-            if not carry:
-                return jsonify({"ok": False,
-                                "error": target["name"] +
-                                " has no VLESS inbound for "
-                                "this key"}), 400
-        # Create on the TARGET first; verify before touching the
-        # source. v6.2.86: both sides in ONE clients/add call
-        # (create_merged_client) — the old side-by-side adds
-        # collided with 3X-UI email uniqueness on the second side
-        # ("Email Already Exist"). A failure rolls back whatever
-        # landed on the target.
-        created_sides = []
-        try:
-            if target["type"] == "xui":
-                rec, created_sides = tclient.create_merged_client(
-                    name, remaining, expiry_ms,
-                    want_outline="outline" in carry,
-                    want_vless="vless" in carry,
-                    password=_src_password
-                    if "outline" in carry else None,
-                    uuid_value=_src_uuid
-                    if "vless" in carry else None,
-                    method=_src_method
-                    if "outline" in carry else None)
-                if not rec:
-                    raise PanelError("move: key not found on target "
-                                     "after create")
-                if not was_enabled:
-                    rec = tclient.toggle_merged_client(name, False)
-                rec = _annotate_intended(rec, _orig_limit)
-                link, links = _merged_links(tclient, rec)
-            else:
-                tclient.create_user(target_name, remaining, expiry,
-                                    password=_src_password)
-                created_sides.append("outline")
-                rec = tclient.get_user(target_name)
-                if not rec:
-                    raise PanelError("move: key not found on target "
-                                     "after create")
-                if not was_enabled:
-                    rec = tclient.update_user(target_name,
-                                              status="disabled")
-                rec = _annotate_intended(rec, _orig_limit)
-                link = tclient.build_link(rec)
-                links = None
-        except Exception as exc:  # noqa: BLE001 - roll back, source untouched
-            # v6.2.86: roll back whatever landed on the target —
-            # even when create_merged_client raised AFTER its add
-            # (a missing-side verify), created_sides is still
-            # empty, so delete by name, not by recorded side.
-            # Best effort: absent key = nothing to roll back.
-            try:
-                if target["type"] == "xui":
-                    if tclient.get_merged_client(name,
-                                                 refresh=True):
-                        tclient.delete_merged_client(name)
-                elif created_sides:
-                    tclient.delete_user(target_name)
-            except Exception:  # noqa: BLE001 - best effort only
-                pass
-            return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+        plan = _prepare_move(source, target, name, me)
+        _create_move_target(plan)
+    except _MoveError as exc:
+        return jsonify({"ok": False, "error": exc.message}), \
+            exc.status
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": str(exc)[:300]}), 502
-    # v6.2.96: target verified — the OLD key stays on the source
-    # for exactly 24h. Its panel row flips to source='moved_grace'
-    # (issuer/channel/price/dates kept, so the card still buckets
-    # to its owner; every sales path skips it), a moved_grace row
-    # records delete_at = moved_at + 86400 with the key's
-    # fingerprint, and the opportunistic cleanup deletes it then.
-    _moved_at = int(time.time())
-    _delete_at = grace_delete_at(_moved_at)
-    # v6.2.97 (item 8): cap the OLD grace key at 20 GB total
-    # lifetime (limit = max(20 GiB, lifetime used) — see
-    # grace_cap_plan) while it stays usable for its 24h. The
-    # target key above already holds the full remaining GB.
-    # Best-effort with audit: the move itself has succeeded, so a
-    # cap failure never fails the response — it is logged and
-    # reported in the payload instead.
-    _grace_carried_before = int(
-        (_prev_move or {}).get("carried_used_bytes") or 0)
-    _grace_intended, _grace_backend = grace_cap_plan(
-        _carried_total, _grace_carried_before)
-    _grace_cap_ok = True
-    try:
-        if source["type"] == "xui":
-            sclient.set_gb_merged_client(name, _grace_backend)
-        else:
-            sclient.set_gb_user(name, _grace_backend)
-    except Exception as exc:  # noqa: BLE001 - audit + report
-        _grace_cap_ok = False
-        _audit("key_moved_grace_cap_failed",
-               "Moved old key %s on %s: 20GB grace cap failed: %s"
-               % (name, source["name"], str(exc)[:200]),
-               target=name, server_id=server_id, username="panel")
-    if _grace_cap_ok:
-        # Display follows the cap: lifetime used / 20.0 GB (or
-        # used / used when already past 20 GB).
-        record_key_carried(server_id, name, _grace_carried_before,
-                           _grace_intended)
-    db = get_db()
-    _grace_row = db.execute(
-        "SELECT 1 FROM panel_keys WHERE server_id=? AND name=?",
-        (server_id, name)).fetchone()
-    if _grace_row:
-        db.execute(
-            "UPDATE panel_keys SET source='moved_grace' "
-            "WHERE server_id=? AND name=?", (server_id, name))
-    else:
-        db.execute(
-            "INSERT INTO panel_keys(server_id, name, created_at, "
-            "source, issuer, channel, dont_count, actual_price_ks, "
-            "renewed_at) VALUES(?, ?, ?, 'moved_grace', ?, ?, ?, "
-            "?, ?)",
-            (server_id, name, _moved_created, _moved_issuer,
-             _moved_channel, 1 if _moved_dont_count else 0,
-             _moved_price, _moved_renewed))
-    db.execute(
-        "INSERT INTO moved_grace(key_name, from_server_id, "
-        "to_server_id, from_country, to_country, from_server_name, "
-        "to_server_name, moved_at, delete_at, grace_done, "
-        "key_fingerprint) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-        (name, server_id, target_id,
-         source.get("country") or "", target.get("country") or "",
-         source.get("name") or "", target.get("name") or "",
-         _moved_at, _delete_at,
-         grace_fingerprint(_src_password, _src_uuid)))
-    db.commit()
-    # The target row carries EVERYTHING: issuer, channel,
-    # Don't-count, recorded price, original created/renewed
-    # stamps. source='move' — never a sale, on either server.
-    note_key_created(target_id, target_name,
-                     created_at=_moved_created,
-                     source="move", issuer=_moved_issuer,
-                     channel=_moved_channel,
-                     dont_count=_moved_dont_count,
-                     actual_price_ks=_moved_price,
-                     renewed_at=_moved_renewed,
-                     display_name=(_display_name
-                                   if _display_name != target_name
-                                   else ""))
-    # v6.2.96 (item 11): a credit key's debt row MOVES to the
-    # target — CREDIT shows the target, Paid books there.
-    if _credit_row:
-        move_credit_row(db, server_id, target_id, name,
-                        new_name=target_name)
-    _proto = ("both" if len(carry) > 1 else carry[0]) if carry \
-        else (cur.get("protocol") or "outline")
-    # v6.3.00: orig_created_at records the true issue time even
-    # on a second move (months stays None there, so the sale
-    # re-add — which requires both — never double-counts).
-    note_move(name, source, target, me,
-              orig_created or _moved_created, orig_months,
-              _carried_total, _orig_limit, proto=_proto,
-              target_name=(target_name
-                           if target_name != name else ""))
-    # v6.2.96 (item 7): bought + changed the SAME day — today's
-    # staged sale moves under the TARGET server/country. A later
-    # change leaves the original sale exactly where it was.
-    if orig_created and move_sale_server_id(
-            orig_created, _moved_at, server_id,
-            target_id) == target_id:
-        try:
-            db.execute(
-                "UPDATE sold_stage SET server_id=?, country=?, "
-                "server_name=? WHERE sale_date=? AND server_id=? "
-                "AND name=?",
-                (target_id, target.get("country") or "",
-                 target["name"], today_mm_date().isoformat(),
-                 server_id, name))
-            db.execute(
-                "UPDATE extension_sales SET server_id=? "
-                "WHERE sale_date=? AND server_id=? AND name=?",
-                (target_id, today_mm_date().isoformat(),
-                 server_id, name))
-            db.commit()
-        except sqlite3.Error:
-            pass
-    _audit("key_moved", "Key %s moved %s -> %s" % (name, source["name"], target["name"]), target=name, server_id=target_id)
-    HEALTH_CACHE.pop(server_id, None)
-    HEALTH_CACHE.pop(target_id, None)
-    invalidate_overview()
-    resp = {"ok": True, "name": target_name, "link": link,
-            "display_name": _display_name or target_name,
-            "expiry": rec.get("expiry") or 0,
-            "limit": remaining,
-            "remaining_h": fmt_gb(remaining) if remaining else "∞",
-            "from_server": {"id": source["id"], "name": source["name"],
-                            "country": source.get("country") or ""},
-            "to_server": {"id": target["id"], "name": target["name"],
-                          "country": target.get("country") or ""},
-            "from_country": (source.get("country") or "").upper(),
-            "to_country": (target.get("country") or "").upper(),
-            "moved_by": me,
-            "moved_at": _moved_at,
-            "grace_delete_at": _delete_at,
-            "moved_old": {"to_server_id": target_id,
-                          "to_country":
-                              (target.get("country") or "").upper(),
-                          "from_server_name": source.get("name"),
-                          "to_server_name": target.get("name"),
-                          "delete_at": _delete_at,
-                          "moved_at": _moved_at},
-            "grace_limit_bytes": _grace_intended,
-            "grace_backend_limit_bytes": _grace_backend,
-            "grace_cap_ok": _grace_cap_ok,
-            "created_at": _moved_created}
-    if links:
-        resp["links"] = links
-    if target["type"] == "xui":
-        resp["protocol"] = rec.get("protocol", "outline")
+    resp = _finalize_move(plan)
     return jsonify(resp)
+
+
+# ---------------------------------------------------------------- v6.3.33 bulk job state + endpoints
+def _bulk_jobs_table(db):
+    _ensure_v6333_tables(db)
+
+
+def _bulk_job_public(row):
+    try:
+        moved_keys = json.loads(row["moved_names_json"] or "[]")
+    except (TypeError, ValueError):
+        moved_keys = []
+    return {"ok": True, "job_id": row["id"],
+            "status": row["status"], "phase": row["phase"],
+            "done": row["done"], "total": row["total"],
+            "error": row["error"] or "",
+            "moved": row["moved"],
+            "moved_names": [m.get("name") for m in moved_keys
+                            if isinstance(m, dict)],
+            "moved_keys": moved_keys,
+            "source_server_id": row["source_server_id"],
+            "target_server_id": row["target_server_id"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"]}
+
+
+def _bulk_job_mark_stale(db, row):
+    """A queued/running job with no progress for
+    BULK_MOVE_STALE_SECS lost its worker (restart/crash) — mark
+    it failed so it stops blocking moves. Target keys it may
+    have created before dying cannot be rolled back from here
+    (plans/passwords are never stored); the error says so."""
+    if row["status"] not in ("queued", "running"):
+        return row
+    if int(time.time()) - int(row["updated_at"] or 0) \
+            <= BULK_MOVE_STALE_SECS:
+        return row
+    err = ("bulk move interrupted (worker stopped); no keys "
+           "were finalized by this job after its last progress "
+           "— check the target server for created keys")
+    db.execute(
+        "UPDATE bulk_move_jobs SET status='failed', error=?, "
+        "updated_at=? WHERE id=? AND status IN ('queued', "
+        "'running')", (err, int(time.time()), row["id"]))
+    db.commit()
+    return db.execute(
+        "SELECT * FROM bulk_move_jobs WHERE id=?",
+        (row["id"],)).fetchone()
+
+
+def _active_bulk_move_conflict(server_id, target_id):
+    """True when a live bulk job already involves either server
+    (bulk vs bulk and single vs bulk must never interleave on
+    the same source/target — target-name and grace races)."""
+    db = get_db()
+    _bulk_jobs_table(db)
+    rows = db.execute(
+        "SELECT * FROM bulk_move_jobs WHERE status IN "
+        "('queued', 'running') AND (source_server_id IN (?, ?) "
+        "OR target_server_id IN (?, ?))",
+        (server_id, target_id, server_id, target_id)).fetchall()
+    for row in rows:
+        if _bulk_job_mark_stale(db, row)["status"] in \
+                ("queued", "running"):
+            return True
+    return False
+
+
+def _bulk_job_update(job_id, **fields):
+    fields["updated_at"] = int(time.time())
+    cols = ", ".join("%s=?" % k for k in fields)
+    db = get_db()
+    db.execute("UPDATE bulk_move_jobs SET %s WHERE id=?" % cols,
+               tuple(fields.values()) + (job_id,))
+    db.commit()
+
+
+def _run_bulk_move_job(job_id):
+    """Background thread body: preflight ALL -> create+verify ALL
+    -> finalize ALL. Sequential remote calls on purpose (3X-UI
+    whole-inbound writes must not race each other); progress is
+    written to the DB after every key."""
+    with app.app_context():
+        phase = "preflight"
+        current_name = ""
+        plans = []
+        finalized = []
+        phase_done = 0
+        moved_keys = []
+        total = 0
+        me = ""
+        source_id = target_id = None
+        try:
+            db = get_db()
+            _bulk_jobs_table(db)
+            row = db.execute(
+                "SELECT * FROM bulk_move_jobs WHERE id=?",
+                (job_id,)).fetchone()
+            if not row:
+                return
+            me = row["username"]
+            source_id = row["source_server_id"]
+            target_id = row["target_server_id"]
+            names = json.loads(row["names_json"] or "[]")
+            total = len(names)
+            source = get_server(source_id)
+            target = get_server(target_id)
+            if not source or not target:
+                raise _MoveError("server not found", 404)
+            if source.get("owner") != target.get("owner"):
+                raise _MoveError(
+                    "target is another owner's server", 403)
+            _bulk_job_update(job_id, status="running",
+                             phase="preflight", done=0, moved=0,
+                             error="")
+            sclient = make_client(source)
+            tclient = make_client(target)
+            inbounds = tclient.detect_inbounds() \
+                if target["type"] == "xui" else None
+            candidates = original_created_candidates()
+            prev_move_map = latest_move_for_server(source_id)
+            carried_map = key_carried_map(source_id)
+            reserved = set()
+            for name in names:
+                current_name = name
+                plan = _prepare_move(
+                    source, target, name, me, sclient=sclient,
+                    tclient=tclient,
+                    reserved_target_names=reserved,
+                    created_candidates=candidates,
+                    prev_move_map=prev_move_map,
+                    carried_map=carried_map,
+                    target_inbounds=inbounds)
+                reserved.add(plan["target_name"])
+                plans.append(plan)
+                phase_done = len(plans)
+                _bulk_job_update(job_id, phase="preflight",
+                                 done=len(plans))
+            phase = "create"
+            phase_done = 0
+            _bulk_job_update(job_id, phase="create", done=0)
+            created = 0
+            for plan in plans:
+                current_name = plan["name"]
+                _create_move_target(plan)
+                created += 1
+                phase_done = created
+                _bulk_job_update(job_id, phase="create",
+                                 done=created)
+            phase = "finalize"
+            phase_done = 0
+            _bulk_job_update(job_id, phase="finalize", done=0,
+                             moved=0)
+            for plan in plans:
+                current_name = plan["name"]
+                _finalize_move(plan, invalidate=False)
+                finalized.append(plan)
+                phase_done = len(finalized)
+                moved_keys.append(
+                    {"name": plan["name"],
+                     "target_name": plan["target_name"]})
+                _bulk_job_update(
+                    job_id, phase="finalize",
+                    done=len(finalized), moved=len(finalized),
+                    moved_names_json=json.dumps(moved_keys))
+            HEALTH_CACHE.pop(source_id, None)
+            HEALTH_CACHE.pop(target_id, None)
+            invalidate_overview()
+            _audit("keys_moved_bulk",
+                   "Bulk moved %d keys %s -> %s"
+                   % (total, source["name"], target["name"]),
+                   target="", server_id=target_id, username=me)
+            _bulk_job_update(job_id, status="done", phase="done",
+                             done=total, moved=total, error="")
+        except Exception as exc:  # noqa: BLE001 - job records it
+            message = exc.message if isinstance(exc, _MoveError) \
+                else str(exc)[:300]
+            if current_name:
+                message = "%s: %s" % (current_name, message)
+            rollback_errors = []
+            # All-or-nothing: undo in reverse. Finalized keys get
+            # the full undo; created-but-not-finalized keys only
+            # lose their target key (source was never touched).
+            for plan in reversed(plans):
+                try:
+                    if plan.get("finalize_started"):
+                        rollback_errors.extend(
+                            "%s: %s" % (plan["name"], e)
+                            for e in _undo_finalized_move(plan))
+                    elif plan.get("created"):
+                        _delete_created_target(plan)
+                except Exception as rb_exc:  # noqa: BLE001
+                    rollback_errors.append(
+                        "%s: %s" % (plan["name"],
+                                    str(rb_exc)[:150]))
+            moved_left = len([p for p in finalized
+                              if p.get("finalized")])
+            if rollback_errors:
+                message += ("; rollback incomplete: "
+                            + "; ".join(rollback_errors)[:400])
+            try:
+                HEALTH_CACHE.pop(source_id, None)
+                HEALTH_CACHE.pop(target_id, None)
+                invalidate_overview()
+            except Exception:  # noqa: BLE001
+                pass
+            _audit("keys_moved_bulk_failed",
+                   "Bulk move failed in %s: %s" % (phase, message),
+                   target=current_name, server_id=target_id,
+                   username=me or "panel")
+            try:
+                _bulk_job_update(
+                    job_id, status="failed", phase=phase,
+                    done=phase_done,
+                    moved=moved_left, error=message[:800],
+                    moved_names_json=json.dumps(
+                        [{"name": p["name"],
+                          "target_name": p["target_name"]}
+                         for p in finalized
+                         if p.get("finalized")]))
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@app.route("/api/server/<int:server_id>/bulk-move-key",
+           methods=["POST"])
+@key_api_auth
+def api_bulk_move_key(server_id):
+    """v6.3.33 Bulk Change: POST {target_server_id, names:[..]}
+    (1..100 names) starts the all-or-nothing background job and
+    answers 202 {ok, job_id, status, phase, done, total, error,
+    moved, source_server_id, target_server_id}. Owner checks are
+    the single move's: caller owns source+target, both servers
+    share one owner. Poll GET /api/bulk-move-job/<job_id>."""
+    source, err = _key_action_server(server_id)
+    if err:
+        return err
+    _maybe_cleanup_moved_grace_async()
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        target_id = int(data.get("target_server_id") or 0)
+    except (TypeError, ValueError):
+        target_id = 0
+    if not target_id:
+        return jsonify({"ok": False,
+                        "error": "target_server_id is required"}), 400
+    if target_id == server_id:
+        return jsonify({"ok": False,
+                        "error": "target is the current server"}), 400
+    names = data.get("names")
+    if not isinstance(names, list) or not names:
+        return jsonify({"ok": False,
+                        "error": "names is required"}), 400
+    if len(names) > BULK_MOVE_MAX:
+        return jsonify({"ok": False,
+                        "error": "at most %d keys per bulk move"
+                                 % BULK_MOVE_MAX}), 400
+    if any(not isinstance(n, str) or not n.strip()
+           for n in names):
+        return jsonify({"ok": False,
+                        "error": "names must be non-empty "
+                                 "strings"}), 400
+    if len(set(names)) != len(names):
+        return jsonify({"ok": False,
+                        "error": "duplicate names in bulk move"}), 400
+    target, terr = _owned_server(target_id)
+    if terr:
+        return terr
+    if source.get("owner") != target.get("owner"):
+        return jsonify({"ok": False,
+                        "error": "target is another owner's server"}), 403
+    if _active_bulk_move_conflict(server_id, target_id):
+        return jsonify({"ok": False,
+                        "error": "bulk move in progress on this "
+                                 "server"}), 409
+    me = current_user()["username"]
+    job_id = secrets.token_hex(16)
+    now = int(time.time())
+    db = get_db()
+    _bulk_jobs_table(db)
+    db.execute(
+        "INSERT INTO bulk_move_jobs(id, username, "
+        "source_server_id, target_server_id, names_json, total, "
+        "done, moved, status, phase, error, moved_names_json, "
+        "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, 0, 0, "
+        "'queued', 'queued', '', '[]', ?, ?)",
+        (job_id, me, server_id, target_id, json.dumps(names),
+         len(names), now, now))
+    db.commit()
+    try:
+        threading.Thread(target=_run_bulk_move_job,
+                         args=(job_id,), daemon=True,
+                         name="bulk-move-%s" % job_id[:8]).start()
+    except Exception as exc:  # noqa: BLE001
+        _bulk_job_update(job_id, status="failed", phase="queued",
+                         error=str(exc)[:300])
+        return jsonify({"ok": False,
+                        "error": "could not start bulk move"}), 502
+    return jsonify({"ok": True, "job_id": job_id,
+                    "status": "queued", "phase": "queued",
+                    "done": 0, "total": len(names), "error": "",
+                    "moved": 0,
+                    "source_server_id": server_id,
+                    "target_server_id": target_id}), 202
+
+
+@app.route("/api/bulk-move-job/<job_id>")
+@key_api_auth
+def api_bulk_move_job(job_id):
+    """v6.3.33 bulk progress: {ok, job_id, status
+    (queued|running|done|failed), phase
+    (queued|preflight|create|finalize|done, or the failing
+    phase), done (keys completed in the current phase), total,
+    error, moved (finalized keys), moved_names, moved_keys,
+    source_server_id, target_server_id, created_at,
+    updated_at}. The job's owner (or the admin) only."""
+    db = get_db()
+    _bulk_jobs_table(db)
+    row = db.execute(
+        "SELECT * FROM bulk_move_jobs WHERE id=?",
+        (job_id,)).fetchone()
+    if not row:
+        return jsonify({"ok": False,
+                        "error": "job not found"}), 404
+    u = current_user()
+    if u["role"] != "admin" and row["username"] != u["username"]:
+        return jsonify({"ok": False,
+                        "error": "not your job"}), 403
+    row = _bulk_job_mark_stale(db, row)
+    return jsonify(_bulk_job_public(row))
+
 
 @app.route("/api/moves")
 @key_api_auth
