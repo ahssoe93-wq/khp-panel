@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.30"
+APP_VERSION = "6.3.31"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1889,6 +1889,12 @@ def migrate_legacy_admin(db):
 
 
 init_db()
+# v6.3.31: warm schema heal at worker startup, not on first request
+# (first hit per worker took ~2.9s — logout/login hang after update)
+try:
+    ensure_schema()
+except Exception:
+    pass
 
 
 def _parse_telegram_id(value):
