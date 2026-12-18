@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.41"
+APP_VERSION = "6.3.42"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -14362,8 +14362,10 @@ def _parse_ss_link(q):
     the base64 userinfo) identifies the key exactly; the name is the
     fallback. Returns (None, None) when q is not an ss:// link."""
     s = (q or "").strip()
-    if not s.lower().startswith("ss://"):
+    _i = s.lower().find("ss://")
+    if _i < 0:
         return None, None
+    s = s[_i:].split()[0]
     rest = s[5:]
     password = None
     if "@" in rest:
@@ -14387,8 +14389,10 @@ def _parse_vless_link(q):
     None. The UUID (userinfo) identifies the key exactly; the name is
     the fallback. Returns (None, None) when q is not a vless:// link."""
     s = (q or "").strip()
-    if not s.lower().startswith("vless://"):
+    _i = s.lower().find("vless://")
+    if _i < 0:
         return None, None
+    s = s[_i:].split()[0]
     rest = s[8:]
     uid = rest.split("@", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
     name = None
@@ -14649,7 +14653,11 @@ def api_search():
                        or (vless_name and c["name"].lower()
                            == vless_name.lower()))
             else:
-                hit = q in c["name"].lower()
+                hit = (q in c["name"].lower()
+                       or (len(q) >= 8 and q in str(
+                           c.get("password") or "").lower())
+                       or (len(q) >= 8 and q in str(
+                           c.get("uuid") or "").lower()))
             if hit:
                 if online is not None:
                     # v6.2.22 (W3): stamp on a COPY — these dicts are
