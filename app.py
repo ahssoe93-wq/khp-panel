@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.43"
+APP_VERSION = "6.3.44"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -985,6 +985,18 @@ def _ensure_v6312_columns(db):
                        "DEFAULT ''" % (table, col))
 
 
+def _ensure_v6344_columns(db):
+    """v6.3.44: moved_grace gains grace_baseline_bytes — the OLD
+    key's lifetime used at move time. The grace card reads
+    (lifetime used - baseline) / 20GB, starting 0/20GB (user rule
+    2026-12-19), never used+20GB. -1 = pre-v6.3.44 row, repaired
+    from move/carried records by repair_grace_baselines()."""
+    cols = [r[1] for r in db.execute("PRAGMA table_info(moved_grace)")]
+    if cols and "grace_baseline_bytes" not in cols:
+        db.execute("ALTER TABLE moved_grace ADD COLUMN "
+                   "grace_baseline_bytes INTEGER NOT NULL DEFAULT -1")
+
+
 def _ensure_v6333_tables(db):
     """v6.3.33 bulk Change job state (CREATE TABLE IF NOT EXISTS,
     SQLite 3.31-safe). One row per bulk-move job so progress
@@ -1195,6 +1207,7 @@ def ensure_schema():
             _ensure_v6312_columns(db)
             _ensure_v6333_tables(db)
             _ensure_v6339_tables(db)
+            _ensure_v6344_columns(db)
             db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
                               server_id INTEGER NOT NULL,
                               name TEXT NOT NULL,
@@ -2256,6 +2269,7 @@ def init_db():
     _ensure_v6312_columns(db)
     _ensure_v6333_tables(db)
     _ensure_v6339_tables(db)
+    _ensure_v6344_columns(db)
     _seed_telegram_mapping(db)
     db.commit()
     migrate_legacy_admin(db)
@@ -3664,22 +3678,101 @@ GRACE_CAP_BYTES = 20 * 1073741824  # v6.2.97 item 8: 20.0 GB
 
 
 def grace_cap_plan(lifetime_used_bytes, carried_before_bytes=0):
-    """The OLD grace key's GB cap at move time (user rule,
-    re-confirmed 2026-12-19): the old key stays usable for its
-    24h grace with +20 GB MORE than it had already used in its
-    lifetime: intended = lifetime used + 20 GiB — ALWAYS, even
-    when lifetime used is already past 20 GB. (The v6.2.97
-    max(20 GiB, lifetime) reading closed every >20 GB key the
-    second it moved: limit == used, Used up, no grace traffic.)
-    Returns (intended_limit, backend_limit): the backend limit
-    subtracts the carried-before part (the live counter counts
-    against it) and floors at 1 byte so it can never read as
-    unlimited. The new target key keeps its full GB untouched."""
+    """Backend cap for the OLD grace key (user rule corrected
+    2026-12-19): the card reads 0/20GB at move and x/20GB as
+    grace traffic is used, for 24h. The backend counter holds
+    lifetime used, so its limit is lifetime-at-move + 20 GiB
+    (minus carried-before, which the live counter excludes);
+    grace_display() subtracts the stored baseline so the card
+    never shows the used+20GB form. Returns
+    (intended_limit, backend_limit)."""
     lifetime = max(int(lifetime_used_bytes or 0), 0)
     carried_before = max(int(carried_before_bytes or 0), 0)
     intended = lifetime + GRACE_CAP_BYTES
     backend = max(intended - carried_before, 1)
     return intended, backend
+
+
+def grace_display(c, moved_old):
+    """v6.3.44: a moved OLD key's card figures — grace-used /
+    20GB. c is the lifetime-adjusted record (used = lifetime,
+    limit = lifetime-at-move + 20GB); baseline is the lifetime
+    used stored at move. Pre-v6.3.44 rows without a baseline
+    derive it from the intended limit (limit - 20GB), which is
+    exact for every correctly capped grace key. Returns a copy;
+    non-grace records pass through unchanged."""
+    if not moved_old or c.get("_grace_display"):
+        return c
+    baseline = moved_old.get("grace_baseline_bytes")
+    if baseline is None or int(baseline) < 0:
+        intended = int(c.get("limit") or 0)
+        baseline = max(intended - GRACE_CAP_BYTES, 0) \
+            if intended > GRACE_CAP_BYTES else 0
+    ca = dict(c)
+    ca["used"] = max(int(c.get("used") or 0) - int(baseline), 0)
+    ca["limit"] = GRACE_CAP_BYTES
+    ca["_grace_display"] = True
+    if ca["used"] >= GRACE_CAP_BYTES and \
+            ca.get("status") == "active":
+        ca["status"] = "over-limit"
+    return ca
+
+
+def repair_grace_baselines(now=None):
+    """v6.3.44: backfill grace_baseline_bytes on active grace
+    rows moved before the column existed, panel-wide (all
+    servers/owners), WITHOUT granting fresh GB: baseline is the
+    lifetime used at move from the panel_moves carried record,
+    else intended-limit - 20GB from key_carried. Rows with
+    neither stay -1 (display derives from the live limit).
+    Returns repaired key names."""
+    now = int(now or time.time())
+    db = get_db()
+    _ensure_v6344_columns(db)
+    try:
+        rows = db.execute(
+            "SELECT * FROM moved_grace WHERE grace_done=0 "
+            "AND grace_baseline_bytes<0 AND delete_at>? "
+            "ORDER BY id ASC", (now,)).fetchall()
+    except sqlite3.Error:
+        return []
+    repaired = []
+    for r in rows:
+        row = dict(r)
+        baseline = None
+        mv = db.execute(
+            "SELECT carried_used_bytes FROM panel_moves "
+            "WHERE key_name=? AND from_server_id=? "
+            "AND to_server_id=? AND moved_at<=? "
+            "ORDER BY moved_at DESC, id DESC LIMIT 1",
+            (row["key_name"], row["from_server_id"],
+             row["to_server_id"],
+             int(row["moved_at"]) + 300)).fetchone()
+        if mv and int(mv[0] or 0) > 0:
+            baseline = int(mv[0])
+        else:
+            crow = key_carried_map(
+                row["from_server_id"]).get(row["key_name"]) or {}
+            intended = int(crow.get("orig_limit_bytes") or 0)
+            if intended > GRACE_CAP_BYTES:
+                baseline = intended - GRACE_CAP_BYTES
+            elif intended:
+                baseline = 0
+        if baseline is None:
+            continue
+        db.execute(
+            "UPDATE moved_grace SET grace_baseline_bytes=? "
+            "WHERE id=?", (baseline, row["id"]))
+        repaired.append(row["key_name"])
+    if repaired:
+        db.commit()
+        _audit("key_moved_grace_baseline_repaired",
+               "Grace baseline repaired (0/20GB display) for %d "
+               "key(s): %s" % (len(repaired),
+                               ", ".join(repaired[:20])),
+               username="panel")
+        invalidate_overview()
+    return repaired
 
 
 def move_sale_server_id(orig_created_at, moved_at, from_server_id,
@@ -4195,6 +4288,7 @@ def _grace_cleanup_round():
         with app.app_context():
             try:
                 repair_grace_caps()
+                repair_grace_baselines()
             except Exception:  # noqa: BLE001 - retry next round
                 pass
             for _ in range(20):
@@ -9174,6 +9268,8 @@ def resolve_preset_gb(username, protocol, months, gb=None):
     custom GB (is_preset False); None when the month has no tier and
     no GB was given (ambiguous or missing — e.g. MK's three 1M VLESS
     tiers with months alone)."""
+    if protocol == "both":
+        protocol = "outline"
     tiers = get_user_presets(username).get(protocol, [])
     if gb is not None:
         gb = int(gb) if float(gb).is_integer() else gb
@@ -10631,6 +10727,8 @@ def public_client(server_id, c, created=None, is_new=False, moved=None,
     whenever the caller passes it, so unchecked is distinguishable
     from unknown; absent (None) = the caller did not ask (overview
     rows)."""
+    if moved_old:
+        c = grace_display(c, moved_old)
     d = {
         "name": c["name"],
         "server_id": server_id,
@@ -11270,9 +11368,10 @@ def api_clients(server_id):
         # v6.2.57 (item 4): a moved key's card shows its LIFETIME
         # usage (carried + live, original limit) — the adjusted
         # copy drives the card, the warnings and the GB tier check.
-        _ca = _with_carried(
+        _ca = grace_display(_with_carried(
             c, effective_carried(server_id, c["name"],
-                                 _moves.get(c["name"]), _carried))
+                                 _moves.get(c["name"]), _carried)),
+            _grace.get(c["name"]))
         _pc = public_client(server_id, _ca,
                             created.get(c["name"]) or
                             c.get("created_at") or 0,
@@ -11286,7 +11385,7 @@ def api_clients(server_id):
                             moved_old=_grace.get(c["name"]),
                             display_name=_display_names.get(
                                 c["name"]))
-        if is_test_key(c["name"]):
+        if is_test_key(c["name"]) or c["name"] in _grace:
             _pc["warnings"] = []
         else:
             _proto, _gb = _sold_proto_gb(server["type"], _ca)
@@ -12869,13 +12968,15 @@ def _finalize_move(plan, invalidate=True):
         "INSERT INTO moved_grace(key_name, from_server_id, "
         "to_server_id, from_country, to_country, from_server_name, "
         "to_server_name, moved_at, delete_at, grace_done, "
-        "key_fingerprint) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        "key_fingerprint, grace_baseline_bytes) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
         (name, server_id, target_id,
          source.get("country") or "", target.get("country") or "",
          source.get("name") or "", target.get("name") or "",
          _moved_at, _delete_at,
          grace_fingerprint(plan["src_password"],
-                           plan["src_uuid"])))
+                           plan["src_uuid"]),
+         int(_carried_total or 0)))
     db.commit()
     # The target row carries EVERYTHING: issuer, channel,
     # Don't-count, recorded price, original created/renewed
@@ -12967,7 +13068,8 @@ def _finalize_move(plan, invalidate=True):
                           "to_server_name": target.get("name"),
                           "delete_at": _delete_at,
                           "moved_at": _moved_at},
-            "grace_limit_bytes": _grace_intended,
+            "grace_limit_bytes": GRACE_CAP_BYTES,
+            "grace_baseline_bytes": int(_carried_total or 0),
             "grace_backend_limit_bytes": _grace_backend,
             "grace_cap_ok": _grace_cap_ok,
             "created_at": _moved_created}
