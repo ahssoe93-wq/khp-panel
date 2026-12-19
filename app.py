@@ -14878,9 +14878,14 @@ def api_referral_bonus():
                 "old_name": prev["old_name"],
                 "name": prev["key_name"],
                 "expiry": prev["new_expiry"],
-                "expiry_h": (datetime.fromtimestamp(
-                    prev["new_expiry"], MM).strftime("%d %b %Y")
-                    if prev["new_expiry"] else "never"),
+                "expiry_h": (
+                    parse_name_date(prev["key_name"])[1]
+                    .strftime("%d %b %Y")
+                    if parse_name_date(prev["key_name"])[1]
+                    else (datetime.fromtimestamp(
+                        prev["new_expiry"], MM)
+                        .strftime("%d %b %Y")
+                        if prev["new_expiry"] else "never")),
                 "gb": (int(prev["new_gb"])
                        if float(prev["new_gb"]).is_integer()
                        else prev["new_gb"]),
@@ -15059,9 +15064,11 @@ def api_referral_bonus():
         "ok": True, "duplicate": False, "server_id": server_id,
         "old_name": key_name, "name": new_name, "link": link,
         "expiry": int(rec.get("expiry") or 0),
-        "expiry_h": (datetime.fromtimestamp(rec["expiry"], MM)
-                     .strftime("%d %b %Y")
-                     if rec.get("expiry") else "never"),
+        # expiry_h is the NAMED date (matches the key name /
+        # sample: 27 Jan), not the raw 3X-UI expiryTime date
+        # (named + 1 day 00:00, which would read 28 Jan).
+        "expiry_h": (new_date.strftime("%d %b %Y")
+                     if new_date is not None else "never"),
         "gb": int(new_gb) if float(new_gb).is_integer() else new_gb,
         "limit": int(rec.get("limit") or 0),
         "bonus": {
