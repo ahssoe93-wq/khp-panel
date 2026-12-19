@@ -1410,6 +1410,13 @@ nav.bottom a.nav-circle { flex: none; width: 64px; height: 64px;
 .set-m-update { background: #EC4899; color: #fff; }
 /* v6.2.27 (item 9b): STATS menu button — teal, unused by the others. */
 .set-m-stats { background: #14B8A6; color: #042F2E; }
+/* v6.3.43: RESELLER API TOKENS menu button + rows (admin only). */
+.set-m-restokens { background: #6366F1; color: #fff; }
+.restok-row { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.restok-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.restok-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.restok-btns .btn { flex: 1 1 auto; }
+.restok-val { margin-top: 8px; }
 .set-back { margin-bottom: 4px; }
 /* ITEM 6 — owner groups inside SERVERS, per-reseller rows inside
    USERS. KHP (admin) starts open, the rest collapsed; a chevron
