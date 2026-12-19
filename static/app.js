@@ -12343,7 +12343,7 @@ armBackGuard(); // first guard entry, on top of the loaded page
 /* v6.2.10 (item 6): Settings opens on BUTTONS first — six menu
    buttons, one section at a time; the Back arrow on every section
    returns to the menu. */
-const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'update', 'stats', 'bot']; // v6.2.25 (W3 security; W4 r: notice; W5 p: update); v6.2.27 (item 9b): stats; v6.2.48: 'auto-lock' removed with auto-lock; v6.2.74: 'bot' (Telegram Admin Bot)
+const SET_SECTIONS = ['servers', 'add-server', 'users', 'add-reseller', 'backup', 'import', 'security', 'notice', 'update', 'stats', 'bot', 'reseller-tokens']; // v6.2.25 (W3 security; W4 r: notice; W5 p: update); v6.2.27 (item 9b): stats; v6.2.48: 'auto-lock' removed with auto-lock; v6.2.74: 'bot' (Telegram Admin Bot); v6.3.43: 'reseller-tokens'
 function showSettingsMenu() {
   SET_SECTIONS.forEach(n => {
     const s = document.getElementById('set-sec-' + n);
@@ -12366,6 +12366,8 @@ function openSettingsSection(name) {
   if (name === 'stats' && typeof renderStatsSection === 'function') renderStatsSection();
   // v6.2.74: the Telegram Bot section loads its token + links when opened.
   if (name === 'bot' && typeof loadBotSection === 'function') loadBotSection();
+  // v6.3.43: the Reseller API Tokens section loads its list when opened.
+  if (name === 'reseller-tokens' && typeof loadResellerTokens === 'function') loadResellerTokens();
   window.scrollTo({top: 0});
 }
 /* v6.2.27 (item 9b): Settings > STATS — the Resellers online row
@@ -13074,6 +13076,112 @@ async function regenApiToken(btn) {
     toast('Could not make a new token: ' + e.message);
   }
   btn.disabled = false;
+}
+/* v6.3.43: Reseller API Tokens section (admin only). The list
+   carries status + created date only — a token value is fetched
+   on demand by Show/Copy and held in that row's input. Rows are
+   cached in RES_TOK_ROWS so buttons pass only the numeric index
+   (no username quoting in onclick, same as TG_MAPPING_ROWS). */
+let RES_TOK_ROWS = [];
+async function loadResellerTokens() {
+  const el = document.getElementById('reseller-tokens-list');
+  if (!el) return;
+  el.innerHTML = '<div class="spin">Loading…</div>';
+  try {
+    const j = await api('/api/settings/reseller-api-tokens');
+    RES_TOK_ROWS = j.resellers || [];
+    if (!RES_TOK_ROWS.length) {
+      el.innerHTML = '<div class="muted small">No resellers yet.</div>';
+      return;
+    }
+    el.innerHTML = RES_TOK_ROWS.map(function (r, i) {
+      const status = r.has_token
+        ? '<b style="color:#00c853">Active</b> • created ' +
+          esc(new Date(r.created_at * 1000).toLocaleDateString())
+        : '<b style="color:#ef4444">No token</b>';
+      return '<div class="restok-row">' +
+        '<div><b>' + esc(r.display_name) + '</b> ' +
+        '<span class="muted small">(' + esc(r.username) + ')</span></div>' +
+        '<div class="muted small" style="margin-top:2px">' + status + '</div>' +
+        '<div class="row restok-val" id="restok-val-' + i + '" style="display:none">' +
+        '<input id="restok-input-' + i + '" readonly style="flex:1;min-width:0">' +
+        '<button type="button" class="btn ghost" onclick="copyResellerToken(' + i + ')">Copy</button></div>' +
+        '<div class="restok-btns">' +
+        (r.has_token
+          ? '<button type="button" class="btn ghost" onclick="showResellerToken(' + i + ', this)">Show</button>' +
+            '<button type="button" class="btn ghost" onclick="copyResellerToken(' + i + ')">Copy</button>'
+          : '') +
+        '<button type="button" class="btn ghost" onclick="regenResellerToken(' + i + ', this)">' +
+        (r.has_token ? 'Regenerate' : 'Create token') + '</button>' +
+        (r.has_token
+          ? '<button type="button" class="btn ghost" onclick="revokeResellerToken(' + i + ', this)">Revoke</button>'
+          : '') +
+        '</div></div>';
+    }).join('');
+  } catch (e) {
+    el.innerHTML = '<div class="error">Could not load reseller tokens: ' + esc(e.message) + '</div>';
+  }
+}
+async function fetchResellerToken(i) {
+  const r = RES_TOK_ROWS[i];
+  const j = await api('/api/settings/reseller-api-tokens/' +
+    encodeURIComponent(r.username));
+  const box = document.getElementById('restok-val-' + i);
+  const input = document.getElementById('restok-input-' + i);
+  if (input) input.value = j.token || '';
+  if (box) box.style.display = '';
+  return j.token || '';
+}
+async function showResellerToken(i, btn) {
+  btn.disabled = true;
+  try { await fetchResellerToken(i); }
+  catch (e) { toast('Could not show token: ' + e.message); }
+  btn.disabled = false;
+}
+async function copyResellerToken(i) {
+  const input = document.getElementById('restok-input-' + i);
+  if (input && input.value) { copyText(input.value, 'Token copied'); return; }
+  try {
+    const tok = await fetchResellerToken(i);
+    if (tok) copyText(tok, 'Token copied');
+  } catch (e) { toast('Could not copy token: ' + e.message); }
+}
+async function regenResellerToken(i, btn) {
+  const r = RES_TOK_ROWS[i];
+  if (!confirm('Make a new API token for ' + r.display_name +
+      ' (' + r.username + ')? The old token stops working at once.')) return;
+  btn.disabled = true;
+  try {
+    const j = await api('/api/settings/reseller-api-tokens/' +
+      encodeURIComponent(r.username) + '/regenerate', {method: 'POST'});
+    await loadResellerTokens();
+    const idx = RES_TOK_ROWS.findIndex(x => x.username === r.username);
+    if (idx >= 0) {
+      const box = document.getElementById('restok-val-' + idx);
+      const input = document.getElementById('restok-input-' + idx);
+      if (input) input.value = j.token || '';
+      if (box) box.style.display = '';
+    }
+    toast('New token for ' + r.username + ' — copy it now');
+  } catch (e) {
+    toast('Could not make a new token: ' + e.message);
+    btn.disabled = false;
+  }
+}
+async function revokeResellerToken(i, btn) {
+  const r = RES_TOK_ROWS[i];
+  if (!confirm('Revoke the API token for ' + r.display_name +
+      ' (' + r.username + ')? It stops working at once.')) return;
+  btn.disabled = true;
+  try {
+    await api('/api/settings/reseller-api-tokens/' +
+      encodeURIComponent(r.username) + '/revoke', {method: 'POST'});
+    toast('Token revoked for ' + r.username);
+    loadResellerTokens();
+  } catch (e) {
+    toast('Could not revoke token: ' + e.message);
+    btn.disabled = false;
+  }
 }
 /* v6.2.74: Telegram Admin Bot — Settings section. The bot token
    (own token, never the panel API token) + the Telegram ->
