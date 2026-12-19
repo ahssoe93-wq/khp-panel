@@ -9707,6 +9707,7 @@ function fmtKs(n) { return Number(n).toLocaleString('en-US') + ' Ks'; }
 function renderPresetButtons(id, protocol) {
   const el = document.getElementById(id);
   if (!el || !MY_PRESETS) return;
+  if (protocol === 'both') protocol = 'outline';
   const tiers = MY_PRESETS[protocol] || [];
   if (!tiers.length) return;
   el.innerHTML = tiers.map(t =>
@@ -11403,7 +11404,7 @@ function openEditModal(serverId, name, gbPrefill, datePrefill, proto) {
   // leaves no tier selected, and the server then recomputes the
   // term from the edit day. The months come from created_at +
   // expiry — the same rule the scan uses for a sale's months.
-  EDIT_PROTO = proto || 'outline';
+  EDIT_PROTO = (proto === 'both' || !proto) ? 'outline' : proto;
   renderPresetButtons('edit-months', EDIT_PROTO);
   const nowSec = Math.floor(Date.now() / 1000);
   const curMonths = c ? monthsForDuration(c.created_at || nowSec, c.expiry || 0) : 0;
