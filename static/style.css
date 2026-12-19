@@ -2523,8 +2523,18 @@ html[data-theme="light"] .check-num { color: #0b1220; }
 .client .cc-online .pill-online,
 .client .cc-online .pill-offline,
 .client .cc-life .pill-life,
-.client .cc-life .pill-moved {
+.client .cc-life .pill-moved,
+.client .cc-life .pill-referral {
   width: 84px; box-sizing: border-box; flex: none; text-align: center;
+}
+/* v6.3.45: referral bonus pill (approved sample) — yellow,
+   dark text, same 84px pill column under the 1Month pill.
+   Only rendered on keys with a recorded referral bonus. */
+.pill-referral {
+  background: #FACC15; color: #422006; font-size: 12px;
+  font-weight: 800; padding: 3px 2px; border: 0;
+  border-radius: 12px; white-space: nowrap; cursor: pointer;
+  font-family: inherit; line-height: 1.35;
 }
 /* (9) Show / Hide — ONE solid colour: GOLD #F59E0B, dark text
    #1c1005 (his pick), for both. This rule sits last so it wins
