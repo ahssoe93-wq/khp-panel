@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.44"
+APP_VERSION = "6.3.45"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -997,6 +997,115 @@ def _ensure_v6344_columns(db):
                    "grace_baseline_bytes INTEGER NOT NULL DEFAULT -1")
 
 
+REFERRAL_BONUS_DAYS = 7
+REFERRAL_BONUS_GB = 50
+
+
+def _ensure_v6345_tables(db):
+    """v6.3.45: referral_bonuses — one row per referral reward
+    applied to a referrer's key (invited customer bought, so the
+    referrer key got +7 days +50GB, unlimited times). The row is
+    the proof behind the key-card yellow pill and behind the
+    KEYS TO CHECK exemption: check_key_issues subtracts the
+    recorded totals before judging GB/term, so a 450GB / 37d
+    1-month key with one bonus row never flags, while any excess
+    BEYOND the recorded bonuses still does. event_id is the
+    caller's idempotency key (the invited purchase's stable id):
+    a retried POST with the same event_id returns the recorded
+    bonus instead of applying +7d/+50GB twice. '' = no event id
+    was sent (never deduped). key_name/server_id follow the key
+    across renames (note_key_renamed) and Change Server
+    (note_move), so the pill and the exemption travel with it."""
+    db.execute("""CREATE TABLE IF NOT EXISTS referral_bonuses (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      server_id INTEGER NOT NULL,
+                      key_name TEXT NOT NULL,
+                      days INTEGER NOT NULL DEFAULT 7,
+                      gb INTEGER NOT NULL DEFAULT 50,
+                      invited_name TEXT NOT NULL DEFAULT '',
+                      invited_id TEXT NOT NULL DEFAULT '',
+                      event_id TEXT NOT NULL DEFAULT '',
+                      old_name TEXT NOT NULL DEFAULT '',
+                      new_name TEXT NOT NULL DEFAULT '',
+                      old_expiry INTEGER NOT NULL DEFAULT 0,
+                      new_expiry INTEGER NOT NULL DEFAULT 0,
+                      old_gb REAL NOT NULL DEFAULT 0,
+                      new_gb REAL NOT NULL DEFAULT 0,
+                      applied_by TEXT NOT NULL DEFAULT '',
+                      created_at INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_referral_key "
+               "ON referral_bonuses(server_id, key_name)")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS "
+               "idx_referral_event ON referral_bonuses(event_id) "
+               "WHERE event_id != ''")
+
+
+def referral_summary(rows):
+    """referral_bonuses rows (dicts, newest first) -> the card /
+    API summary {count,total_days,total_gb,records} or None when
+    the key has no bonus (no pill). Records are capped at the
+    latest 20 so a heavy referrer never bloats the key list."""
+    rows = list(rows or [])
+    if not rows:
+        return None
+    return {
+        "count": len(rows),
+        "total_days": sum(int(r.get("days") or 0) for r in rows),
+        "total_gb": sum(int(r.get("gb") or 0) for r in rows),
+        "records": [{
+            "id": r.get("id"),
+            "days": int(r.get("days") or 0),
+            "gb": int(r.get("gb") or 0),
+            "invited_name": r.get("invited_name") or "",
+            "invited_id": r.get("invited_id") or "",
+            "created_at": int(r.get("created_at") or 0),
+            "created_h": (datetime.fromtimestamp(
+                int(r["created_at"]), MM).strftime("%d %b %Y")
+                if r.get("created_at") else ""),
+        } for r in rows[:20]],
+    }
+
+
+def referral_map_for_servers(server_ids):
+    """name -> referral summary for keys on ANY of server_ids
+    (sibling entries of one shared backend: the bonus may have
+    been recorded through the admin entry while the card is read
+    through a reseller entry of the same backend — same key)."""
+    ids = [int(i) for i in (server_ids or []) if i]
+    if not ids:
+        return {}
+    try:
+        db = get_db()
+        _ensure_v6345_tables(db)
+        rows = db.execute(
+            "SELECT * FROM referral_bonuses WHERE server_id IN (%s) "
+            "ORDER BY created_at DESC, id DESC"
+            % ",".join("?" * len(ids)), ids).fetchall()
+    except sqlite3.Error:
+        return {}
+    by_name = {}
+    for r in rows:
+        by_name.setdefault(r["key_name"], []).append(dict(r))
+    return {n: referral_summary(rs) for n, rs in by_name.items()}
+
+
+def referral_totals_map():
+    """(server_id, key_name) -> (total_days, total_gb) for every
+    recorded bonus — one query for the overview KEYS TO CHECK
+    scan, which looks the key up across its backend's entries."""
+    try:
+        db = get_db()
+        _ensure_v6345_tables(db)
+        rows = db.execute(
+            "SELECT server_id, key_name, SUM(days) AS d, "
+            "SUM(gb) AS g FROM referral_bonuses "
+            "GROUP BY server_id, key_name").fetchall()
+    except sqlite3.Error:
+        return {}
+    return {(r["server_id"], r["key_name"]):
+            (int(r["d"] or 0), int(r["g"] or 0)) for r in rows}
+
+
 def _ensure_v6333_tables(db):
     """v6.3.33 bulk Change job state (CREATE TABLE IF NOT EXISTS,
     SQLite 3.31-safe). One row per bulk-move job so progress
@@ -1208,6 +1317,7 @@ def ensure_schema():
             _ensure_v6333_tables(db)
             _ensure_v6339_tables(db)
             _ensure_v6344_columns(db)
+            _ensure_v6345_tables(db)
             db.execute("""CREATE TABLE IF NOT EXISTS key_first_seen (
                               server_id INTEGER NOT NULL,
                               name TEXT NOT NULL,
@@ -2270,6 +2380,7 @@ def init_db():
     _ensure_v6333_tables(db)
     _ensure_v6339_tables(db)
     _ensure_v6344_columns(db)
+    _ensure_v6345_tables(db)
     _seed_telegram_mapping(db)
     db.commit()
     migrate_legacy_admin(db)
@@ -2594,6 +2705,43 @@ def _record_grace_old_deleted(db, grace, now=None):
     return now
 
 
+def _backend_sibling_ids(server_id):
+    """Entry ids sharing server_id's backend (itself included),
+    or [server_id] when the entry is unknown. A key on a shared
+    backend is the SAME key through every entry, so records
+    keyed by (server_id, name) — referral bonuses — must match
+    across siblings, never only the entry they were written
+    through."""
+    try:
+        srv = get_server(server_id)
+        if not srv:
+            return [int(server_id)]
+        ids = backend_entry_ids().get(backend_key(srv)) or []
+        return list(ids) or [int(server_id)]
+    except Exception:  # noqa: BLE001
+        return [int(server_id)]
+
+
+def _referral_follow_rename(server_id, old_name, new_name):
+    """v6.3.45: referral bonus rows follow a key rename (any
+    sibling entry of the backend), so the pill + KEYS TO CHECK
+    exemption stay on the renamed key."""
+    if old_name == new_name:
+        return
+    try:
+        db = get_db()
+        _ensure_v6345_tables(db)
+        ids = _backend_sibling_ids(server_id)
+        db.execute(
+            "UPDATE referral_bonuses SET key_name=? "
+            "WHERE key_name=? AND server_id IN (%s)"
+            % ",".join("?" * len(ids)),
+            [new_name, old_name] + ids)
+        db.commit()
+    except sqlite3.Error:
+        pass
+
+
 def note_key_deleted(server_id, name, remove_sale=False):
     try:
         _add_deleted_tombstone(server_id, name)
@@ -2614,6 +2762,20 @@ def note_key_deleted(server_id, name, remove_sale=False):
     except sqlite3.Error:
         pass
     if remove_sale:
+        # v6.3.45: a manually deleted key's referral bonuses die
+        # with it (a later re-issue of the name starts clean, no
+        # resurrected pill). Grace-old / expired-cleanup deletes
+        # pass remove_sale=False and never touch the rows — the
+        # arrived key's bonuses live on the target entry.
+        try:
+            _ensure_v6345_tables(db)
+            _ids = _backend_sibling_ids(server_id)
+            db.execute(
+                "DELETE FROM referral_bonuses WHERE key_name=? "
+                "AND server_id IN (%s)"
+                % ",".join("?" * len(_ids)), [name] + _ids)
+        except sqlite3.Error:
+            pass
         # v6.2.92 (user order 2026-12-14): deleting a key removes
         # its sales-list entry too — a deleted test key must never
         # stay in the sales list. Only this key's own rows, on this
@@ -2820,6 +2982,8 @@ def note_key_renamed(server_id, old_name, new_name,
     except sqlite3.Error:
         pass
     db.commit()
+    # v6.3.45: referral bonuses follow the rename (sibling-aware).
+    _referral_follow_rename(server_id, old_name, new_name)
 
 
 def note_key_renewed(server_id, name, now=None):
@@ -3486,6 +3650,20 @@ def note_move(key_name, from_server, to_server, moved_by,
          int(carried_used_bytes or 0), int(orig_limit_bytes or 0),
          proto or "", target_name or ""))
     db.commit()
+    # v6.3.45: referral bonuses follow the key to its new server
+    # (and landed name), so the pill + check exemption travel.
+    try:
+        _ensure_v6345_tables(db)
+        _ids = _backend_sibling_ids(from_server["id"])
+        db.execute(
+            "UPDATE referral_bonuses SET server_id=?, key_name=? "
+            "WHERE key_name=? AND server_id IN (%s)"
+            % ",".join("?" * len(_ids)),
+            [to_server["id"], target_name or key_name, key_name]
+            + _ids)
+        db.commit()
+    except sqlite3.Error:
+        pass
 
 
 def move_names(server_id):
@@ -5201,7 +5379,8 @@ def key_name_date(name):
 
 
 def key_warnings(name, created, expiry, used, limit, protocol, gb,
-                 owner, presets=None):
+                 owner, presets=None, referral_days=0,
+                 referral_gb=0):
     """v6.2.99: KEYS TO CHECK — catch CUSTOM keys whose GB and
     term do not match the OWNER's own presets (preset keys do
     not err). Standard days: 1M=30, 2M=60, 3M=90, 4M=120,
@@ -5216,7 +5395,13 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
     flag it: exact tier allows standard-3..standard+5.
     No expiry and no GB limit always flag.
     Term = Yangon calendar-date difference expiry-created;
-    unknown creation cannot be judged (no false flag)."""
+    unknown creation cannot be judged (no false flag).
+    v6.3.45: referral_days / referral_gb are the key's RECORDED
+    referral bonuses (referral_bonuses totals) — they are
+    subtracted before judging, so the excess a bonus explains
+    (450GB / 37d on a 1M 400GB key) never flags, while excess
+    beyond the recorded bonuses still does. No-expiry /
+    no-GB-limit still flag: a bonus never explains those."""
     issues = []
     if not expiry:
         issues.append("No expiry \u2014 never expires")
@@ -5226,7 +5411,12 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
         _gb = gb
         if _gb is None and limit:
             _gb = limit / 1073741824.0
+        # v6.3.45: judge the PRE-bonus terms (see docstring).
+        _ref_days = int(referral_days or 0)
+        _ref_gb = float(referral_gb or 0)
         if _gb:
+            _gb = _gb - _ref_gb
+        if _gb and _gb > 0:
             _proto = protocol if protocol == "vless" else "outline"
             tiers = (presets or get_user_presets(owner)).get(
                 _proto, [])
@@ -5237,20 +5427,28 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
                 _std = int(_tier["months"]) * 30
                 _cd = datetime.fromtimestamp(created, MM).date()
                 _ed = datetime.fromtimestamp(expiry, MM).date()
-                _days = (_ed - _cd).days
+                _days = (_ed - _cd).days - _ref_days
                 _exact = abs(_tier["gb"] - _gb) < 0.5
                 _low = _std - 3 if _exact else _std
                 if _days < _low or _days > _std + 5:
+                    _shown_gb = _gb + _ref_gb
+                    _shown_days = _days + _ref_days
                     issues.append(
-                        "GB %s / %dd \u2014 std %dd (%dM tier)"
-                        % (int(_gb) if float(_gb).is_integer()
-                           else round(_gb, 1),
-                           _days, _std, int(_tier["months"])))
+                        "GB %s / %dd \u2014 std %dd (%dM tier)%s"
+                        % (int(_shown_gb)
+                           if float(_shown_gb).is_integer()
+                           else round(_shown_gb, 1),
+                           _shown_days, _std,
+                           int(_tier["months"]),
+                           (" (referral +%dd \u00b7 %dGB excluded)"
+                            % (_ref_days, int(_ref_gb)))
+                           if (_ref_days or _ref_gb) else ""))
     return issues
 
 
 def check_key_issues(name, created, expiry, used, limit, protocol, gb,
-                     owner, presets=None):
+                     owner, presets=None, referral_days=0,
+                     referral_gb=0):
     """v6.2.99: test/free keys never flag; change keys keep the
     old key's remaining days by design, so GB/term judging
     would misfire — excluded. Every other key is judged by
@@ -5260,7 +5458,9 @@ def check_key_issues(name, created, expiry, used, limit, protocol, gb,
     if is_change_key(name):
         return []
     return key_warnings(name, created, expiry, used, limit, protocol,
-                        gb, owner, presets)
+                        gb, owner, presets,
+                        referral_days=referral_days,
+                        referral_gb=referral_gb)
 
 
 def warnings_owner_for_key(name, entry, issuer=None,
@@ -11363,6 +11563,12 @@ def api_clients(server_id):
         (server_id,)).fetchall()}
     _dont_count = dont_count_map(server_id)
     _display_names = display_name_map(server_id)
+    # v6.3.45: referral bonuses per key (backend siblings — the
+    # bonus may be recorded through another entry of this shared
+    # backend). Only keys WITH a bonus carry the field: the card
+    # shows the yellow +7d pill only for them, never everyone.
+    _referrals = referral_map_for_servers(
+        _all_backend_ids.get(backend_key(server), (server_id,)))
     _clients_out = []
     for c in clients:
         # v6.2.57 (item 4): a moved key's card shows its LIFETIME
@@ -11403,6 +11609,7 @@ def api_clients(server_id):
             if _w_owner not in _presets_by_owner:
                 _presets_by_owner[_w_owner] = get_user_presets(
                     _w_owner)
+            _ref = _referrals.get(c["name"]) or {}
             _pc["warnings"] = check_key_issues(
                 c["name"],
                 warnings_created(
@@ -11412,7 +11619,9 @@ def api_clients(server_id):
                     native=c.get("created_at") or 0),
                 c.get("expiry") or 0, _ca.get("used") or 0,
                 _ca.get("limit") or 0, _proto, _gb,
-                _w_owner, _presets_by_owner[_w_owner])
+                _w_owner, _presets_by_owner[_w_owner],
+                referral_days=_ref.get("total_days") or 0,
+                referral_gb=_ref.get("total_gb") or 0)
         # v6.3.14 items 2+3: exact created time only from real
         # evidence (panel record / audit / Marzban native); a
         # first-sight stamp is never shown as created. 3X-UI
@@ -11423,6 +11632,8 @@ def api_clients(server_id):
             _orig_candidates,
             native=c.get("created_at") or 0) or 0
         _pc["server_type"] = server["type"]
+        if c["name"] in _referrals:
+            _pc["referral"] = _referrals[c["name"]]
         _clients_out.append(_pc)
     # v6.2.62 (item 1): the server page lists ONLY this entry's
     # owner's keys — the Dec 7 two-part attribution (see
@@ -14545,6 +14756,327 @@ def api_edit_key(server_id, name):
     return jsonify(resp)
 
 
+
+_REFERRAL_GB_NAME_RE = re.compile(
+    r"^(.+?)_(\d+)GB_(\d{1,2})_(\d{1,2})_(\d{4})$")
+
+
+def referral_target_name(name, new_date, new_gb):
+    """v6.3.45: the referrer key's name after a referral bonus.
+    A dated name (Name__D_M_YYYY) renames its date part to the
+    new expiry date (KoKo__20_1_2027 -> KoKo__27_1_2027); a
+    Marzban GB-segment name (Name_400GB_20_1_2027, v6.3.12)
+    updates BOTH segments (Name_450GB_27_1_2027); a dateless
+    name stays exactly as it is — no date is invented for it."""
+    m = _REFERRAL_GB_NAME_RE.match(name or "")
+    if m and new_date is not None:
+        gb_part = ("%dGB" % int(round(new_gb))) if new_gb \
+            else "%sGB" % m.group(2)
+        return "%s_%s_%d_%d_%d" % (
+            m.group(1), gb_part, new_date.day, new_date.month,
+            new_date.year)
+    base, named = parse_name_date(name or "")
+    if named is not None and new_date is not None:
+        return "%s__%d_%d_%d" % (base, new_date.day,
+                                 new_date.month, new_date.year)
+    return name
+
+
+def _referral_named_date(expiry_ts, server_type):
+    """The named expiry date a stored expiry encodes: 3X-UI
+    expiryTime is named-date + 1 day 00:00 Myanmar, Marzban
+    expire is named-date 23:59 (see panels._old_date_for_renew).
+    The ACTUAL expiry is the truth a bonus extends — never the
+    name's date, which may already disagree with it."""
+    d = datetime.fromtimestamp(int(expiry_ts), MM).date()
+    return d if server_type == "marzban" else d - timedelta(days=1)
+
+
+@app.route("/api/referral-bonus", methods=["POST"])
+@key_api_auth
+def api_referral_bonus():
+    """v6.3.45: apply ONE referral bonus to a referrer's key —
+    the invited customer bought, so the referrer key gets
+    +7 days and +50GB (unlimited times, one call per invited
+    purchase), recorded in referral_bonuses.
+
+    Auth: the usual key-API callers (key_api_auth) — the panel
+    API token (acts as admin, key APIs only), a per-reseller
+    token / session (own servers only, _owned_server), or the
+    bot token + Telegram headers (mapped actor, own servers).
+    The Sales Bot calls this with the panel API token.
+
+    Body: {"server_id": int, "key_name": str,
+           "invited_name": str (optional),
+           "invited_id": str|int (optional, Telegram id),
+           "event_id": str (RECOMMENDED — the invited
+             purchase's stable id; a retry with the same
+             event_id returns duplicate:true and applies
+             NOTHING again),
+           "days": 7, "gb": 50 (optional; fixed by the panel —
+             any other value is a 400, never silently applied)}
+
+    The key is extended through the existing Edit machinery
+    (edit_merged_client / edit_user: password/UUID and used GB
+    preserved, carried usage recorded, original Created kept)
+    but WITHOUT _apply_edit_terms — a bonus is never a sale:
+    no extension sale, no issuer/price rewrite, no re-dating.
+    A dated name renames to the new date; a dateless name is
+    untouched. A never-expire key keeps no expiry and an
+    unlimited-GB key stays unlimited (applied_days/applied_gb
+    in the reply say what actually landed).
+
+    Reply: {"ok": true, "duplicate": false, "server_id",
+      "old_name", "name", "link", "links"?, "expiry",
+      "expiry_h", "gb" (new intended total), "limit",
+      "bonus": {"id","days","gb","applied_days","applied_gb",
+                "invited_name","invited_id","event_id",
+                "created_at"},
+      "referral": {count,total_days,total_gb,records}}"""
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        server_id = int(data.get("server_id") or 0)
+    except (TypeError, ValueError):
+        server_id = 0
+    key_name = str(data.get("key_name") or "").strip()
+    if not server_id or not key_name:
+        return jsonify({"ok": False,
+                        "error": "server_id and key_name needed"}), 400
+    for field, want in (("days", REFERRAL_BONUS_DAYS),
+                        ("gb", REFERRAL_BONUS_GB)):
+        if data.get(field) is not None:
+            try:
+                got = int(data.get(field))
+            except (TypeError, ValueError):
+                got = None
+            if got != want:
+                return jsonify({
+                    "ok": False,
+                    "error": "referral bonus is fixed at +%dd +%dGB"
+                             % (REFERRAL_BONUS_DAYS,
+                                REFERRAL_BONUS_GB)}), 400
+    invited_name = str(data.get("invited_name") or "").strip()[:200]
+    invited_id = str(data.get("invited_id") or "").strip()[:64]
+    event_id = str(data.get("event_id") or "").strip()[:200]
+    server, err = _owned_server(server_id)
+    if err:
+        return err
+    db = get_db()
+    _ensure_v6345_tables(db)
+    if event_id:
+        prev = db.execute(
+            "SELECT * FROM referral_bonuses WHERE event_id=?",
+            (event_id,)).fetchone()
+        if prev is not None:
+            prev = dict(prev)
+            summary = referral_map_for_servers(
+                _backend_sibling_ids(prev["server_id"])).get(
+                    prev["key_name"])
+            return jsonify({
+                "ok": True, "duplicate": True,
+                "server_id": prev["server_id"],
+                "old_name": prev["old_name"],
+                "name": prev["key_name"],
+                "expiry": prev["new_expiry"],
+                "expiry_h": (datetime.fromtimestamp(
+                    prev["new_expiry"], MM).strftime("%d %b %Y")
+                    if prev["new_expiry"] else "never"),
+                "gb": (int(prev["new_gb"])
+                       if float(prev["new_gb"]).is_integer()
+                       else prev["new_gb"]),
+                "bonus": {
+                    "id": prev["id"], "days": prev["days"],
+                    "gb": prev["gb"],
+                    "invited_name": prev["invited_name"],
+                    "invited_id": prev["invited_id"],
+                    "event_id": prev["event_id"],
+                    "created_at": prev["created_at"]},
+                "referral": summary})
+    try:
+        client = make_client(server)
+        if server["type"] == "xui":
+            old_rec = client.get_merged_client(key_name)
+            if old_rec and not old_rec.get("created_at"):
+                try:
+                    _gc = client.get_client(key_name)
+                    if _gc and _gc.get("created_at"):
+                        old_rec = dict(
+                            old_rec,
+                            created_at=_gc["created_at"])
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            old_rec = client.get_user(key_name)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    if not old_rec:
+        return jsonify({"ok": False,
+                        "error": "key not found: %s" % key_name}), 404
+    old_expiry = int(old_rec.get("expiry") or 0)
+    # Intended GB total BEFORE the bonus: the carried record's
+    # original limit wins (backend limit may be only the
+    # remainder), else live limit + carried-before — the same
+    # maths api_edit_key feeds the Edit machinery.
+    _prev_carried = effective_carried(
+        server_id, key_name,
+        latest_move_for_server(server_id).get(key_name),
+        key_carried_map(server_id)) or {}
+    _carried_before = int(
+        _prev_carried.get("carried_used_bytes") or 0)
+    _used_total = _carried_before + int(old_rec.get("used") or 0)
+    old_intended = int(
+        _prev_carried.get("orig_limit_bytes") or 0) or (
+            int(old_rec.get("limit") or 0) + _carried_before
+            if old_rec.get("limit") else 0)
+    applied_days = REFERRAL_BONUS_DAYS if old_expiry else 0
+    applied_gb = REFERRAL_BONUS_GB if old_intended else 0
+    new_date = None
+    if old_expiry:
+        new_date = _referral_named_date(
+            old_expiry, server["type"]) + timedelta(
+                days=REFERRAL_BONUS_DAYS)
+    new_intended = (old_intended
+                    + REFERRAL_BONUS_GB * 1073741824
+                    if old_intended else 0)
+    new_gb = new_intended / 1073741824.0
+    target_name = referral_target_name(key_name, new_date, new_gb)
+    gb_bytes = new_intended if old_intended else None
+    _captured_created = capture_original_created(
+        server_id, key_name, old_rec, server["type"])
+    # Reserve the event_id BEFORE touching the key: a concurrent
+    # or retried call with the same event_id then sees the row
+    # and applies nothing. If the key edit fails, the
+    # reservation is removed so a genuine retry can apply.
+    now = int(time.time())
+    planned_expiry = old_expiry
+    if new_date is not None:
+        planned_expiry = (marzban_expiry_s(new_date)
+                          if server["type"] == "marzban"
+                          else xui_expiry_ms(new_date) // 1000)
+    try:
+        cur = db.execute(
+            "INSERT INTO referral_bonuses(server_id, key_name, "
+            "days, gb, invited_name, invited_id, event_id, "
+            "old_name, new_name, old_expiry, new_expiry, old_gb, "
+            "new_gb, applied_by, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (server_id, target_name, REFERRAL_BONUS_DAYS,
+             REFERRAL_BONUS_GB, invited_name, invited_id, event_id,
+             key_name, target_name, old_expiry, planned_expiry,
+             old_intended / 1073741824.0, new_gb,
+             current_user().get("username") or "", now))
+        db.commit()
+        bonus_id = cur.lastrowid
+    except sqlite3.IntegrityError:
+        db.rollback()
+        prev = db.execute(
+            "SELECT * FROM referral_bonuses WHERE event_id=?",
+            (event_id,)).fetchone()
+        return jsonify({
+            "ok": True, "duplicate": True,
+            "server_id": prev["server_id"] if prev else server_id,
+            "old_name": prev["old_name"] if prev else key_name,
+            "name": prev["key_name"] if prev else key_name,
+            "bonus": {"id": prev["id"] if prev else None,
+                      "event_id": event_id}}), 200
+    try:
+        if server["type"] == "xui":
+            rec, new_name = client.edit_merged_client(
+                key_name, gb_bytes, new_date, None, None,
+                target_name,
+                carried_before_bytes=_carried_before,
+                intended_limit_bytes=new_intended or None)
+            link, links = _merged_links(client, rec)
+        else:
+            rec, new_name = client.edit_user(
+                key_name, gb_bytes, new_date, None, None,
+                target_name, preserve_used_bytes=_used_total,
+                intended_limit_bytes=new_intended or None)
+            link = client.build_link(rec)
+            links = None
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.execute("DELETE FROM referral_bonuses WHERE id=?",
+                       (bonus_id,))
+            db.commit()
+        except sqlite3.Error:
+            db.rollback()
+        return jsonify({"ok": False, "error": str(exc)[:300]}), 502
+    # Panel-side bookkeeping, sale-neutral: rename carries the
+    # original sale/issuer/price/first-seen exactly as recorded
+    # (carry_first_seen — a bonus never re-dates the key), the
+    # original Created survives, carried usage is recorded.
+    if new_name != key_name:
+        note_key_renamed(server_id, key_name, new_name,
+                         carry_first_seen=True)
+        # A sale staged TODAY under the old name follows the
+        # rename at its ORIGINAL months/price (never re-priced
+        # by the bonus); frozen past days keep their history.
+        try:
+            db.execute(
+                "UPDATE sold_stage SET name=? WHERE server_id=? "
+                "AND name=? AND sale_date=?",
+                (new_name, server_id, key_name,
+                 today_mm_date().isoformat()))
+            db.commit()
+        except sqlite3.Error:
+            db.rollback()
+    record_key_edited_times(server_id, key_name, new_name,
+                            _captured_created)
+    record_edit_carried(server_id, new_name, rec,
+                        gb_bytes is not None)
+    if applied_gb:
+        # A pending-credit referrer: its debt GB follows the
+        # bonus; months/price/owner are untouched.
+        try:
+            db.execute(
+                "UPDATE panel_credits SET gb=gb+? "
+                "WHERE server_id=? AND name=?",
+                (REFERRAL_BONUS_GB, server_id, new_name))
+            db.commit()
+        except sqlite3.Error:
+            db.rollback()
+    # Stamp the reservation with the ACTUAL landed name/expiry.
+    try:
+        db.execute(
+            "UPDATE referral_bonuses SET key_name=?, new_name=?, "
+            "new_expiry=? WHERE id=?",
+            (new_name, new_name, int(rec.get("expiry") or 0),
+             bonus_id))
+        db.commit()
+    except sqlite3.Error:
+        db.rollback()
+    refresh_overview_after_mutation()
+    HEALTH_CACHE.pop(server_id, None)
+    _audit("referral_bonus",
+           "Referral bonus +%dd +%dGB on %s -> %s (invited %s)"
+           % (REFERRAL_BONUS_DAYS, REFERRAL_BONUS_GB, key_name,
+              new_name, invited_name or invited_id or "?"),
+           target=new_name, server_id=server_id)
+    summary = referral_map_for_servers(
+        _backend_sibling_ids(server_id)).get(new_name)
+    resp = {
+        "ok": True, "duplicate": False, "server_id": server_id,
+        "old_name": key_name, "name": new_name, "link": link,
+        "expiry": int(rec.get("expiry") or 0),
+        "expiry_h": (datetime.fromtimestamp(rec["expiry"], MM)
+                     .strftime("%d %b %Y")
+                     if rec.get("expiry") else "never"),
+        "gb": int(new_gb) if float(new_gb).is_integer() else new_gb,
+        "limit": int(rec.get("limit") or 0),
+        "bonus": {
+            "id": bonus_id, "days": REFERRAL_BONUS_DAYS,
+            "gb": REFERRAL_BONUS_GB,
+            "applied_days": applied_days,
+            "applied_gb": applied_gb,
+            "invited_name": invited_name,
+            "invited_id": invited_id, "event_id": event_id,
+            "created_at": now},
+        "referral": summary}
+    if links:
+        resp["links"] = links
+    return jsonify(resp)
+
 def _name_from_fragment(frag):
     """Real key name from a link fragment. v6.2.97 fragments read
     Name_200GB_D_M_YYYY (item 10) — strip the GB segment and
@@ -16044,6 +16576,9 @@ def _compute_overview_payload():
     _check_by_owner = {}
     _check_seen = set()
     _check_presets = {}
+    # v6.3.45: recorded referral bonuses — KEYS TO CHECK judges
+    # the pre-bonus terms (see key_warnings).
+    _referral_totals = referral_totals_map()
     per_server_online = {}
     buckets = {}
     # v6.2.99: reminder collectors — keys expiring exactly
@@ -16563,10 +17098,17 @@ def _compute_overview_payload():
                 if _c_presets is None:
                     _c_presets = get_user_presets(_c_owner)
                     _check_presets[_c_owner] = _c_presets
+                _ref_days = _ref_gb = 0
+                for _sid in same_backend_ids:
+                    _rt = _referral_totals.get((_sid, c["name"]))
+                    if _rt:
+                        _ref_days += _rt[0]
+                        _ref_gb += _rt[1]
                 _issues = check_key_issues(
                     c["name"], _c_created, c.get("expiry") or 0,
                     _ca.get("used") or 0, _ca.get("limit") or 0,
-                    _c_proto, _c_gb, _c_owner, _c_presets)
+                    _c_proto, _c_gb, _c_owner, _c_presets,
+                    referral_days=_ref_days, referral_gb=_ref_gb)
                 if _issues:
                     # v6.3.01: ONE row, in the TRUE owner's bucket
                     # only — no legacy all-visible copies, so a
