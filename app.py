@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.45"
+APP_VERSION = "6.3.47"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -4176,6 +4176,20 @@ def _cleanup_moved_grace(now=None, server_id=None, limit=5):
     deleted names."""
     now = int(now or time.time())
     db = get_db()
+    # v6.3.47: trial keys never keep grace — any trial grace row
+    # left from before this rule is due NOW (fingerprint check
+    # below still protects a reused name).
+    try:
+        for _r in db.execute(
+                "SELECT id, key_name FROM moved_grace "
+                "WHERE grace_done=0 AND delete_at>?", (now,)):
+            if is_trial_key(_r[1]):
+                db.execute(
+                    "UPDATE moved_grace SET delete_at=? WHERE id=?",
+                    (now, _r[0]))
+        db.commit()
+    except sqlite3.Error:
+        pass
     try:
         if server_id is not None:
             rows = db.execute(
@@ -5542,6 +5556,16 @@ def is_test_key(name):
     for tok in _TEST_TOKEN_RE.split(name or ""):
         u = tok.upper()
         if u.startswith("TEST") or u.startswith("TRIAL"):
+            return True
+    return False
+
+
+def is_trial_key(name):
+    """v6.3.47: a TRIAL key only (not TEST) — token starts with
+    TRIAL, same tokenising as is_test_key. Trial Change Server
+    gets NO 24h grace: the old key is deleted at once."""
+    for tok in _TEST_TOKEN_RE.split(name or ""):
+        if tok.upper().startswith("TRIAL"):
             return True
     return False
 
@@ -13088,7 +13112,69 @@ def _delete_created_target(plan):
     plan["created"] = False
 
 
-def _finalize_move(plan, invalidate=True):
+def _delete_trial_old_after_move(plan):
+    """v6.3.47: delete the OLD trial key from the source right
+    after a verified move (no grace). On backend failure, leave
+    a moved_grace row due NOW so the cleanup thread retries
+    with its fingerprint check — never a silent duplicate."""
+    name = plan["name"]
+    server_id = plan["server_id"]
+    db = get_db()
+    try:
+        if plan["source"]["type"] == "xui":
+            plan["sclient"].delete_merged_client(name)
+        else:
+            plan["sclient"].delete_user(name)
+    except Exception as exc:  # noqa: BLE001 - grace-due fallback
+        _now = int(time.time())
+        _row = db.execute(
+            "SELECT 1 FROM panel_keys WHERE server_id=? AND name=?",
+            (server_id, name)).fetchone()
+        if _row:
+            db.execute(
+                "UPDATE panel_keys SET source='moved_grace' "
+                "WHERE server_id=? AND name=?", (server_id, name))
+        db.execute(
+            "INSERT INTO moved_grace(key_name, from_server_id, "
+            "to_server_id, from_country, to_country, "
+            "from_server_name, to_server_name, moved_at, "
+            "delete_at, grace_done, key_fingerprint, "
+            "grace_baseline_bytes) VALUES(?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, 0, ?, ?)",
+            (name, server_id, plan["target_id"],
+             plan["source"].get("country") or "",
+             plan["target"].get("country") or "",
+             plan["source"].get("name") or "",
+             plan["target"].get("name") or "",
+             plan.get("moved_at") or _now, _now,
+             grace_fingerprint(plan["src_password"],
+                               plan["src_uuid"]),
+             int(plan.get("carried_total") or 0)))
+        db.commit()
+        plan["trial_old_deleted"] = False
+        _audit("key_moved_trial_old_delete_failed",
+               "Trial old key %s on %s delete failed, due-now "
+               "grace retry queued: %s"
+               % (name, plan["source"]["name"], str(exc)[:200]),
+               target=name, server_id=server_id, username="panel")
+        return False
+    db.execute("DELETE FROM panel_keys WHERE server_id=? "
+               "AND name=?", (server_id, name))
+    db.execute("DELETE FROM key_carried WHERE server_id=? "
+               "AND name=?", (server_id, name))
+    db.commit()
+    plan["trial_old_deleted"] = True
+    plan["trial_delete_pending"] = False
+    _audit("key_moved_trial_old_deleted",
+           "Trial old key %s deleted from %s at once (no grace; "
+           "now on %s)" % (name, plan["source"]["name"],
+                           plan["target"]["name"]),
+           target=name, server_id=server_id,
+           username=plan.get("me") or "panel")
+    return True
+
+
+def _finalize_move(plan, invalidate=True, defer_trial_delete=False):
     """Finalize ONE verified target key: 24h grace on the source
     (20GB cap), grace/target records, credit row, move record,
     same-day sale re-attribution, audit. Returns the single-move
@@ -13129,66 +13215,79 @@ def _finalize_move(plan, invalidate=True):
     # fingerprint, and the opportunistic cleanup deletes it then.
     _moved_at = int(time.time())
     plan["moved_at"] = _moved_at
-    _delete_at = grace_delete_at(_moved_at)
-    # Cap the OLD grace key at lifetime used + 20 GB (see
-    # grace_cap_plan) while it stays usable for its 24h. The
-    # target key above already holds the full remaining GB.
-    # Best-effort with audit: the move itself has succeeded, so a
-    # cap failure never fails the response — it is logged and
-    # reported in the payload instead.
-    _grace_carried_before = int(
-        (_prev_move or {}).get("carried_used_bytes") or 0)
-    _grace_intended, _grace_backend = grace_cap_plan(
-        _carried_total, _grace_carried_before)
-    _grace_cap_ok = True
-    try:
-        if source["type"] == "xui":
-            sclient.set_gb_merged_client(name, _grace_backend)
-        else:
-            sclient.set_gb_user(name, _grace_backend)
-    except Exception as exc:  # noqa: BLE001 - audit + report
-        _grace_cap_ok = False
-        _audit("key_moved_grace_cap_failed",
-               "Moved old key %s on %s: 20GB grace cap failed: %s"
-               % (name, source["name"], str(exc)[:200]),
-               target=name, server_id=server_id, username="panel")
-    plan["grace_cap_ok"] = _grace_cap_ok
-    if _grace_cap_ok:
-        # Display follows the cap: lifetime used /
-        # (lifetime used at move + 20.0 GB).
-        record_key_carried(server_id, name, _grace_carried_before,
-                           _grace_intended)
+    _is_trial = is_trial_key(name) or is_trial_key(target_name)
+    plan["trial_no_grace"] = _is_trial
     db = get_db()
-    _grace_row = db.execute(
-        "SELECT 1 FROM panel_keys WHERE server_id=? AND name=?",
-        (server_id, name)).fetchone()
-    if _grace_row:
-        db.execute(
-            "UPDATE panel_keys SET source='moved_grace' "
-            "WHERE server_id=? AND name=?", (server_id, name))
+    if _is_trial:
+        # v6.3.47: trial = NO grace. Old key deleted at once
+        # below (bulk defers until every key finalized, so a
+        # bulk rollback can still restore the source).
+        _delete_at = _moved_at
+        _grace_backend = 0
+        _grace_cap_ok = False
+        plan["grace_cap_ok"] = False
+        plan["trial_delete_pending"] = True
     else:
+        _delete_at = grace_delete_at(_moved_at)
+        # Cap the OLD grace key at lifetime used + 20 GB (see
+        # grace_cap_plan) while it stays usable for its 24h. The
+        # target key above already holds the full remaining GB.
+        # Best-effort with audit: the move itself has succeeded, so a
+        # cap failure never fails the response — it is logged and
+        # reported in the payload instead.
+        _grace_carried_before = int(
+            (_prev_move or {}).get("carried_used_bytes") or 0)
+        _grace_intended, _grace_backend = grace_cap_plan(
+            _carried_total, _grace_carried_before)
+        _grace_cap_ok = True
+        try:
+            if source["type"] == "xui":
+                sclient.set_gb_merged_client(name, _grace_backend)
+            else:
+                sclient.set_gb_user(name, _grace_backend)
+        except Exception as exc:  # noqa: BLE001 - audit + report
+            _grace_cap_ok = False
+            _audit("key_moved_grace_cap_failed",
+                   "Moved old key %s on %s: 20GB grace cap failed: %s"
+                   % (name, source["name"], str(exc)[:200]),
+                   target=name, server_id=server_id, username="panel")
+        plan["grace_cap_ok"] = _grace_cap_ok
+        if _grace_cap_ok:
+            # Display follows the cap: lifetime used /
+            # (lifetime used at move + 20.0 GB).
+            record_key_carried(server_id, name, _grace_carried_before,
+                               _grace_intended)
+        db = get_db()
+        _grace_row = db.execute(
+            "SELECT 1 FROM panel_keys WHERE server_id=? AND name=?",
+            (server_id, name)).fetchone()
+        if _grace_row:
+            db.execute(
+                "UPDATE panel_keys SET source='moved_grace' "
+                "WHERE server_id=? AND name=?", (server_id, name))
+        else:
+            db.execute(
+                "INSERT INTO panel_keys(server_id, name, created_at, "
+                "source, issuer, channel, dont_count, actual_price_ks, "
+                "renewed_at) VALUES(?, ?, ?, 'moved_grace', ?, ?, ?, "
+                "?, ?)",
+                (server_id, name, _moved_created, _moved_issuer,
+                 _moved_channel, 1 if _moved_dont_count else 0,
+                 _moved_price, _moved_renewed))
         db.execute(
-            "INSERT INTO panel_keys(server_id, name, created_at, "
-            "source, issuer, channel, dont_count, actual_price_ks, "
-            "renewed_at) VALUES(?, ?, ?, 'moved_grace', ?, ?, ?, "
-            "?, ?)",
-            (server_id, name, _moved_created, _moved_issuer,
-             _moved_channel, 1 if _moved_dont_count else 0,
-             _moved_price, _moved_renewed))
-    db.execute(
-        "INSERT INTO moved_grace(key_name, from_server_id, "
-        "to_server_id, from_country, to_country, from_server_name, "
-        "to_server_name, moved_at, delete_at, grace_done, "
-        "key_fingerprint, grace_baseline_bytes) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-        (name, server_id, target_id,
-         source.get("country") or "", target.get("country") or "",
-         source.get("name") or "", target.get("name") or "",
-         _moved_at, _delete_at,
-         grace_fingerprint(plan["src_password"],
-                           plan["src_uuid"]),
-         int(_carried_total or 0)))
-    db.commit()
+            "INSERT INTO moved_grace(key_name, from_server_id, "
+            "to_server_id, from_country, to_country, from_server_name, "
+            "to_server_name, moved_at, delete_at, grace_done, "
+            "key_fingerprint, grace_baseline_bytes) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            (name, server_id, target_id,
+             source.get("country") or "", target.get("country") or "",
+             source.get("name") or "", target.get("name") or "",
+             _moved_at, _delete_at,
+             grace_fingerprint(plan["src_password"],
+                               plan["src_uuid"]),
+             int(_carried_total or 0)))
+        db.commit()
     # The target row carries EVERYTHING: issuer, channel,
     # Don't-count, recorded price, original created/renewed
     # stamps. source='move' — never a sale, on either server.
@@ -13253,6 +13352,8 @@ def _finalize_move(plan, invalidate=True):
         except sqlite3.Error:
             pass
     _audit("key_moved", "Key %s moved %s -> %s" % (name, source["name"], target["name"]), target=name, server_id=target_id, username=me)
+    if _is_trial and not defer_trial_delete:
+        _delete_trial_old_after_move(plan)
     if invalidate:
         HEALTH_CACHE.pop(server_id, None)
         HEALTH_CACHE.pop(target_id, None)
@@ -13272,14 +13373,19 @@ def _finalize_move(plan, invalidate=True):
             "moved_by": me,
             "moved_at": _moved_at,
             "grace_delete_at": _delete_at,
-            "moved_old": {"to_server_id": target_id,
+            "trial_no_grace": _is_trial,
+            "trial_old_deleted": bool(
+                plan.get("trial_old_deleted")),
+            "moved_old": None if _is_trial else {
+                          "to_server_id": target_id,
                           "to_country":
                               (target.get("country") or "").upper(),
                           "from_server_name": source.get("name"),
                           "to_server_name": target.get("name"),
                           "delete_at": _delete_at,
                           "moved_at": _moved_at},
-            "grace_limit_bytes": GRACE_CAP_BYTES,
+            "grace_limit_bytes": 0 if _is_trial
+            else GRACE_CAP_BYTES,
             "grace_baseline_bytes": int(_carried_total or 0),
             "grace_backend_limit_bytes": _grace_backend,
             "grace_cap_ok": _grace_cap_ok,
@@ -13597,7 +13703,8 @@ def _run_bulk_move_job(job_id):
                              moved=0)
             for plan in plans:
                 current_name = plan["name"]
-                _finalize_move(plan, invalidate=False)
+                _finalize_move(plan, invalidate=False,
+                               defer_trial_delete=True)
                 finalized.append(plan)
                 phase_done = len(finalized)
                 moved_keys.append(
@@ -13607,6 +13714,11 @@ def _run_bulk_move_job(job_id):
                     job_id, phase="finalize",
                     done=len(finalized), moved=len(finalized),
                     moved_names_json=json.dumps(moved_keys))
+            # v6.3.47: all finalized — now delete trial olds
+            # at once (failure queues a due-now grace retry).
+            for plan in plans:
+                if plan.get("trial_delete_pending"):
+                    _delete_trial_old_after_move(plan)
             HEALTH_CACHE.pop(source_id, None)
             HEALTH_CACHE.pop(target_id, None)
             invalidate_overview()
@@ -14842,8 +14954,12 @@ def api_referral_bonus():
     if not server_id or not key_name:
         return jsonify({"ok": False,
                         "error": "server_id and key_name needed"}), 400
-    for field, want in (("days", REFERRAL_BONUS_DAYS),
-                        ("gb", REFERRAL_BONUS_GB)):
+    try: _months=int(data.get("months") or 0)
+    except (TypeError,ValueError): _months=0
+    bonus_days=5*_months if 1<=_months<=6 else bonus_days
+    bonus_gb=50*_months if 1<=_months<=6 else bonus_gb
+    for field, want in (("days", bonus_days),
+                        ("gb", bonus_gb)):
         if data.get(field) is not None:
             try:
                 got = int(data.get(field))
@@ -14853,8 +14969,8 @@ def api_referral_bonus():
                 return jsonify({
                     "ok": False,
                     "error": "referral bonus is fixed at +%dd +%dGB"
-                             % (REFERRAL_BONUS_DAYS,
-                                REFERRAL_BONUS_GB)}), 400
+                             % (bonus_days,
+                                bonus_gb)}), 400
     invited_name = str(data.get("invited_name") or "").strip()[:200]
     invited_id = str(data.get("invited_id") or "").strip()[:64]
     event_id = str(data.get("event_id") or "").strip()[:200]
@@ -14933,15 +15049,15 @@ def api_referral_bonus():
         _prev_carried.get("orig_limit_bytes") or 0) or (
             int(old_rec.get("limit") or 0) + _carried_before
             if old_rec.get("limit") else 0)
-    applied_days = REFERRAL_BONUS_DAYS if old_expiry else 0
-    applied_gb = REFERRAL_BONUS_GB if old_intended else 0
+    applied_days = bonus_days if old_expiry else 0
+    applied_gb = bonus_gb if old_intended else 0
     new_date = None
     if old_expiry:
         new_date = _referral_named_date(
             old_expiry, server["type"]) + timedelta(
-                days=REFERRAL_BONUS_DAYS)
+                days=bonus_days)
     new_intended = (old_intended
-                    + REFERRAL_BONUS_GB * 1073741824
+                    + bonus_gb * 1073741824
                     if old_intended else 0)
     new_gb = new_intended / 1073741824.0
     target_name = referral_target_name(key_name, new_date, new_gb)
@@ -14965,8 +15081,8 @@ def api_referral_bonus():
             "old_name, new_name, old_expiry, new_expiry, old_gb, "
             "new_gb, applied_by, created_at) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (server_id, target_name, REFERRAL_BONUS_DAYS,
-             REFERRAL_BONUS_GB, invited_name, invited_id, event_id,
+            (server_id, target_name, bonus_days,
+             bonus_gb, invited_name, invited_id, event_id,
              key_name, target_name, old_expiry, planned_expiry,
              old_intended / 1073741824.0, new_gb,
              current_user().get("username") or "", now))
@@ -15037,7 +15153,7 @@ def api_referral_bonus():
             db.execute(
                 "UPDATE panel_credits SET gb=gb+? "
                 "WHERE server_id=? AND name=?",
-                (REFERRAL_BONUS_GB, server_id, new_name))
+                (bonus_gb, server_id, new_name))
             db.commit()
         except sqlite3.Error:
             db.rollback()
@@ -15055,7 +15171,7 @@ def api_referral_bonus():
     HEALTH_CACHE.pop(server_id, None)
     _audit("referral_bonus",
            "Referral bonus +%dd +%dGB on %s -> %s (invited %s)"
-           % (REFERRAL_BONUS_DAYS, REFERRAL_BONUS_GB, key_name,
+           % (bonus_days, bonus_gb, key_name,
               new_name, invited_name or invited_id or "?"),
            target=new_name, server_id=server_id)
     summary = referral_map_for_servers(
@@ -15072,8 +15188,8 @@ def api_referral_bonus():
         "gb": int(new_gb) if float(new_gb).is_integer() else new_gb,
         "limit": int(rec.get("limit") or 0),
         "bonus": {
-            "id": bonus_id, "days": REFERRAL_BONUS_DAYS,
-            "gb": REFERRAL_BONUS_GB,
+            "id": bonus_id, "days": bonus_days,
+            "gb": bonus_gb,
             "applied_days": applied_days,
             "applied_gb": applied_gb,
             "invited_name": invited_name,
