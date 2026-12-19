@@ -3879,7 +3879,11 @@ function lifecycleBadgeHtml(c) {
       return '<span class="pill-life ' + cls + '">' + d + 'd-left</span>';
     }
   }
-  var months = monthsForDuration(c.created_at, c.expiry);
+  // v6.3.45: the month pill judges the PRE-bonus term — a 1M
+  // key with referral +7d still reads 1Month, never 2Month.
+  var _refDays = (c.referral && c.referral.total_days) || 0;
+  var months = monthsForDuration(
+    c.created_at, c.expiry ? c.expiry - _refDays * 86400 : c.expiry);
   if (!months) return '';
   var isToday = false;
   if (c.created_at) {
@@ -3891,6 +3895,41 @@ function lifecycleBadgeHtml(c) {
   if (isToday)
     return '<span class="pill-life pill-life-new">New-' + months + 'M</span>';
   return '<span class="pill-life pill-life-plan">' + months + 'Month</span>';
+}
+/* v6.3.45: referral bonus pill — ONLY on keys with a recorded
+   referral bonus (c.referral from /clients), sitting in the
+   pill column directly under the 1Month lifecycle pill, same
+   84px width (approved sample). Label is the TOTAL bonus
+   (+7d \u00b7 50GB, +14d \u00b7 100GB after two). Tap shows who
+   was invited. */
+function referralPillHtml(c) {
+  if (!c || !c.referral || !c.referral.count) return '';
+  var r = c.referral;
+  var n = esc(c.name).replace(/'/g, "\\'");
+  var small = (r.total_days >= 14 || r.total_gb >= 100)
+    ? ' style="font-size:11px"' : '';
+  return '<button type="button" class="pill-referral"' + small + ' ' +
+    'onclick="event.stopPropagation();showReferralDetail(' +
+    c.server_id + ', \'' + n + '\')">+' + (r.total_days || 0) +
+    'd \u00b7 ' + (r.total_gb || 0) + 'GB</button>';
+}
+function showReferralDetail(serverId, name) {
+  var c = (typeof ALL_CLIENTS !== 'undefined' ? ALL_CLIENTS : [])
+    .find(function (x) {
+      return x.server_id === serverId && x.name === name; });
+  if (!c || !c.referral) return;
+  var r = c.referral;
+  var lines = ['Referral Bonus +' + (r.total_days || 0) + 'd \u00b7 ' +
+    (r.total_gb || 0) + 'GB' +
+    (r.count > 1 ? ' (' + r.count + ' referrals)' : '')];
+  (r.records || []).forEach(function (rec) {
+    var who = rec.invited_name || rec.invited_id ||
+      'Invited customer';
+    lines.push('\u2022 ' + who +
+      (rec.created_h ? ' \u2014 ' + rec.created_h : '') +
+      ' (+' + (rec.days || 0) + 'd \u00b7 ' + (rec.gb || 0) + 'GB)');
+  });
+  toast(lines.join('\n'));
 }
 /* v6.2.21 (item 7c): collapse / expand state for server-page key
    cards. v6.2.24 (item 2): cards are COLLAPSED BY DEFAULT — the
@@ -10685,7 +10724,7 @@ function clientCardHtml(c) {
     // Online/Offline carries the same month badge as a normal
     // card (New-6M / 1Month / Nd-left, lifecycleBadgeHtml).
     const lifeHtml = grace ? lifecycleBadgeHtml(c)
-      : lifecycleBadgeHtml(c) +
+      : lifecycleBadgeHtml(c) + referralPillHtml(c) +
         (fromCountryOf(c) ? fromBadgeHtml(c) : movedTagHtml(c));
     const checkHtml = grace ? ''
       : '<input type="checkbox" class="key-check" data-proto="' + proto + '" data-name="' + esc(c.name) + '"' + checked + ' onchange="toggleSelect(this)">';
