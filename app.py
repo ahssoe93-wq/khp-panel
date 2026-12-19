@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.42"
+APP_VERSION = "6.3.43"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -1863,6 +1863,56 @@ def close_db(exc=None):
         db.close()
 
 
+# v6.3.43: per-reseller scoped API tokens. One token per reseller
+# user, stored in meta as api_token:<username> with the mint time in
+# api_token_created:<username> (epoch seconds). The token acts ONLY
+# as that reseller on the key APIs (key_api_auth sets g.api_actor,
+# so current_user()/owner_key()/_owned_server()/list_servers() scope
+# every handler exactly like that reseller's own login — presets,
+# issuer, audit actor and sales attribution are the reseller's,
+# never the admin's). It is never accepted on admin routes
+# (servers/users/settings/backup/token admin): login_required
+# answers a valid reseller token there with 403, backup_auth with
+# 403. The admin panel API token (meta api_token, acts as admin)
+# and the bot token are unchanged. Token values are never logged
+# or audited; only the admin Settings endpoints return one, on
+# demand, to a session admin.
+def _gen_reseller_api_token(db, username):
+    """Mint (or rotate) one reseller's API token. Returns it."""
+    token = secrets.token_urlsafe(32)
+    now = str(int(time.time()))
+    db.execute("INSERT INTO meta(key, value) VALUES(?, ?) "
+               "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               ("api_token:" + username, token))
+    db.execute("INSERT INTO meta(key, value) VALUES(?, ?) "
+               "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               ("api_token_created:" + username, now))
+    db.commit()
+    return token
+
+
+def _migrate_reseller_api_tokens(db):
+    """v6.3.43 one-time migration: mint a token for every existing
+    reseller who has none, then set the done flag so a later admin
+    REVOKE stays revoked across restarts (never silently
+    re-minted). Future resellers get theirs in create_user(). A
+    restored pre-6.3.43 backup has no flag, so it migrates then."""
+    row = db.execute("SELECT value FROM meta WHERE "
+                     "key='reseller_api_tokens_v6343'").fetchone()
+    if row:
+        return
+    for (username,) in db.execute(
+            "SELECT username FROM users WHERE role='reseller'"
+    ).fetchall():
+        have = db.execute("SELECT value FROM meta WHERE key=?",
+                          ("api_token:" + username,)).fetchone()
+        if not have:
+            _gen_reseller_api_token(db, username)
+    db.execute("INSERT OR IGNORE INTO meta(key, value) "
+               "VALUES('reseller_api_tokens_v6343', '1')")
+    db.commit()
+
+
 def init_db():
     db = _connect_db()
     db.execute("""CREATE TABLE IF NOT EXISTS meta (
@@ -2182,6 +2232,11 @@ def init_db():
     if not row:
         db.execute("INSERT INTO meta(key, value) VALUES('bot_token', ?)",
                    (secrets.token_urlsafe(32),))
+    # v6.3.43: per-reseller scoped API tokens — one-time migration
+    # for the resellers who already exist (see
+    # _migrate_reseller_api_tokens; future resellers are minted in
+    # create_user, revokes stay revoked).
+    _migrate_reseller_api_tokens(db)
     # v6.2.74: Telegram -> panel-user mapping. telegram_id is NULL
     # until the bot's first call backfills it (see
     # _resolve_bot_actor); telegram_username is stored lowercase;
@@ -8402,6 +8457,10 @@ def create_user(username, password, role, display_name):
         "display_name, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         (username, h, salt, role, display_name, int(time.time())))
     db.commit()
+    # v6.3.43: a future reseller gets their scoped API token at
+    # once (admin can show/rotate/revoke it in Settings).
+    if role == "reseller":
+        _gen_reseller_api_token(db, username)
 
 
 def set_user_password(username, password):
@@ -8426,6 +8485,11 @@ def delete_user(username):
     db.execute("DELETE FROM user_labels WHERE username=?", (username,))
     db.execute("DELETE FROM user_server_notes WHERE username=?",
                (username,))
+    # v6.3.43: the reseller's API token dies with the account (a
+    # later same-name reseller is minted a fresh one, never the old).
+    db.execute("DELETE FROM meta WHERE key IN (?, ?)",
+               ("api_token:" + username,
+                "api_token_created:" + username))
     db.commit()
 
 
@@ -9175,8 +9239,9 @@ def current_user():
     try:
         as_user = getattr(g, "as_user", None)
         bot = getattr(g, "bot_actor", None)
+        api_actor = getattr(g, "api_actor", None)
     except RuntimeError:
-        as_user = bot = None
+        as_user = bot = api_actor = None
     if as_user:
         # v6.2.97 (item 11): WWW viewing SBH's dashboard read-only
         # (?as=sbh04 on a supported GET) — every owner-scoped read
@@ -9185,6 +9250,13 @@ def current_user():
     if bot:
         return {"username": bot["username"], "role": bot["role"],
                 "display_name": bot["display_name"]}
+    if api_actor:
+        # v6.3.43: a per-reseller API token — identity is that
+        # reseller everywhere downstream (owner_key, _owned_server,
+        # presets, issuer, audit), never the admin default below.
+        return {"username": api_actor["username"],
+                "role": api_actor["role"],
+                "display_name": api_actor["display_name"]}
     return {"username": session.get("username") or "admin",
             "role": session.get("role") or "admin",
             "display_name": session.get("display_name") or "KHP PANEL"}
@@ -9292,7 +9364,10 @@ def login_required(fn):
                 # "not logged in". Any other (or no) credential is
                 # still 401, exactly as before. v6.2.74: a valid
                 # BOT token is out of scope on admin routes too —
-                # same 403, never a session.
+                # same 403, never a session. v6.3.43: a valid
+                # per-reseller API token likewise — key APIs only,
+                # every login_required route (servers/users/
+                # settings/token admin included) is 403 for it.
                 auth = (request.headers.get("Authorization") or "")
                 tok = auth[7:].strip() \
                     if auth.startswith("Bearer ") else ""
@@ -9301,7 +9376,8 @@ def login_required(fn):
                 if tok and ((want
                              and hmac.compare_digest(tok, want))
                             or (want_bot
-                                and hmac.compare_digest(tok, want_bot))):
+                                and hmac.compare_digest(tok, want_bot))
+                            or _reseller_token_actor(tok)):
                     return jsonify({"ok": False,
                                     "error": "admin only"}), 403
                 return jsonify({"ok": False, "error": "login required"}), 401
@@ -9375,12 +9451,38 @@ def _bot_token():
     return meta_get("bot_token") or ""
 
 
+def _reseller_token_actor(token):
+    """v6.3.43: resolve a per-reseller API token to its reseller
+    actor {username, role, display_name}, or None. Every stored
+    reseller token is compared (no early exit on the match), and
+    the user must still exist AS a reseller — a deleted or
+    role-changed account's token is dead even if a meta row
+    somehow remains. The token value is never logged."""
+    if not token:
+        return None
+    matched = None
+    for row in get_db().execute(
+            "SELECT key, value FROM meta "
+            "WHERE substr(key, 1, 10)='api_token:'").fetchall():
+        if row["value"] and hmac.compare_digest(token, row["value"]):
+            matched = row["key"][10:]
+    if not matched:
+        return None
+    user = get_user(matched)
+    if not user or user["role"] != "reseller":
+        return None
+    return {"username": user["username"], "role": "reseller",
+            "display_name": user["display_name"] or user["username"]}
+
+
 def key_api_auth(fn):
-    """v6.2.74: key APIs accept three callers — a logged-in session
+    """v6.2.74: key APIs accept four callers — a logged-in session
     (ANY user — resellers keep working exactly as today, via the
     login_required checks below), the panel API token
     (Authorization: Bearer <token>, acts as the admin — see
-    v6.2.62), OR the dedicated bot token (Bearer <bot token>) plus
+    v6.2.62), a per-reseller API token (v6.3.43, acts only as that
+    reseller via g.api_actor), OR the dedicated bot token (Bearer
+    <bot token>) plus
     the Telegram caller in X-Telegram-User-Id /
     X-Telegram-Username headers. The bot token resolves its actor
     through the panel's OWN telegram_mapping table
@@ -9414,6 +9516,20 @@ def key_api_auth(fn):
         want = _api_token()
         if want and hmac.compare_digest(token, want):
             g.api_token_auth = True
+            return fn(*args, **kwargs)
+        # v6.3.43: a per-reseller API token acts ONLY as that
+        # reseller. g.api_actor makes current_user() the reseller,
+        # so _owned_server/list_servers/owner_key scope every
+        # handler to their own servers and lists, exactly like
+        # their login. Deliberately NOT g.api_token_auth: that flag
+        # is the ADMIN token's, and api_sales_paid_date treats it
+        # as may-mark-any-sale — a reseller token must stay under
+        # the own-sale check there. Admin routes never reach this
+        # decorator; login_required/backup_auth answer 403.
+        actor = _reseller_token_actor(token)
+        if actor is not None:
+            g.api_actor = actor
+            g.reseller_token_auth = True
             return fn(*args, **kwargs)
         want_bot = _bot_token()
         if want_bot and hmac.compare_digest(token, want_bot):
@@ -21400,6 +21516,99 @@ def api_api_token_regenerate():
     token = secrets.token_urlsafe(32)
     meta_set("api_token", token)
     return jsonify({"ok": True, "token": token})
+
+
+# v6.3.43: per-reseller API token admin (Settings > RESELLER API
+# TOKENS). Session admin ONLY on every route — no token of any
+# kind (admin/reseller/bot/backup) can list, show, rotate or
+# revoke a reseller token, and a reseller login gets 403 from
+# require_admin (their Settings page has no token UI at all). The
+# list never carries token values; Show returns one token on
+# demand. Audit records name the reseller, never the value.
+def _reseller_token_row(username):
+    """(user, has_token, created_at) for a reseller username, or
+    (None, False, 0) when no such reseller exists."""
+    user = get_user(username)
+    if not user or user["role"] != "reseller":
+        return None, False, 0
+    has = bool(meta_get("api_token:" + username))
+    try:
+        created = int(meta_get("api_token_created:" + username) or 0)
+    except (TypeError, ValueError):
+        created = 0
+    return user, has, (created if has else 0)
+
+
+@app.route("/api/settings/reseller-api-tokens")
+@login_required
+@require_admin
+def api_reseller_api_tokens():
+    out = []
+    for u in list_users():
+        if u["role"] != "reseller":
+            continue
+        _user, has, created = _reseller_token_row(u["username"])
+        out.append({"username": u["username"],
+                    "display_name": u["display_name"]
+                    or u["username"],
+                    "has_token": has, "created_at": created})
+    return jsonify({"ok": True, "resellers": out})
+
+
+@app.route("/api/settings/reseller-api-tokens/<username>")
+@login_required
+@require_admin
+def api_reseller_api_token_show(username):
+    user, has, created = _reseller_token_row(username)
+    if not user:
+        return jsonify({"ok": False,
+                        "error": "reseller not found"}), 404
+    if not has:
+        return jsonify({"ok": False,
+                        "error": "no token — regenerate to "
+                                 "create one"}), 404
+    return jsonify({"ok": True, "username": username,
+                    "token": meta_get("api_token:" + username),
+                    "created_at": created})
+
+
+@app.route("/api/settings/reseller-api-tokens/<username>/regenerate",
+           methods=["POST"])
+@login_required
+@require_admin
+def api_reseller_api_token_regenerate(username):
+    user, _has, _created = _reseller_token_row(username)
+    if not user:
+        return jsonify({"ok": False,
+                        "error": "reseller not found"}), 404
+    token = _gen_reseller_api_token(get_db(), username)
+    _audit("reseller_api_token_regenerated",
+           "API token regenerated for reseller %s" % username,
+           target=username)
+    _user, _has, created = _reseller_token_row(username)
+    return jsonify({"ok": True, "username": username,
+                    "token": token, "created_at": created})
+
+
+@app.route("/api/settings/reseller-api-tokens/<username>/revoke",
+           methods=["POST"])
+@login_required
+@require_admin
+def api_reseller_api_token_revoke(username):
+    user, _has, _created = _reseller_token_row(username)
+    if not user:
+        return jsonify({"ok": False,
+                        "error": "reseller not found"}), 404
+    db = get_db()
+    db.execute("DELETE FROM meta WHERE key IN (?, ?)",
+               ("api_token:" + username,
+                "api_token_created:" + username))
+    db.commit()
+    _audit("reseller_api_token_revoked",
+           "API token revoked for reseller %s" % username,
+           target=username)
+    return jsonify({"ok": True, "username": username,
+                    "has_token": False})
 
 
 # ---------------------------------------------------------------- telegram bot (v6.2.74)
