@@ -17,6 +17,8 @@
     <button type="button" class="set-menu-btn set-m-backup" onclick="openSettingsSection('backup')">BACKUP AND CLEAN UP <span>›</span></button>
     {# v6.2.74: Telegram Admin Bot — bot token + Telegram user links. #}
     <button type="button" class="set-menu-btn set-m-bot" onclick="openSettingsSection('bot')">TELEGRAM BOT <span>›</span></button>
+    {# v6.3.43: per-reseller scoped API tokens — admin only. #}
+    <button type="button" class="set-menu-btn set-m-restokens" onclick="openSettingsSection('reseller-tokens')">RESELLER API TOKENS <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-import" onclick="openSettingsSection('import')">IMPORT SERVER IN BULK <span>›</span></button>
     <button type="button" class="set-menu-btn set-m-security" onclick="openSettingsSection('security')">SECURITY <span>›</span></button>
     {# v6.2.25 (W4, r) — BEGIN W4 BLOCK: KHP notice.
@@ -168,6 +170,20 @@
     <div style="height:10px"></div>
     <button class="btn block" onclick="addTgMapping()">Add link</button>
     <div class="muted small" id="tg-map-msg" style="margin-top:8px"></div>
+  </div>
+</div>
+
+{# v6.3.43: per-reseller API tokens — each reseller's own token
+   works on the key APIs as that reseller only (their servers,
+   their sales list). Admin only: resellers never see this section
+   or any token. Show/Copy fetches the value on demand; the list
+   itself never carries token values. #}
+<div id="set-sec-reseller-tokens" class="set-sec" style="display:none">
+  <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
+  <h2 class="sec">Reseller API tokens</h2>
+  <div class="card">
+    <p class="muted small">Each reseller has their own API token. It works on the key APIs as that reseller only — their own servers and their own sales list, never another owner's and never admin routes. Keep tokens private. A new token stops the old one at once; Revoke stops it with no replacement.</p>
+    <div id="reseller-tokens-list"><div class="spin">Loading…</div></div>
   </div>
 </div>
 
