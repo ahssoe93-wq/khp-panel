@@ -10089,7 +10089,13 @@ function stampClientCounts() {
   if (ss) ss.textContent = (TOTAL_CLIENTS || ALL_CLIENTS.length) + ' clients';
   const sa = document.getElementById('srv-active');
   if (sa) {
-    const n = ALL_CLIENTS.filter(c => c.status === 'active').length;
+    // v6.3.48: Active No. = bought keys only (trial/test/free/
+    // gift/dont_count excluded; server payload carries is_bought,
+    // name check is the fallback for a cached old payload).
+    const n = ALL_CLIENTS.filter(c => c.status === 'active' &&
+      (typeof c.is_bought === 'boolean' ? c.is_bought
+        : !c.dont_count && !/(^|[^A-Za-z0-9])(TEST|TRIAL)/i.test(c.name || '') &&
+          !/(^|[^A-Za-z0-9])(FREE|GIFT)([^A-Za-z0-9]|$)/i.test(c.name || ''))).length;
     sa.textContent = SHARED_ACTIVE
       ? SHARED_ACTIVE.label + ' = ' + SHARED_ACTIVE.own +
         ' keys / Active ' + SHARED_ACTIVE.total + ' keys'
@@ -13066,7 +13072,7 @@ async function previewCleanup(btn) {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({dry_run: true})});
     out.innerHTML = '<div class="card" style="margin-top:0">Cleanup preview: <b>' + j.would_delete +
-      '</b> key' + (j.would_delete === 1 ? '' : 's') + ' expired 10 days ago or more (checked ' +
+      '</b> key' + (j.would_delete === 1 ? '' : 's') + ' due for cleanup — bought expired 7+ days, others 1+ day, used-up bought kept (checked ' +
       j.checked + ' keys on ' + j.servers + ' servers).</div>';
   } catch (e) {
     out.innerHTML = '<div class="error">Preview failed: ' + esc(e.message) + '</div>';
@@ -13074,7 +13080,7 @@ async function previewCleanup(btn) {
   btn.disabled = false;
 }
 async function runCleanupNow(btn) {
-  if (!confirm('Delete all keys expired 10 days ago or more? A backup is required first.')) return;
+  if (!confirm('Delete expired keys now? Bought: 7+ days past expiry (used-up bought keys are never deleted). Others incl. trial: 1+ day past expiry. A backup is required first.')) return;
   btn.disabled = true;
   const out = document.getElementById('backup-result');
   out.innerHTML = '<div class="spin">Cleanup running in the background…</div>';
