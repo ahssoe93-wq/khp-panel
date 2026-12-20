@@ -11691,10 +11691,12 @@ def api_clients(server_id):
             _pc["referral"] = _referrals[c["name"]]
         # v6.3.48: Active No. counts bought keys only — the card
         # list itself still shows every key (trial included).
-        _pc["is_bought"] = is_bought_key(
-            c["name"], dont_count=bool(
-                dont_count_sids_on_backend(
-                    c["name"], _backend_ids_srv, _dc_owners_srv)))
+        _pc["is_bought"] = bool(
+            c["name"] not in _grace and is_bought_key(
+                c["name"], dont_count=bool(
+                    dont_count_sids_on_backend(
+                        c["name"], _backend_ids_srv,
+                        _dc_owners_srv))))
         _clients_out.append(_pc)
     # v6.2.62 (item 1): the server page lists ONLY this entry's
     # owner's keys — the Dec 7 two-part attribution (see
