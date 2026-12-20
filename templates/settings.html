@@ -112,7 +112,7 @@
   <button type="button" class="btn ghost set-back" onclick="showSettingsMenu()">‹ Back</button>
   <h2 class="sec">Backup &amp; cleanup</h2>
   <div class="card">
-    <p class="muted small">Every night at 03:00 the panel backs up its database on this server, then deletes keys expired 10 days ago or more (only after a good backup). The backup holds everything needed to rebuild the panel: servers, users, presets and the encryption key for the panel passwords. A daily job also copies the latest backup to Google Drive ("KHP Panel Backups").</p>
+    <p class="muted small">Every night at 03:00 the panel backs up its database on this server, then deletes expired keys — bought keys 7 days after expiry (a used-up bought key is never deleted), all other keys incl. trial 1 day after expiry (only after a good backup). The backup holds everything needed to rebuild the panel: servers, users, presets and the encryption key for the panel passwords. A daily job also copies the latest backup to Google Drive ("KHP Panel Backups").</p>
     <div id="backup-status"><div class="spin">Loading…</div></div>
     <div class="row" style="margin-top:12px">
       <button class="btn" onclick="runBackupNow(this)">Back up now</button>
