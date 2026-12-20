@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.48"
+APP_VERSION = "6.3.49"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -5609,6 +5609,28 @@ def is_bought_key(name, dont_count=False):
         return False
     return not (is_test_key(name) or is_free_key(name)
                 or is_gift_key(name))
+
+
+# v6.3.49 (his order 2026-12-21): ONLY these two STH gift
+# servers count ALL active keys in Active No. (trial/gift/
+# dont_count included). Every other server/owner stays
+# bought-only (v6.3.48). Identity = owner + exact server name,
+# so a same-named server under another owner never matches.
+COUNT_ALL_ACTIVE_SERVERS = frozenset({
+    ("sth28", "STH-SG-GIFT"),
+    ("sth28", "STH-JP-GIFT"),
+})
+
+
+def counts_all_active_keys(server):
+    """True only for STH-SG-GIFT / STH-JP-GIFT (owner sth28)."""
+    if not server:
+        return False
+    try:
+        return (server.get("owner"), server.get("name")) \
+            in COUNT_ALL_ACTIVE_SERVERS
+    except AttributeError:
+        return False
 
 
 def check_keys_in_scope(name, created, expiry, limit, gb=None):
@@ -11692,11 +11714,12 @@ def api_clients(server_id):
         # v6.3.48: Active No. counts bought keys only — the card
         # list itself still shows every key (trial included).
         _pc["is_bought"] = bool(
-            c["name"] not in _grace and is_bought_key(
+            c["name"] not in _grace and (counts_all_active_keys(server)
+            or is_bought_key(
                 c["name"], dont_count=bool(
                     dont_count_sids_on_backend(
                         c["name"], _backend_ids_srv,
-                        _dc_owners_srv))))
+                        _dc_owners_srv)))))
         _clients_out.append(_pc)
     # v6.2.62 (item 1): the server page lists ONLY this entry's
     # owner's keys — the Dec 7 two-part attribution (see
@@ -16828,13 +16851,16 @@ def _compute_overview_payload():
     # below is restricted to the caller's visible servers.
     _entries_by_backend = {}
     _entry_by_backend_owner = {}
+    _count_all_backends = set()
     for _r in get_db().execute(
-            "SELECT id, type, base_url, panel_path, owner "
+            "SELECT id, name, type, base_url, panel_path, owner "
             "FROM servers").fetchall():
         _bk0 = backend_key(dict(_r))
         _entries_by_backend.setdefault(_bk0, []).append(_r["id"])
         _entry_by_backend_owner.setdefault(
             (_bk0, _r["owner"]), _r["id"])
+        if counts_all_active_keys(dict(_r)):
+            _count_all_backends.add(_bk0)
     per_server_active = {}
     for _bk0, (_cl0, _on0, _ok0) in scan_results.items():
         if _ok0:
@@ -17128,7 +17154,8 @@ def _compute_overview_payload():
                     dont_count_sids_on_backend(
                         c["name"], all_backend_ids.get(_bk, ()),
                         dc_owners)))
-            if _bought and enable and (not exp or exp > now) and \
+            # v6.3.49: STH gift servers count every active key.
+            if (_bought or _bk in _count_all_backends) and enable and (not exp or exp > now) and \
                     (not limit or used < limit):
                 active += 1
                 _ost["active"] += 1
