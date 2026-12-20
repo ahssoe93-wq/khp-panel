@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.47"
+APP_VERSION = "6.3.48"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -5583,6 +5583,32 @@ def is_free_key(name):
         if tok.upper() == "FREE":
             return True
     return False
+
+
+def is_gift_key(name):
+    """v6.3.48: a customer-gift key — token exactly 'GIFT'
+    (KHP_GIFT_Dec30End_SG). A customer name merely containing
+    the letters (GiftAung) is one token and does not match."""
+    if not name:
+        return False
+    return any(tok.upper() == "GIFT"
+               for tok in _TEST_TOKEN_RE.split(name))
+
+
+def is_bought_key(name, dont_count=False):
+    """v6.3.48 (his order 2026-12-21): an အဝယ်ကီး (bought key).
+    Bought = NOT trial/test, NOT free/app, NOT gift, and NOT
+    ticked "Don't count this key as a sale" (trial/gift/free-bot/
+    personal keys are all issued dont_count). A credit key and a
+    *change key ARE bought — the customer bought, the money or
+    the server is what differs. An old native key with no panel
+    row and a normal name is bought, like the sales rule.
+    Drives every Active No. (bought only, whole panel) and the
+    expiry-cleanup waits (bought 7 days, others 1 day)."""
+    if dont_count:
+        return False
+    return not (is_test_key(name) or is_free_key(name)
+                or is_gift_key(name))
 
 
 def check_keys_in_scope(name, created, expiry, limit, gb=None):
@@ -11586,6 +11612,11 @@ def api_clients(server_id):
         "SELECT name FROM panel_credits WHERE server_id=?",
         (server_id,)).fetchall()}
     _dont_count = dont_count_map(server_id)
+    # v6.3.48: bought flag reads dont_count backend-wide (the flag
+    # may sit on a sibling entry of this shared backend).
+    _dc_owners_srv = dont_count_owners()
+    _backend_ids_srv = _all_backend_ids.get(
+        backend_key(server), (server_id,))
     _display_names = display_name_map(server_id)
     # v6.3.45: referral bonuses per key (backend siblings — the
     # bonus may be recorded through another entry of this shared
@@ -11658,6 +11689,12 @@ def api_clients(server_id):
         _pc["server_type"] = server["type"]
         if c["name"] in _referrals:
             _pc["referral"] = _referrals[c["name"]]
+        # v6.3.48: Active No. counts bought keys only — the card
+        # list itself still shows every key (trial included).
+        _pc["is_bought"] = is_bought_key(
+            c["name"], dont_count=bool(
+                dont_count_sids_on_backend(
+                    c["name"], _backend_ids_srv, _dc_owners_srv)))
         _clients_out.append(_pc)
     # v6.2.62 (item 1): the server page lists ONLY this entry's
     # owner's keys — the Dec 7 two-part attribution (see
@@ -11696,6 +11733,8 @@ def api_clients(server_id):
     # v6.3.26: shared backend header — this entry owner's
     # ACTIVE keys / total ACTIVE keys on the backend
     # (e.g. WWW = 10 keys / Active 33 keys on WWW+SBH-JP2).
+    # v6.3.48: bought keys only, both numbers (his order:
+    # any server's Active No. shows အဝယ်ကီး only).
     _owners_here = _backend_owners.get(backend_key(server)) or set()
     _shared_active = None
     if len(_owners_here) > 1:
@@ -11703,9 +11742,11 @@ def api_clients(server_id):
             "label": _notice_short_label(_entry_owner),
             "own": sum(1 for _pc in _clients_out
                        if _pc.get("owner") == _entry_owner
-                       and _pc.get("status") == "active"),
+                       and _pc.get("status") == "active"
+                       and _pc.get("is_bought")),
             "total": sum(1 for _pc in _clients_out
-                         if _pc.get("status") == "active")}
+                         if _pc.get("status") == "active"
+                         and _pc.get("is_bought"))}
     _payload = {"ok": True, "server": server["name"],
                 "vless": vless_info,
                 "owner": _entry_owner,
@@ -17076,7 +17117,16 @@ def _compute_overview_payload():
                     {"expired_reason": (
                         "date" if exp and exp <= now else "gb")})
                 continue
-            if enable and (not exp or exp > now) and \
+            # v6.3.48 (his order 2026-12-21): every Active No.
+            # counts BOUGHT keys only — trial/test/free/gift and
+            # dont_count keys never raise it, on any server, for
+            # any owner. Total/online/expired lists are unchanged.
+            _bought = is_bought_key(
+                c["name"], dont_count=bool(
+                    dont_count_sids_on_backend(
+                        c["name"], all_backend_ids.get(_bk, ()),
+                        dc_owners)))
+            if _bought and enable and (not exp or exp > now) and \
                     (not limit or used < limit):
                 active += 1
                 _ost["active"] += 1
@@ -21839,7 +21889,7 @@ def api_import_servers():
 
 # ---------------------------------------------------------------- v6.2.0 backup & cleanup
 # #4 (user picked 2026-11-28, ordered 2026-11-29): every night the
-# panel backs itself up, then deletes keys expired >=10 days.
+# panel backs itself up, then deletes expired keys (waits below).
 #
 # How it runs: the VPS cron (install.sh) runs backup_cli.py at 03:00
 # Myanmar time — create a backup, then (ONLY if the backup succeeded)
@@ -21856,7 +21906,8 @@ def api_import_servers():
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 BACKUP_KEEP = 7
 BACKUP_NAME_RE = re.compile(r"^khp-panel-backup-\d{8}-\d{6}\.zip$")
-CLEANUP_MIN_DAYS = 10  # v6.3.32: his order — Exp key auto-delete after 10 days
+CLEANUP_BOUGHT_DAYS = 7   # v6.3.48: bought key — delete 7 days after expiry
+CLEANUP_OTHER_DAYS = 1    # v6.3.48: non-bought (trial incl.) — 1 day after expiry
 CLEANUP_BACKUP_MAX_AGE = 26 * 3600  # cleanup needs a good backup <26h old
 
 # v6.2.25 (item p): in-panel update — the installer one-liner the
@@ -22043,18 +22094,26 @@ def backup_status():
     }
 
 
-def select_cleanup_candidates(clients, now=None):
-    """v6.2.0 (pure — unit-tested): from one server's merged client
-    list, the keys the nightly cleanup may delete: date-expired 10
-    days ago or more. NEVER: active keys, keys with no expiry
-    (unlimited), keys expired <10 days, or keys that only hit their
-    GB limit while the expiry date is still in the future — only the
-    DATE decides. Returns (candidates, stats)."""
+def select_cleanup_candidates(clients, now=None, bought_names=None):
+    """v6.3.48 (pure — unit-tested; his order 2026-12-21): from one
+    backend's merged client list, the keys the nightly cleanup
+    may delete, ALL servers / ALL owners:
+    - BOUGHT key: delete once expiry is 7 days past or more.
+      A used-up bought key (used >= limit) is NEVER deleted,
+      even past that wait.
+    - NON-BOUGHT key (trial/test/free/gift/dont_count): delete
+      once expiry is 1 day past or more, used-up included.
+    NEVER: a key whose expiry date is still in the future (used-up
+    alone deletes nothing, bought or not), or no-expiry keys.
+    bought_names: names proven bought on this backend (the caller
+    resolves dont_count backend-wide); None = judge by name only.
+    Returns (candidates, stats)."""
     now = now or time.time()
-    cutoff = now - CLEANUP_MIN_DAYS * 86400
+    bought_cutoff = now - CLEANUP_BOUGHT_DAYS * 86400
+    other_cutoff = now - CLEANUP_OTHER_DAYS * 86400
     cands = []
     stats = {"active": 0, "no_expiry": 0, "expired_recent": 0,
-             "gb_only": 0}
+             "gb_only": 0, "bought_used_up_kept": 0}
     for c in clients:
         exp = c.get("expiry") or 0
         if not exp:
@@ -22066,15 +22125,23 @@ def select_cleanup_candidates(clients, now=None):
             else:
                 stats["active"] += 1
             continue
-        if exp > cutoff:
-            # expired within the last 10 days — kept. Exactly
-            # 10 days ago (exp == cutoff) IS deleted (v6.3.32).
+        if bought_names is not None:
+            bought = c.get("name") in bought_names
+        else:
+            bought = is_bought_key(c.get("name"))
+        if bought:
+            if c.get("limit") and (c.get("used") or 0) >= c["limit"]:
+                # Used-up bought key: never auto-delete.
+                stats["bought_used_up_kept"] += 1
+                continue
+            if exp > bought_cutoff:
+                stats["expired_recent"] += 1
+                continue
+        elif exp > other_cutoff:
             stats["expired_recent"] += 1
             continue
-        # exp <= cutoff: date-expired 10 days ago or more.
         cands.append(c)
     return cands, stats
-
 
 def _all_servers_admin():
     """All servers, Super Admin scope (no per-user filter — the
@@ -22109,7 +22176,8 @@ def _release_cleanup_lock():
 
 
 def run_cleanup(dry_run=False):
-    """v6.2.0: scan ALL servers, delete keys date-expired >=10 days.
+    """v6.2.0: scan ALL servers, delete expired keys (v6.3.48
+    waits: bought 7 days, non-bought 1 day, used-up bought never).
     Runs ONLY after a good backup <26h old (dry runs skip the gate —
     they delete nothing). Each deletion uses the SAME delete path as
     the UI (delete_merged_client / delete_user, which verify the key
@@ -22131,6 +22199,33 @@ def run_cleanup(dry_run=False):
     try:
         servers = _all_servers_admin()
         run_at = int(now)
+        # v6.3.48: one scan per BACKEND (shared entries point at
+        # the same keys — scanning every entry tried to delete
+        # each shared key once per entry), bought judged with
+        # dont_count resolved backend-wide, and a moved-old grace
+        # key is left to the grace path (24h), never this cleanup.
+        _dc_owners = dont_count_owners()
+        _backend_ids = backend_entry_ids()
+        _by_id = {sv["id"]: sv for sv in servers}
+        _grace_names = {}
+        try:
+            for _gr in get_db().execute(
+                    "SELECT key_name, from_server_id FROM "
+                    "moved_grace WHERE grace_done=0"):
+                _gsv = _by_id.get(_gr[1])
+                if _gsv:
+                    _grace_names.setdefault(
+                        backend_key(_gsv), set()).add(_gr[0])
+        except sqlite3.Error:
+            pass
+        _seen_backends = set()
+        _scan_servers = []
+        for _sv in servers:
+            _bk = backend_key(_sv)
+            if _bk in _seen_backends:
+                continue
+            _seen_backends.add(_bk)
+            _scan_servers.append(_sv)
 
         def scan(full):
             try:
@@ -22139,7 +22234,7 @@ def run_cleanup(dry_run=False):
                 return full, None
 
         with ThreadPoolExecutor(max_workers=10) as pool:
-            scans = list(pool.map(scan, servers))
+            scans = list(pool.map(scan, _scan_servers))
         checked = deleted = failed = 0
         log_rows = []
         deleted_keys = []
@@ -22147,7 +22242,19 @@ def run_cleanup(dry_run=False):
             if clients is None:
                 continue  # server down — skipped, never deleted from
             checked += len(clients)
-            cands, _stats = select_cleanup_candidates(clients, now)
+            _bk = backend_key(full)
+            _bought_names = {
+                c["name"] for c in clients
+                if is_bought_key(
+                    c["name"], dont_count=bool(
+                        dont_count_sids_on_backend(
+                            c["name"],
+                            _backend_ids.get(_bk, (full["id"],)),
+                            _dc_owners)))}
+            cands, _stats = select_cleanup_candidates(
+                [c for c in clients
+                 if c["name"] not in _grace_names.get(_bk, ())],
+                now, bought_names=_bought_names)
             for c in cands:
                 name = c["name"]
                 exp = c.get("expiry") or 0
@@ -22162,8 +22269,13 @@ def run_cleanup(dry_run=False):
                         client.delete_merged_client(name)
                     else:
                         client.delete_user(name)
-                    note_key_deleted(full["id"], name)
-                    HEALTH_CACHE.pop(full["id"], None)
+                    # v6.3.48: the key is gone from the whole
+                    # backend — drop its panel rows on every
+                    # entry of that backend, not just this one.
+                    for _sid in _backend_ids.get(
+                            _bk, (full["id"],)):
+                        note_key_deleted(_sid, name)
+                        HEALTH_CACHE.pop(_sid, None)
                     status, detail = "deleted", ""
                     deleted += 1
                     deleted_keys.append(
