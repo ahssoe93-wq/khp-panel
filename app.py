@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.49"
+APP_VERSION = "6.3.50"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -16492,7 +16492,7 @@ def _reminder_dedupe(rows_in):
 
 def _reminder_bucket(rem, date_iso, tomorrow_iso, past_dates=()):
     """v6.2.99: one scope's reminder payload — today's rows
-    (expiring today+1), tomorrow preview count (today+2), and
+    (expiring today), tomorrow preview count (today+1), and
     the previous 5 days' reminder groups (expired keys kept
     while still on the server), newest first."""
     rem = rem or {"rows": [], "tomorrow": 0, "past": {}}
@@ -16770,21 +16770,18 @@ def _compute_overview_payload():
     _referral_totals = referral_totals_map()
     per_server_online = {}
     buckets = {}
-    # v6.2.99: reminder collectors — keys expiring exactly
-    # Yangon today+1 (today's reminder list), count for
-    # today+2 (tomorrow preview), plus the previous 5 days'
-    # reminder groups: reminder day D covered expiry D+1, so
-    # past group dates are today-1..today-5 with expiry
-    # today..today-4. Expired keys stay listed while still
-    # on the server (forgotten-reminder review).
+    # v6.3.50 (his order 2026-12-22): reminder list = keys
+    # expiring TODAY tonight 23:59 (last usable day = today),
+    # shown from this morning so customers are reminded on
+    # the expiry day itself. Tomorrow preview = today+1.
+    # Past groups = previous 5 expiry days. Whole panel,
+    # all owners (collection below is per-owner bucketed).
     _rem_today = today_mm_date()
-    _rem_date = (_rem_today + timedelta(days=1)).isoformat()
-    _rem_tomorrow = (_rem_today + timedelta(days=2)).isoformat()
+    _rem_date = _rem_today.isoformat()
+    _rem_tomorrow = (_rem_today + timedelta(days=1)).isoformat()
     _rem_past_dates = [(_rem_today - timedelta(days=_i)).isoformat()
                        for _i in range(1, 6)]
-    _rem_past_expiry = {
-        (_rem_today + timedelta(days=1 - _i)).isoformat():
-        _rem_past_dates[_i - 1] for _i in range(1, 6)}
+    _rem_past_expiry = {_d: _d for _d in _rem_past_dates}
     _rem_by_owner = {}
     _rem_total = {"rows": [], "tomorrow": 0, "past": {}}
     # v6.2.77: legacy backends (shared-sold before TH157-
