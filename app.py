@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.50"
+APP_VERSION = "6.3.51"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -17091,7 +17091,11 @@ def _compute_overview_payload():
             # v6.2.99: reminder collection runs BEFORE the
             # expired continue — past-5-days groups keep
             # expired keys while they still sit on the server.
-            if exp:
+            # v6.3.51 (his order 2026-12-22): Trial keys never
+            # enter REMINDER (today / past-5 / tomorrow count),
+            # whole panel, all owners — trial expiry reminders
+            # are the Sales Bot's job, not the Panel's.
+            if exp and not is_trial_key(c["name"]):
                 # v6.3.14 item 14: REMINDER date = last usable day.
                 # Panel 3X-UI expiry is named+1 00:00, old native
                 # 3X-UI calendar date expires end of previous day,
