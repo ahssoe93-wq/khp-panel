@@ -1027,8 +1027,16 @@ class XuiClient:
 
     def _merged_sides(self, email):
         """(has_outline, has_vless) for one email — which underlying
-        records a dual action must touch."""
+        records a dual action must touch.
+        v6.3.52: a cache miss re-checks LIVE (refresh=True) before
+        declaring not-found. The 60s inbounds cache is per worker
+        process, so a rename done by another worker leaves this
+        worker holding the OLD name — the bot's GB-restore edit
+        right after a renew rename then failed 'client not found'
+        under the new name (live 2026-12-22 ZayYam)."""
         cur = self.get_merged_client(email)
+        if not cur:
+            cur = self.get_merged_client(email, refresh=True)
         if not cur:
             raise PanelError("client not found: %s" % email)
         return cur, bool(cur.get("outline")), bool(cur.get("vless"))
