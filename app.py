@@ -69,7 +69,7 @@ SECRET_KEY_PATH = os.path.join(BASE_DIR, "secret.key")
 # service-worker's cache name (the /sw.js route renders sw.js as a
 # Jinja template with this value). Bump it here on every version;
 # never hardcode a version string anywhere else.
-APP_VERSION = "6.3.51"
+APP_VERSION = "6.3.53"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -916,7 +916,20 @@ def _ensure_v6296_tables(db):
                       price_ks INTEGER NOT NULL DEFAULT 0,
                       protocol TEXT NOT NULL DEFAULT '',
                       gb REAL,
-                      created_at INTEGER NOT NULL)""")
+                      created_at INTEGER NOT NULL,
+                      prev_expiry INTEGER NOT NULL DEFAULT 0)""")
+    # v6.3.53: extension_sales.prev_expiry — the expiry BEFORE the
+    # extension (additive only, SQLite 3.31-safe). KEYS TO CHECK
+    # judges a renewed key on its latest paid segment
+    # (expiry - prev_expiry), never expiry - original Created.
+    _ext_cols = [r[1] for r in
+                 db.execute("PRAGMA table_info(extension_sales)")]
+    if _ext_cols and "prev_expiry" not in _ext_cols:
+        db.execute("ALTER TABLE extension_sales ADD COLUMN "
+                   "prev_expiry INTEGER NOT NULL DEFAULT 0")
+    if [r[1] for r in db.execute("PRAGMA table_info(audit_log)")]:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_audit_target "
+                   "ON audit_log(target, created_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_ext_sale_date "
                "ON extension_sales(sale_date, owner)")
     db.execute("""CREATE TABLE IF NOT EXISTS key_carried (
@@ -5394,7 +5407,7 @@ def key_name_date(name):
 
 def key_warnings(name, created, expiry, used, limit, protocol, gb,
                  owner, presets=None, referral_days=0,
-                 referral_gb=0):
+                 referral_gb=0, extension=None):
     """v6.2.99: KEYS TO CHECK — catch CUSTOM keys whose GB and
     term do not match the OWNER's own presets (preset keys do
     not err). Standard days: 1M=30, 2M=60, 3M=90, 4M=120,
@@ -5415,13 +5428,26 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
     subtracted before judging, so the excess a bonus explains
     (450GB / 37d on a 1M 400GB key) never flags, while excess
     beyond the recorded bonuses still does. No-expiry /
-    no-GB-limit still flag: a bonus never explains those."""
+    no-GB-limit still flag: a bonus never explains those.
+    v6.3.53 (user order 2026-12-22): a RENEWED key is judged on
+    its LATEST PAID SEGMENT, not expiry - original Created (an
+    Oct key renewed 22 Dec for 3M read 151d vs std 90d and
+    false-flagged). extension = {months, prev_expiry,
+    updated_at} evidence from extension_sales / audit /
+    renewed_at (see latest_extension_map). Segment days, in
+    order: expiry - prev_expiry (exact, early-renewal stacking
+    included); else months*30 (the paid segment length, legacy
+    rows with no prev_expiry); else expiry - updated_at (the
+    Update/renewal date, renewed_at-only evidence). The GB tier
+    is still judged against current GB, so a 2M-paid key
+    carrying 1500GB (3M tier) still flags. No extension
+    evidence: the true-created rule above, unchanged."""
     issues = []
     if not expiry:
         issues.append("No expiry \u2014 never expires")
     if not limit and not gb:
         issues.append("No GB limit \u2014 unlimited")
-    if created and expiry:
+    if expiry and (created or extension):
         _gb = gb
         if _gb is None and limit:
             _gb = limit / 1073741824.0
@@ -5439,9 +5465,26 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
                     tiers,
                     key=lambda t: (abs(t["gb"] - _gb), -t["gb"]))
                 _std = int(_tier["months"]) * 30
-                _cd = datetime.fromtimestamp(created, MM).date()
                 _ed = datetime.fromtimestamp(expiry, MM).date()
-                _days = (_ed - _cd).days - _ref_days
+                _ext = extension or {}
+                _prev = int(_ext.get("prev_expiry") or 0)
+                _ext_months = int(_ext.get("months") or 0)
+                _upd = int(_ext.get("updated_at") or 0)
+                if _prev and expiry > _prev:
+                    _days = (_ed - datetime.fromtimestamp(
+                        _prev, MM).date()).days - _ref_days
+                elif _ext_months:
+                    _days = _ext_months * 30 - _ref_days
+                elif _upd and expiry > _upd:
+                    _days = (_ed - datetime.fromtimestamp(
+                        _upd, MM).date()).days - _ref_days
+                elif created:
+                    _cd = datetime.fromtimestamp(created, MM).date()
+                    _days = (_ed - _cd).days - _ref_days
+                else:
+                    _days = None
+                if _days is None:
+                    return issues
                 _exact = abs(_tier["gb"] - _gb) < 0.5
                 _low = _std - 3 if _exact else _std
                 if _days < _low or _days > _std + 5:
@@ -5462,7 +5505,7 @@ def key_warnings(name, created, expiry, used, limit, protocol, gb,
 
 def check_key_issues(name, created, expiry, used, limit, protocol, gb,
                      owner, presets=None, referral_days=0,
-                     referral_gb=0):
+                     referral_gb=0, extension=None):
     """v6.2.99: test/free keys never flag; change keys keep the
     old key's remaining days by design, so GB/term judging
     would misfire — excluded. Every other key is judged by
@@ -5474,7 +5517,65 @@ def check_key_issues(name, created, expiry, used, limit, protocol, gb,
     return key_warnings(name, created, expiry, used, limit, protocol,
                         gb, owner, presets,
                         referral_days=referral_days,
-                        referral_gb=referral_gb)
+                        referral_gb=referral_gb,
+                        extension=extension)
+
+
+def latest_extension_map(server_ids):
+    """v6.3.53: name -> latest extension evidence
+    {months, prev_expiry, updated_at} across the given entries
+    (shared-backend siblings: the extension row may sit on
+    another entry of the same backend). Latest extension_sales
+    row per name wins. Legacy rows (prev_expiry=0, pre-v6.3.53)
+    recover prev_expiry from the audit old name
+    ("Key X__22_12_2026 edited -> X__22_3_2027": the old named
+    date is the pre-extension expiry date). No row = no
+    extension evidence = true-created judging, unchanged."""
+    ids = [int(i) for i in (server_ids or ()) if i]
+    if not ids:
+        return {}
+    db = get_db()
+    cols = [r[1] for r in db.execute(
+        "PRAGMA table_info(extension_sales)")]
+    if not cols:
+        return {}
+    _prev_col = ("COALESCE(prev_expiry, 0)" if "prev_expiry" in cols
+                 else "0")
+    ph = ",".join("?" for _ in ids)
+    out = {}
+    for r in db.execute(
+            "SELECT name, months, created_at, %s AS prev_expiry "
+            "FROM extension_sales WHERE server_id IN (%s) "
+            "ORDER BY created_at, id" % (_prev_col, ph),
+            ids).fetchall():
+        out[r["name"]] = {
+            "months": int(r["months"] or 0),
+            "prev_expiry": int(r["prev_expiry"] or 0),
+            "updated_at": int(r["created_at"] or 0)}
+    lacking = [n for n, v in out.items() if not v["prev_expiry"]]
+    if lacking and [r[1] for r in db.execute(
+            "PRAGMA table_info(audit_log)")]:
+        ph2 = ",".join("?" for _ in lacking)
+        for r in db.execute(
+                "SELECT target, detail FROM audit_log "
+                "WHERE action='key_edited' AND target IN (%s) "
+                "ORDER BY created_at, id" % ph2,
+                lacking).fetchall():
+            m = re.search(r"Key (\S+) edited -> ", r["detail"] or "")
+            if not m:
+                continue
+            _old_date = parse_name_date(m.group(1))[1]
+            _new_date = parse_name_date(r["target"])[1]
+            # A later same-name edit (GB reset / re-save) audits
+            # "Key X edited -> X" — its old date IS the current
+            # expiry, never the pre-extension one. Only an old
+            # date BEFORE the current named date counts.
+            if _old_date is not None and (
+                    _new_date is None or _old_date < _new_date):
+                out[r["target"]]["prev_expiry"] = int(datetime(
+                    _old_date.year, _old_date.month, _old_date.day,
+                    12, tzinfo=MM).timestamp())
+    return out
 
 
 def warnings_owner_for_key(name, entry, issuer=None,
@@ -11646,6 +11747,10 @@ def api_clients(server_id):
     # shows the yellow +7d pill only for them, never everyone.
     _referrals = referral_map_for_servers(
         _all_backend_ids.get(backend_key(server), (server_id,)))
+    # v6.3.53: latest extension evidence per key (backend
+    # siblings) — renewed keys judge on the paid segment.
+    _extensions = latest_extension_map(
+        _all_backend_ids.get(backend_key(server), (server_id,)))
     _clients_out = []
     for c in clients:
         # v6.2.57 (item 4): a moved key's card shows its LIFETIME
@@ -11687,6 +11792,11 @@ def api_clients(server_id):
                 _presets_by_owner[_w_owner] = get_user_presets(
                     _w_owner)
             _ref = _referrals.get(c["name"]) or {}
+            _ext = _extensions.get(c["name"])
+            if not _ext:
+                _renewed = (meta.get(c["name"]) or (0, "", 0))[2]
+                if _renewed:
+                    _ext = {"updated_at": int(_renewed)}
             _pc["warnings"] = check_key_issues(
                 c["name"],
                 warnings_created(
@@ -11698,7 +11808,8 @@ def api_clients(server_id):
                 _ca.get("limit") or 0, _proto, _gb,
                 _w_owner, _presets_by_owner[_w_owner],
                 referral_days=_ref.get("total_days") or 0,
-                referral_gb=_ref.get("total_gb") or 0)
+                referral_gb=_ref.get("total_gb") or 0,
+                extension=_ext)
         # v6.3.14 items 2+3: exact created time only from real
         # evidence (panel record / audit / Marzban native); a
         # first-sight stamp is never shown as created. 3X-UI
@@ -12323,6 +12434,7 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
                       final_gb, final_expiry_ts, terms_changed=True,
                       dont_count_param=None, channel_param=None,
                       extension_months=0, old_months=None,
+                      prev_expiry=0,
                       suppress_new_sale=False):
     """v6.2.53 (item 2): after an Edit, refresh the panel record to the
     FINAL edited state under the EDITOR. Called AFTER the server edit
@@ -12600,13 +12712,18 @@ def _apply_edit_terms(server_id, old_name, new_name, protocol,
             and not is_test_key(new_name):
         try:
             db.execute(
+                # v6.3.53: prev_expiry = expiry BEFORE this
+                # extension, so KEYS TO CHECK judges the paid
+                # segment (expiry - prev_expiry).
                 "INSERT INTO extension_sales(sale_date, owner, "
                 "server_id, name, months, price_ks, protocol, gb, "
-                "created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at, prev_expiry) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (today_mm_date().isoformat(), editor, server_id,
                  new_name, int(extension_months), int(final_price),
                  protocol or "",
-                 final_gb if protocol == "vless" else None, now))
+                 final_gb if protocol == "vless" else None, now,
+                 int(prev_expiry or 0)))
             _ext_recorded = True
         except sqlite3.Error:
             _ext_recorded = False
@@ -14902,6 +15019,7 @@ def api_edit_key(server_id, name):
         channel_param=channel,
         extension_months=_extension_months,
         old_months=(_old_terms or {}).get("months"),
+        prev_expiry=int((_old_terms or {}).get("expiry") or 0),
         suppress_new_sale=bool(data.get("from_check_keys"))
         or check_checked_contains(current_user()["username"], name))
     # v6.2.59 (item 2): an edit can move a sale between owners
@@ -16764,6 +16882,7 @@ def _compute_overview_payload():
     # collection loop inside `if ok:` below).
     _check_by_owner = {}
     _check_seen = set()
+    _ext_maps = {}  # v6.3.53: backend -> latest extension map
     _check_presets = {}
     # v6.3.45: recorded referral bonuses — KEYS TO CHECK judges
     # the pre-bonus terms (see key_warnings).
@@ -17307,11 +17426,19 @@ def _compute_overview_payload():
                     if _rt:
                         _ref_days += _rt[0]
                         _ref_gb += _rt[1]
+                _bk = backend_key(full)
+                if _bk not in _ext_maps:
+                    _ext_maps[_bk] = latest_extension_map(
+                        same_backend_ids)
+                _c_ext = _ext_maps[_bk].get(c["name"])
+                if not _c_ext and _c_meta and _c_meta[2]:
+                    _c_ext = {"updated_at": int(_c_meta[2])}
                 _issues = check_key_issues(
                     c["name"], _c_created, c.get("expiry") or 0,
                     _ca.get("used") or 0, _ca.get("limit") or 0,
                     _c_proto, _c_gb, _c_owner, _c_presets,
-                    referral_days=_ref_days, referral_gb=_ref_gb)
+                    referral_days=_ref_days, referral_gb=_ref_gb,
+                    extension=_c_ext)
                 if _issues:
                     # v6.3.01: ONE row, in the TRUE owner's bucket
                     # only — no legacy all-visible copies, so a
@@ -19619,6 +19746,7 @@ def api_edit_vless_key(server_id, name):
         channel_param=channel,
         extension_months=_extension_months,
         old_months=(_old_terms or {}).get("months"),
+        prev_expiry=int((_old_terms or {}).get("expiry") or 0),
         suppress_new_sale=bool(data.get("from_check_keys"))
         or check_checked_contains(current_user()["username"], name))
     # v6.2.59 (item 2): an edit can move a sale between owners
